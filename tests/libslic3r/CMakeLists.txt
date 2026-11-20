@@ -51,6 +51,7 @@ add_executable(${_TEST_NAME}_tests
     test_cooling_assistant.cpp
     # Mouse ear detection is pure contour geometry; the slicing pipeline stays in fff_print.
     test_brim.cpp
+    test_thread.cpp
     test_buildvolume.cpp
     test_calib.cpp
     test_octoprint_spool_cache.cpp
@@ -159,7 +160,7 @@ if (SLIC3R_CAD)
         test_slvs_constraints.cpp)
 endif ()
 
-if (TARGET OpenVDB::openvdb)
+if (SLIC3R_OPENVDB)
     target_sources(${_TEST_NAME}_tests PRIVATE test_hollowing.cpp)
 endif()
 

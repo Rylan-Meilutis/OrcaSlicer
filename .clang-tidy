@@ -20,6 +20,7 @@ CheckOptions:
   # GTK or pthread one), library internals and forward declarations (MSVC's STL
   # __msvc_* and the Windows UCRT's corecrt_* included), CPython's headers behind
   # Python.h (python3.x/ on Linux and macOS, libpython/include/ on Windows),
+  # Darwin's private locale declarations behind xlocale.h,
   # curl's behind curl.h, oneTBB's behind tbb/, and
   # admesh's stl.h, which the include path also exposes without its directory.
   # Clipper's own clipper.hpp is only included through libslic3r/clipper.hpp or
@@ -44,6 +45,8 @@ CheckOptions:
     python3\.[0-9]+[/\\].*;
     libpython[/\\]include[/\\].*;
     bits[/\\].*;
+    _locale_posix2008\.h;
+    _types[/\\]_locale_t\.h;
     corecrt_.*\.h;
     __msvc_.*\.hpp;
     boost[/\\]multiprecision[/\\]fwd\.hpp;

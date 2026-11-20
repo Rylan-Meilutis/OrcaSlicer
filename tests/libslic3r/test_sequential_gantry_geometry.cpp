@@ -1,6 +1,7 @@
 #include <catch2/catch_all.hpp>
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <array>
@@ -781,6 +782,69 @@ TEST_CASE("Sloped bead bounds preserve exact clearance decisions", "[SequentialG
             }
     CHECK(saw_collision);
     CHECK(saw_clearance);
+}
+
+TEST_CASE("Historical height pruning preserves travel and deposition clearance", "[SequentialGantryGeometry][Regression]")
+{
+    const bool fallback = GENERATE(false, true);
+    const bool descending = GENERATE(false, true);
+    const double z = GENERATE(10., 10.20005, 11.);
+    const double y = GENERATE(0., 4.);
+    auto gantry = fallback ? SequentialGantryGeometry{} : square_toolhead(0., 0.55);
+    const ToolheadClearanceFallback cone{0.55, 3., 10.};
+    std::vector<PrintedToolpathObstacle> obstacles;
+    for (size_t i = 0; i < 1000; ++i)
+        obstacles.push_back(make_printed_toolpath_obstacle(
+            {Vec3d(-1., 0., 0.009 * i), Vec3d(1., 0., 0.009 * i)}, 0.45));
+    obstacles.push_back(make_printed_toolpath_obstacle(
+        {Vec3d(-1., 0., 10.), Vec3d(1., 0., 10.2)}, 0.45));
+    const Vec3d start(0., y, z + (descending ? 0.2 : 0.));
+    const Vec3d end(0.1, y, z + (descending ? 0. : 0.2));
+    std::vector<const PrintedToolpathObstacle *> candidates;
+    std::vector<size_t> indices;
+    for (size_t i = 0; i < obstacles.size(); ++i)
+        if (!obstacles[i].is_below(z)) {
+            candidates.push_back(&obstacles[i]);
+            indices.push_back(i);
+        }
+    REQUIRE(candidates.size() <= 1);
+    const auto compare = [&](const ToolheadCollision &exact, const ToolheadCollision &filtered) {
+        CHECK(filtered.type == exact.type);
+        if (exact) {
+            REQUIRE(filtered.obstacle_index < indices.size());
+            CHECK(indices[filtered.obstacle_index] == exact.obstacle_index);
+            CHECK(filtered.slice_index == exact.slice_index);
+        }
+    };
+    compare(check_toolhead_clearance(start, end, gantry, obstacles, cone),
+            check_toolhead_clearance(start, end, gantry, candidates, cone));
+    if (!fallback)
+        compare(check_nonplanar_deposition_clearance(start, end, gantry, obstacles, 0.2),
+                check_nonplanar_deposition_clearance(start, end, gantry, candidates, 0.2));
+    // The filter is per query, not destructive: a later descent sees the old layers again.
+    CHECK_FALSE(obstacles.front().is_below(0.));
+}
+
+TEST_CASE("Historical height pruning retains uncertain bounds and contact margins", "[SequentialGantryGeometry][Regression]")
+{
+    auto bead = make_printed_toolpath_obstacle({Vec3d(0., 0., 1.), Vec3d(1., 0., 2.)}, 0.45);
+    REQUIRE(bead.is_below(3.));
+    CHECK_FALSE(bead.is_below(2.00005));
+    CHECK_FALSE(bead.is_below(3., 1.));
+    CHECK_FALSE(bead.is_below(std::numeric_limits<double>::quiet_NaN()));
+    CHECK_FALSE(bead.is_below(3., -1.));
+    CHECK_FALSE(bead.is_below(3., std::numeric_limits<double>::infinity()));
+    const int invalid = GENERATE(0, 1, 2, 3, 4, 5, 6);
+    switch (invalid) {
+    case 0: bead.top_z = 0.1; break;
+    case 1: bead.top_z = std::numeric_limits<double>::quiet_NaN(); break;
+    case 2: bead.centerline_z.pop_back(); break;
+    case 3: bead.centerline_z.front() = std::numeric_limits<double>::infinity(); break;
+    case 4: bead.line_width = -0.45; break;
+    case 5: bead.line_width = std::numeric_limits<double>::quiet_NaN(); break;
+    case 6: bead.bbox.defined = false; break;
+    }
+    CHECK_FALSE(bead.is_below(3.));
 }
 
 TEST_CASE("Canonical bead top filtering preserves deposition collisions and obstacle identity", "[SequentialGantryGeometry][Regression]")

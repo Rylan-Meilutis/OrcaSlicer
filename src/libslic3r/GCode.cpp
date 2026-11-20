@@ -9231,6 +9231,25 @@ std::optional<GCode::ToolchangePositionState> GCode::capture_toolchange_position
     };
 }
 
+// GCodeReader tolerates malformed imported fields. Clearance checks need a
+// stricter contract: one numeric parameter per token, with no unresolved
+// templates, extra commands, partial conversions or non-finite values.
+static bool nonplanar_numeric_parameters(std::string_view arguments, std::string_view axes)
+{
+    std::istringstream tokens{std::string(arguments)};
+    std::string argument;
+    while (tokens >> argument) {
+        if (argument.size() < 2 || axes.find(argument.front()) == std::string_view::npos ||
+            argument.find_first_not_of("0123456789.+-", 1) != std::string::npos)
+            return false;
+        char *end = nullptr;
+        const double value = std::strtod(argument.c_str() + 1, &end);
+        if (end == argument.c_str() + 1 || *end != '\0' || !std::isfinite(value))
+            return false;
+    }
+    return true;
+}
+
 std::optional<std::vector<GCode::NonplanarScriptMove>> GCode::nonplanar_script_moves(
     const std::string &script, const Vec3d &start, double initial_e, bool relative_e)
 {
@@ -9308,10 +9327,32 @@ std::optional<std::vector<GCode::NonplanarScriptMove>> GCode::nonplanar_script_m
         // Parking, cleaning, homing, arcs, coordinate changes and opaque macros
         // require their own motion/geometry contract; silently ignoring them
         // would allow a collision with an already deposited curved course.
-        static constexpr std::string_view stationary[] = {"G4", "M104", "M109", "M140", "M190",
-            "M106", "M107", "M201", "M203", "M204", "M205", "M220", "M221", "M400",
-            "M572", "M900", "M906", "M73", "M117", "M118"};
-        if (std::find(std::begin(stationary), std::end(stationary), cmd) != std::end(stationary)) return;
+        // Display/host messages consume the rest of the line as text, not as
+        // executable G-code or numeric fields.
+        if (cmd == "M117" || cmd == "M118") return;
+        std::optional<std::string_view> axes;
+        if (cmd == "G4") axes = "PS";
+        else if (cmd == "M104" || cmd == "M109") axes = "BFRSTI";
+        else if (cmd == "M140" || cmd == "M190") axes = "SRIT";
+        else if (cmd == "M106") axes = "PS";
+        else if (cmd == "M107") axes = "P";
+        else if (cmd == "M201" || cmd == "M203") axes = "XYZE";
+        else if (cmd == "M204") axes = "PSTR";
+        else if (cmd == "M205") axes = "XYZEBSTJ";
+        else if (cmd == "M220") axes = "S";
+        else if (cmd == "M221") axes = "ST";
+        else if (cmd == "M400") axes = "";
+        else if (cmd == "M572") axes = "DSW";
+        else if (cmd == "M900") axes = "KLRWHDST";
+        else if (cmd == "M906") axes = "XYZETIP";
+        else if (cmd == "M73") axes = "PRCQSU";
+        if (axes) {
+            std::string_view args = std::string_view(line.raw()).substr(
+                size_t(cmd.data() - line.raw().data()) + cmd.size());
+            args = args.substr(0, args.find(';'));
+            valid = nonplanar_numeric_parameters(args, *axes);
+            return;
+        }
         // Bare T commands are opaque too: returning to the same position does
         // not prove that the intervening docking or filament-change route
         // avoids the curved shell. No current printer capability certifies a
@@ -10544,15 +10585,10 @@ bool GCode::nonplanar_script_is_motionless(const std::string &script)
         else if (command == "M74") axes = "W";
         else if (command == "M400") axes = " ";
         if (!axes.empty()) {
-            while (tokens >> argument) {
-                if (argument.size() < 2 || axes.find(argument.front()) == std::string_view::npos ||
-                    argument.find_first_not_of("0123456789.+-", 1) != std::string::npos)
-                    return false;
-                char *end = nullptr;
-                const double value = std::strtod(argument.c_str() + 1, &end);
-                if (end == argument.c_str() + 1 || *end != '\0' || !std::isfinite(value))
-                    return false;
-            }
+            std::string arguments;
+            std::getline(tokens, arguments);
+            if (!nonplanar_numeric_parameters(arguments, axes))
+                return false;
             continue;
         }
         if ((command != "G92" && command != "g92") || !(tokens >> argument) ||
@@ -11605,6 +11641,10 @@ double GCode::extrusion_mm3_per_mm(const ExtrusionPath &path, bool on_first_laye
 
 double GCode::inner_walls_flow_ratio(const ExtrusionPath &path, bool on_first_layer) const
 {
+    const double ratio = m_config.inner_walls_flow_ratio.get_abs_value(1.);
+    if (ratio == 1. || on_first_layer || m_config.wall_loops.value < 3 || path.role() != erPerimeter ||
+        path.inset_idx <= 0 || path.inset_idx >= m_config.wall_loops.value - 1)
+        return 1.;
     const bool layer_has_top_surface = m_layer != nullptr &&
         std::any_of(m_layer->regions().begin(), m_layer->regions().end(), [](const LayerRegion *region) {
             return std::any_of(region->fill_surfaces.surfaces.begin(), region->fill_surfaces.surfaces.end(),
@@ -11617,13 +11657,9 @@ double GCode::inner_walls_flow_ratio(const ExtrusionPath &path, bool on_first_la
         });
     // Preserve bridge-calculated flow and both boundary walls. Reinforce only
     // normally supported walls between those boundaries.
-    if (on_first_layer ||
-        ((layer_has_top_surface || layer_has_bridge_surface) && !path.staggered_perimeter) ||
-        m_config.wall_loops.value < 3 || path.role() != erPerimeter ||
-        path.inset_idx <= 0 || path.inset_idx >= m_config.wall_loops.value - 1)
+    if ((layer_has_top_surface || layer_has_bridge_surface) && !path.staggered_perimeter)
         return 1.;
     // Brick courses already fill the space reserved for walls at another height.
-    const double ratio = m_config.inner_walls_flow_ratio.get_abs_value(1.);
     return m_config.perimeter_layering.value == PerimeterLayeringMode::Brick ? std::min(1., ratio) : ratio;
 }
 
@@ -13725,6 +13761,19 @@ std::vector<const PrintedToolpathObstacle *> GCode::toolhead_clearance_candidate
         m_toolhead_clearance_candidate_generation = 1;
     }
     const uint32_t generation = m_toolhead_clearance_candidate_generation;
+    // Historical occupancy must survive later descents, but material below
+    // this entire move cannot touch a toolhead whose bands are above it.
+    // Include even an unexpected negative band; unknown heights disable the
+    // rejection rather than turning uncertain geometry into free space.
+    double lowest_band = 0.;
+    for (const auto &slice : m_toolhead_clearance_geometry.slices) {
+        if (!std::isfinite(slice.height)) {
+            lowest_band = std::numeric_limits<double>::quiet_NaN();
+            break;
+        }
+        lowest_band = std::min(lowest_band, slice.height);
+    }
+    const double minimum_toolhead_z = minimum_path_z + lowest_band;
     for (int x = grid_coord(query_bbox.min.x()); x <= grid_coord(query_bbox.max.x()); ++x) {
         for (int y = grid_coord(query_bbox.min.y()); y <= grid_coord(query_bbox.max.y()); ++y) {
             const auto found = grid.find(toolhead_clearance_grid_key(x, y));
@@ -13734,6 +13783,8 @@ std::vector<const PrintedToolpathObstacle *> GCode::toolhead_clearance_candidate
                 if (m_toolhead_clearance_candidate_marks[index] == generation)
                     continue;
                 m_toolhead_clearance_candidate_marks[index] = generation;
+                if (obstacles[index].is_below(minimum_toolhead_z))
+                    continue;
                 candidates.push_back(&obstacles[index]);
             }
         }

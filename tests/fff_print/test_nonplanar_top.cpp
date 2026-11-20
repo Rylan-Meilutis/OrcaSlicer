@@ -186,6 +186,16 @@ TEST_CASE("A saved curved project retains collision-checked shell footprints", "
             const std::string exported = print.export_gcode(output.string(), nullptr);
             REQUIRE_FALSE(exported.empty());
             CHECK(std::filesystem::file_size(exported) > 0);
+            GCodeReader reader;
+            reader.apply_config(config);
+            size_t curved_moves = 0;
+            REQUIRE(reader.parse_file(exported, [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+                if (line.cmd_is("G1") && line.extruding(state) && line.dist_XY(state) > 0. &&
+                    std::abs(line.dist_Z(state)) > 1e-4)
+                    ++curved_moves;
+            }));
+            WARN("Exported coordinated XYZ extrusion moves: " << curved_moves);
+            CHECK(curved_moves > 0);
         } else {
             WARN("Full export not attempted because an object has no accepted curved footprint");
         }

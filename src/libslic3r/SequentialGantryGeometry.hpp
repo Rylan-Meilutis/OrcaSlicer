@@ -81,6 +81,9 @@ struct PrintedToolpathObstacle
 
     bool empty() const { return polygons.empty() && centerline.points.size() < 2; }
     const Polygons &footprint() const;
+    // Broadphase rejection only: uncertain or inconsistent height bounds stay
+    // in the exact check. minimum_z includes the toolhead's lowest band.
+    bool is_below(double minimum_z, double margin = 1e-4) const;
 };
 
 struct ToolheadClearanceFallback

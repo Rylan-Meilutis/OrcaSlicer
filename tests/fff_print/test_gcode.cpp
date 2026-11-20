@@ -87,6 +87,38 @@ TEST_CASE("Curved tool change extrusion tracing respects absolute E resets", "[G
     CHECK(GCode::nonplanar_script_moves("G92 E0\nG1 X1 E1", Vec3d::Zero(), 5., false));
 }
 
+TEST_CASE("Curved script stationary controls retain explicit motion tracing", "[GCode][NonplanarShell]")
+{
+    const auto control = GENERATE("G4", "G4 P20 S.5", "M104 S220 T1", "M109 R210",
+        "M140 S100", "M190 R100", "M106 P1 S128", "M107 P1", "M201 X4000 Y2500 E1000",
+        "M203 X200 Y200 Z10 E50", "M204 P1000 T2000", "M205 X5 Y5 J.02",
+        "M220 S100", "M221 S100 T1", "M400", "M572 D0 S.04 W.06", "M900 K.04",
+        "M906 P1", "M73 P10 R20", "M117 Loading tool 3", "M118 Starting next layer");
+    const auto moves = GCode::nonplanar_script_moves(
+        std::string(control) + " ; stationary control\r\nG1 X11 Y20 Z11\n", Vec3d(10., 20., 11.), 0., true);
+    REQUIRE(moves);
+    REQUIRE(moves->size() == 1);
+    CHECK(moves->front().position.isApprox(Vec3d(11., 20., 11.)));
+    CHECK_FALSE(moves->front().depositing);
+}
+
+TEST_CASE("Curved script stationary controls reject malformed and compound parameters", "[GCode][NonplanarShell][Regression]")
+{
+    const auto control = GENERATE("G4 Pnan", "G4 P", "M104 Sinf", "M104 S220junk",
+        "M109 S0x20", "M140 S--1", "M190 S1.2.3", "M106 S{fan_speed}", "M107 G28",
+        "M201 X1e3", "M203 X+", "M204 S1000 G1 X0", "M205 X1\tG28",
+        "M220 S100 M98 P1", "M221 S100G1", "M400 S1", "M572 S.1 T1",
+        "M900 K", "M906 Pnan", "M73 P10 Rinf");
+    CHECK_FALSE(GCode::nonplanar_script_moves(control, Vec3d(10., 20., 11.), 0., true));
+}
+
+TEST_CASE("Stationary nonplanar controls reject numeric overflow in both script paths", "[GCode][NonplanarShell][Regression]")
+{
+    const std::string script = "M201 X" + std::string(400, '9');
+    CHECK_FALSE(GCode::nonplanar_script_moves(script, Vec3d(10., 20., 11.), 0., true));
+    CHECK_FALSE(GCode::nonplanar_script_is_motionless(script));
+}
+
 TEST_CASE("Curved scripts reject tool selection even when the declared return pose is unchanged", "[GCode][NonplanarShell][Regression]")
 {
     const auto tool = GENERATE("T0", "T1", "T4", "T255");

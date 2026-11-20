@@ -1030,6 +1030,20 @@ const Polygons &PrintedToolpathObstacle::footprint() const
     return polygons;
 }
 
+bool PrintedToolpathObstacle::is_below(double minimum_z, double margin) const
+{
+    if (!std::isfinite(minimum_z) || !std::isfinite(margin) || margin < 0. ||
+        !std::isfinite(top_z) || !std::isfinite(line_width) || line_width < 0. ||
+        !bbox.defined || empty())
+        return false;
+    if (!centerline_z.empty() &&
+        (centerline_z.size() != centerline.points.size() ||
+         !std::all_of(centerline_z.begin(), centerline_z.end(), [](double z) { return std::isfinite(z); }) ||
+         *std::max_element(centerline_z.begin(), centerline_z.end()) != top_z))
+        return false;
+    return top_z + margin < minimum_z;
+}
+
 Polygon swept_toolhead_polygon(const Polygon &shape, const Point &from, const Point &to)
 {
     return swept_polygon(shape, from, to);

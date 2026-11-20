@@ -660,7 +660,6 @@ TEST_CASE("Layer cooling slowdown keeps outer walls out of the resonance avoidan
     // With inner walls and infill to slow down instead, the outer walls stay at the top of the range. A lone outer
     // wall cannot pass its time on, so it drops to the bottom; its layers are quick, hence the shorter layer time.
     const bool   lone_wall          = GENERATE(false, true);
-    const bool   hull_smoothing     = GENERATE(false, true);
     const double held_speed         = lone_wall ? min_speed : max_speed;
     const double minimum_layer_time = lone_wall ? 2. : 10.;
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
@@ -670,8 +669,6 @@ TEST_CASE("Layer cooling slowdown keeps outer walls out of the resonance avoidan
         { "enable_arc_fitting",            "disabled" },
         { "enable_overhang_speed",         false },
         { "filament_max_volumetric_speed", 100 },
-        { "hull_line_mitigation",          hull_smoothing },
-        { "hull_line_max_layer_time_variation", 5 },
         { "initial_layer_print_height",    0.3 },
         // Below the range, so resonance avoidance leaves it alone.
         { "initial_layer_speed",           30 },
@@ -715,4 +712,45 @@ TEST_CASE("Layer cooling slowdown keeps outer walls out of the resonance avoidan
     REQUIRE(with.size() == without.size());
     for (size_t i = 0; i < with.size(); ++i)
         CHECK(with[i].time > 0.99 * std::min(without[i].time, minimum_layer_time));
+}
+
+TEST_CASE("Hull-line smoothing preserves outer-wall resonance avoidance", "[Cooling][HullLine][Regression]")
+{
+    const auto run = [](bool hull_smoothing, bool resonance_avoidance) {
+        DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+        config.set_deserialize_strict({
+            { "use_relative_e_distances", true },
+            { "slow_down_for_layer_cooling", false },
+            { "slow_down_min_speed", 10 },
+            { "dont_slow_down_outer_wall", false },
+            { "hull_line_mitigation", hull_smoothing },
+            { "hull_line_max_layer_time_variation", 25 },
+            { "resonance_avoidance", resonance_avoidance },
+            { "min_resonance_avoidance_speed", 40 },
+            { "max_resonance_avoidance_speed", 90 },
+        });
+        PrintConfig print_config;
+        print_config.apply(config, true);
+        GCode generator;
+        generator.apply_print_config(print_config);
+        generator.writer().set_extruders({0});
+        CoolingBuffer cooling(generator);
+        // 150 mm at 100 mm/s seeds a 1.5 s layer. The next 60 mm
+        // layer must take at least 1.2 s with 25% hull smoothing: 50 mm/s.
+        cooling.process_layer(";TYPE:Outer wall\nG1 F6000 ;_EXTRUDE_SET_SPEED ;_EXTERNAL_PERIMETER\n"
+                              "G1 X150 E1\n;_EXTRUDE_END\n", 1, true);
+        const std::string output = cooling.process_layer(
+            ";TYPE:Outer wall\nG1 F12000 ;_EXTRUDE_SET_SPEED ;_EXTERNAL_PERIMETER\n"
+            "G1 X210 E1\n;_EXTRUDE_END\n", 2, true);
+        return outer_wall_speeds(output, config);
+    };
+    const auto unchanged = run(false, false);
+    const auto smoothed = run(true, false);
+    const auto protected_speeds = run(true, true);
+    REQUIRE(unchanged.size() == 1);
+    REQUIRE(smoothed.size() == 1);
+    REQUIRE(protected_speeds.size() == 1);
+    CHECK_THAT(unchanged.front(), Catch::Matchers::WithinAbs(200., 1. / MM_PER_MIN));
+    CHECK_THAT(smoothed.front(), Catch::Matchers::WithinAbs(50., 1. / MM_PER_MIN));
+    CHECK_THAT(protected_speeds.front(), Catch::Matchers::WithinAbs(90., 1. / MM_PER_MIN));
 }

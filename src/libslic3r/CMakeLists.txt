@@ -14,7 +14,7 @@ if (MINGW)
 endif ()
 
 set(OpenVDBUtils_SOURCES "")
-if (TARGET OpenVDB::openvdb)
+if (SLIC3R_OPENVDB)
     set(OpenVDBUtils_SOURCES OpenVDBUtils.cpp OpenVDBUtils.hpp)
 endif()
 
@@ -955,6 +955,8 @@ endif ()
 
 if (TARGET OpenVDB::openvdb)
     target_link_libraries(libslic3r PRIVATE OpenVDB::openvdb)
+endif()
+if (SLIC3R_OPENVDB)
     # PUBLIC so code linking libslic3r (e.g. the SLA tests) can tell whether hollowing works.
     target_compile_definitions(libslic3r PUBLIC SLIC3R_HAS_OPENVDB)
 endif()
