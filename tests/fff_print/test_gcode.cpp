@@ -75,6 +75,29 @@ TEST_CASE("Curved tool changes reject opaque motion and coordinate changes", "[G
     CHECK_FALSE(GCode::nonplanar_script_moves(script, Vec3d(10., 20., 11.), 0., true));
 }
 
+TEST_CASE("Curved script rejection identifies the first command without script parameters", "[GCode][NonplanarShell][Regression]")
+{
+    const auto input = GENERATE(
+        std::make_pair("G27 W3 ; private comment\nT4 S1 L0 D0", "G27"),
+        std::make_pair("T4 S1 L0 D0\nG12 S90", "T4"),
+        std::make_pair("T4S1L0D0", "T4"),
+        std::make_pair("G12 S90 ; private comment", "G12"),
+        std::make_pair("G1 Xnan ; private comment", "G1"));
+    std::string rejected = "stale";
+    CHECK_FALSE(GCode::nonplanar_script_moves(input.first, Vec3d::Zero(), 0., true, &rejected));
+    CHECK(rejected == input.second);
+    REQUIRE(GCode::nonplanar_script_moves("G1 X1\nM106 S0", Vec3d::Zero(), 0., true, &rejected));
+    CHECK(rejected.empty());
+}
+
+TEST_CASE("Curved script final modal failures do not blame a valid command", "[GCode][NonplanarShell][Regression]")
+{
+    const auto script = GENERATE("G91\nM83\nG1 X1", "G90", "M82");
+    std::string rejected = "stale";
+    CHECK_FALSE(GCode::nonplanar_script_moves(script, Vec3d::Zero(), 0., true, &rejected));
+    CHECK(rejected.empty());
+}
+
 TEST_CASE("Curved tool change extrusion tracing respects absolute E resets", "[GCode][NonplanarShell]")
 {
     const auto moves = GCode::nonplanar_script_moves(

@@ -270,8 +270,11 @@ public:
     struct NonplanarScriptMove { Vec3d position; bool depositing; };
     // Nullopt means that explicit motion cannot be reconstructed safely.
     // Opaque tool selection is rejected even when it returns to the same pose.
+    // Optional diagnostic contains only the rejected command token, never its
+    // parameters. Empty on success or when initial/final modal state is invalid.
     static std::optional<std::vector<NonplanarScriptMove>> nonplanar_script_moves(
-        const std::string &script, const Vec3d &start, double initial_e, bool relative_e);
+        const std::string &script, const Vec3d &start, double initial_e, bool relative_e,
+        std::string *rejected_command = nullptr);
     // throws std::runtime_exception on error,
     // throws CanceledException through print->throw_if_canceled().
     void            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);

@@ -1150,8 +1150,13 @@ void ToolheadObstacleBroadphase::select(const Vec3d &start, const Vec3d &end,
             valid = valid && obstacle.centerline_z.size() == obstacle.centerline.points.size() &&
                 std::all_of(obstacle.centerline_z.begin(), obstacle.centerline_z.end(), [](double z) { return std::isfinite(z); }) &&
                 *std::max_element(obstacle.centerline_z.begin(), obstacle.centerline_z.end()) == obstacle.top_z;
-        m_obstacles.push_back({obstacle.top_z, obstacle.bbox, valid});
-        if (valid) m_top = std::max(m_top, obstacle.top_z);
+        m_obstacles.push_back({obstacle.bbox});
+        if (valid) {
+            m_top = std::max(m_top, obstacle.top_z);
+            m_by_height.emplace(obstacle.top_z, i);
+        } else {
+            m_invalid_obstacles.push_back(i);
+        }
     }
     const double minimum_z = std::min(start.z(), end.z());
     const Point from = segment_point(start, end, 0.), to = segment_point(start, end, 1.);
@@ -1165,13 +1170,15 @@ void ToolheadObstacleBroadphase::select(const Vec3d &start, const Vec3d &end,
     }
     // Match the existing exact sloped-bead broadphase rounding envelope.
     if (query.defined) query.offset(3);
-    for (size_t i = 0; i < m_obstacles.size(); ++i) {
-        const Obstacle &obstacle = m_obstacles[i];
-        if (obstacle.valid && (obstacle.top < minimum_z + m_lowest_band - EPSILON ||
-            !query.defined || !query.overlap(obstacle.bounds))) continue;
-        candidates.push_back(&obstacles[i]);
-        indices.push_back(i);
-    }
+    indices = m_invalid_obstacles;
+    if (query.defined)
+        for (auto it = m_by_height.lower_bound(minimum_z + m_lowest_band - EPSILON);
+             it != m_by_height.end(); ++it)
+            if (query.overlap(m_obstacles[it->second].bounds)) indices.push_back(it->second);
+    // Height lookup visits only eligible obstacles. Restore source order after
+    // XY pruning so exact predicates still report the same first collision.
+    std::sort(indices.begin(), indices.end());
+    for (size_t i : indices) candidates.push_back(&obstacles[i]);
 }
 
 } // namespace Slic3r

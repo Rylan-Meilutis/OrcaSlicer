@@ -6,6 +6,7 @@
 #define VGCODE_SETTINGS_HPP
 
 #include "../include/Types.hpp"
+#include "../include/PathVertex.hpp"
 #include <bitset>
 
 #include <array>
@@ -96,6 +97,16 @@ struct Settings
 		        true, // ShrinkageCompensation
 		};
 };
+
+// Role/filament filters affect drawing, not playback. In particular, hiding
+// the only role on the top layer must not move the slider into an earlier
+// layer and turn all the remaining roles into gray historical geometry.
+inline bool is_timeline_visible(const PathVertex &vertex, const Settings &settings)
+{
+    if (vertex.type == EMoveType::Extrude) return true;
+    const EOptionType option = move_type_to_option(vertex.type);
+    return option < EOptionType::COUNT && settings.options_visibility[size_t(option)];
+}
 
 } // namespace libvgcode
 

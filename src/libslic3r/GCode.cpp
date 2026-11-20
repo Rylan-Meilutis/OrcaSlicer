@@ -9251,8 +9251,10 @@ static bool nonplanar_numeric_parameters(std::string_view arguments, std::string
 }
 
 std::optional<std::vector<GCode::NonplanarScriptMove>> GCode::nonplanar_script_moves(
-    const std::string &script, const Vec3d &start, double initial_e, bool relative_e)
+    const std::string &script, const Vec3d &start, double initial_e, bool relative_e,
+    std::string *rejected_command)
 {
+    if (rejected_command) rejected_command->clear();
     std::vector<NonplanarScriptMove> moves;
     Vec3d position = start;
     double e = initial_e;
@@ -9265,6 +9267,19 @@ std::optional<std::vector<GCode::NonplanarScriptMove>> GCode::nonplanar_script_m
         if (!valid) return;
         const auto cmd = line.cmd();
         if (cmd.empty() || cmd.front() == ';') return;
+        if (rejected_command) {
+            // GCodeReader may retain compact parameters in a token (T4S1).
+            // Report only its command number, or a bounded macro identifier.
+            size_t length = 0;
+            if (cmd.front() == 'G' || cmd.front() == 'M' || cmd.front() == 'T') {
+                length = 1;
+                while (length < cmd.size() && cmd[length] >= '0' && cmd[length] <= '9') ++length;
+                if (length == 1) length = 0;
+            } else if (cmd.size() <= 64 && std::all_of(cmd.begin(), cmd.end(), [](unsigned char c) {
+                return std::isalnum(c) || c == '_';
+            })) length = cmd.size();
+            *rejected_command = std::string(cmd.substr(0, std::min(length, size_t(64))));
+        }
         if (cmd == "G90" || cmd == "G91" || cmd == "M82" || cmd == "M83") {
             std::string_view args = std::string_view(line.raw()).substr(
                 size_t(cmd.data() - line.raw().data()) + cmd.size());
@@ -9359,7 +9374,9 @@ std::optional<std::vector<GCode::NonplanarScriptMove>> GCode::nonplanar_script_m
         // stationary tool selection or exposes its complete motion contract.
         valid = false;
     });
-    if (!valid || !absolute || !e_mode_known || relative_e != configured_relative_e) return std::nullopt;
+    if (!valid) return std::nullopt;
+    if (rejected_command) rejected_command->clear();
+    if (!absolute || !e_mode_known || relative_e != configured_relative_e) return std::nullopt;
     return moves;
 }
 
@@ -9372,10 +9389,15 @@ void GCode::synchronize_toolchange_position(const ToolchangePositionState &befor
     if (m_nonplanar_transition_planning && m_nonplanar_clearance_active_this_layer) {
         const Vec2d offset = m_writer.get_xy_offset().cast<double>();
         Vec3d position(before.emitted_xy.x(), before.emitted_xy.y(), before.emitted_z);
+        std::string rejected_command;
         const auto moves = nonplanar_script_moves(emitted_gcode, position, before.emitted_e,
-            m_config.use_relative_e_distances.value);
-        if (!moves)
-            throw SlicingError(_(L("A tool-change or filament script contains motion that cannot be checked against the printed curved shell. Use explicit Cartesian moves instead of parking, cleaning, homing or other motion macros, or keep this region planar.")));
+            m_config.use_relative_e_distances.value, &rejected_command);
+        if (!moves) {
+            if (!rejected_command.empty())
+                // TRN %1% is a G-code command such as G27 or T4, without parameters.
+                throw SlicingError(Slic3r::format(_(L("The tool-change or filament script command %1% cannot be checked against the printed curved shell. Use explicit Cartesian moves instead of parking, cleaning, homing or other motion macros, or keep this region planar.")), rejected_command));
+            throw SlicingError(_(L("The tool-change or filament script could not be verified because of an unrecognized command, invalid starting position or unsupported final coordinate or extrusion mode. Use explicit Cartesian moves and restore absolute positioning and the configured extrusion mode, or keep this region planar.")));
+        }
         position.head<2>() += offset;
         for (const auto &move : *moves) {
             if (move.depositing && !tower_deposition)

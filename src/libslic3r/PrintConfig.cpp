@@ -6496,6 +6496,10 @@ void PrintConfigDef::init_fff_params()
     def->gui_type = ConfigOptionDef::GUIType::f_enum_open;
     def->enum_values.push_back("0");
     def->enum_labels.push_back(L("Automatic (toolhead model)"));
+    for (const char *angle : {"5", "10", "15", "20", "25", "30"}) {
+        def->enum_values.emplace_back(angle);
+        def->enum_labels.emplace_back(angle);
+    }
     def->sidetext = u8"°";
     def->min = 0;
     def->max = 30;

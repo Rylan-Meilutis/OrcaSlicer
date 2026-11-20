@@ -529,6 +529,68 @@ TEST_CASE("Automatic curved clearance fallback preserves the explicit one-course
     }
 }
 
+TEST_CASE("Automatic curved planning prefers wider coverage over a surviving deep patch", "[NonplanarTop][Regression]")
+{
+    const bool finishing_course_blocked = GENERATE(false, true);
+    auto config = curved_config(true);
+    config.set_deserialize_strict({{"top_shell_layers", "5"}, {"top_shell_thickness", "0.7"}});
+    config.set_deserialize_strict("sequential_print_gantry_geometry", R"({"slices":[
+        {"height":0,"polygons":["-0.05,-0.05;0.05,-0.05;0.05,0.05;-0.05,0.05"]},
+        {"height":0.1,"type":"box","polygons":["-0.5,-20;0.5,-20;0.5,20;-0.5,20"]},
+        {"height":1,"polygons":["-0.5,-0.5;0.5,-0.5;0.5,0.5;-0.5,0.5"]}]})");
+    TriangleMesh mesh = make_cube(20., 12., 4.);
+    for (Vec3f &vertex : mesh.its.vertices)
+        if (vertex.z() > 0.) vertex.z() = 3.2f + .0325f * vertex.x();
+    TriangleMesh clear_roof = mesh;
+    clear_roof.translate(Vec3f(30.f, 0.f, 0.f));
+    mesh.merge(clear_roof);
+    // Only the first roof has an obstacle beside its lower curved courses.
+    // The second still succeeds with five courses: a nonempty result alone
+    // must not prevent Auto from evaluating wider one-course coverage.
+    TriangleMesh bar = make_cube(20., 1., finishing_course_blocked ? 4. : 3.1);
+    bar.translate(Vec3f(0.f, 14.f, 0.f));
+    mesh.merge(bar);
+    ExPolygons deep_footprint, one_course_footprint;
+    std::vector<ExPolygons> selected_cuts;
+    for (int count : {5, 1, 0}) {
+        CAPTURE(count);
+        config.set_deserialize_strict("nonplanar_layer_count", std::to_string(count));
+        Print print;
+        Model model;
+        Test::init_print({mesh}, print, model, config);
+        auto &object = *const_cast<PrintObject *>(print.objects().front());
+        object.slice();
+        CHECK(object.printing_region(0).config().nonplanar_layer_count.value == count);
+        const auto footprint = nonplanar_top_footprint(object);
+        REQUIRE(footprint);
+        REQUIRE_FALSE(footprint->empty());
+        if (count == (finishing_course_blocked ? 5 : 1)) {
+            for (const Layer *layer : object.layers()) {
+                const auto cut = nonplanar_top_layer_cut(*layer);
+                selected_cuts.push_back(cut ? *cut : ExPolygons{});
+            }
+        }
+        if (count == 5) deep_footprint = *footprint;
+        else if (count == 1) {
+            one_course_footprint = *footprint;
+            if (finishing_course_blocked) {
+                CHECK(diff_ex(one_course_footprint, deep_footprint).empty());
+                CHECK(diff_ex(deep_footprint, one_course_footprint).empty());
+            } else CHECK_FALSE(diff_ex(one_course_footprint, deep_footprint).empty());
+        } else {
+            CHECK(diff_ex(one_course_footprint, *footprint).empty());
+            CHECK(diff_ex(*footprint, one_course_footprint).empty());
+            REQUIRE(selected_cuts.size() == object.layers().size());
+            for (size_t i = 0; i < selected_cuts.size(); ++i) {
+                const auto cut = nonplanar_top_layer_cut(*object.layers()[i]);
+                REQUIRE(cut);
+                CHECK(diff_ex(selected_cuts[i], *cut).empty());
+                CHECK(diff_ex(*cut, selected_cuts[i]).empty());
+            }
+        }
+    }
+}
+
 TEST_CASE("An almost flat head envelope bounds its search to the candidate grid", "[NonplanarTop][Regression]")
 {
     auto config = curved_config(true);

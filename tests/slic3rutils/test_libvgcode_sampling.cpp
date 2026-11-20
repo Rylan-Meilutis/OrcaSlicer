@@ -11,6 +11,7 @@
 #include "libvgcode/include/PathVertex.hpp"
 #include "libvgcode/include/Types.hpp"
 #include "libvgcode/src/Utils.hpp"
+#include "libvgcode/src/Settings.hpp"
 
 using libvgcode::collect_role_samples;
 using libvgcode::EGCodeExtrusionRole;
@@ -19,6 +20,23 @@ using libvgcode::Interval;
 using libvgcode::PathVertex;
 using libvgcode::weighted_median_index;
 using libvgcode::XYBox;
+
+TEST_CASE("Hidden nonplanar roles retain their playback timeline", "[Libvgcode][Regression]")
+{
+    libvgcode::Settings settings;
+    PathVertex vertex;
+    vertex.type = EMoveType::Extrude;
+    for (size_t i = 0; i < size_t(EGCodeExtrusionRole::COUNT); ++i) {
+        vertex.role = static_cast<EGCodeExtrusionRole>(i);
+        CHECK(libvgcode::is_timeline_visible(vertex, settings));
+        settings.extrusion_roles_visibility[i] = false;
+        CHECK(libvgcode::is_timeline_visible(vertex, settings));
+    }
+    vertex.type = EMoveType::Travel;
+    CHECK_FALSE(libvgcode::is_timeline_visible(vertex, settings));
+    settings.options_visibility[size_t(libvgcode::EOptionType::Travels)] = true;
+    CHECK(libvgcode::is_timeline_visible(vertex, settings));
+}
 
 namespace {
 

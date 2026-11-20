@@ -5,10 +5,12 @@
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <array>
+#include <algorithm>
 #include <boost/filesystem/path.hpp>
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Point.hpp"
@@ -227,6 +229,58 @@ TEST_CASE("Cached obstacle filtering preserves deposition and travel collision r
     for (int i = 0; i < 8; ++i) obstacles.push_back(obstacle(0., 100., 100., 101., 101.));
     filter.select(Vec3d(0., 0., 100.), Vec3d(1., 0., 100.), obstacles, candidates, indices);
     CHECK(indices.size() == obstacles.size());
+}
+
+TEST_CASE("Height indexed obstacle queries preserve source order across descending paths", "[SequentialGantryGeometry][Regression]")
+{
+    SequentialGantryGeometry gantry = square_toolhead(0., 0.54);
+    gantry.slices.push_back({0.025, false, {rectangle(-0.6, -0.6, 0.6, 0.6)}});
+    ToolheadObstacleBroadphase filter(gantry);
+    std::vector<PrintedToolpathObstacle> obstacles;
+    std::vector<const PrintedToolpathObstacle *> candidates;
+    std::vector<size_t> indices;
+    std::mt19937 random(1729);
+    std::uniform_real_distribution<double> height(0., 8.);
+    for (size_t i = 0; i < 24; ++i) {
+        const double z = i % 4 == 0 ? 4. : height(random);
+        const double x = double(i % 5);
+        obstacles.push_back(make_printed_toolpath_obstacle(
+            {Vec3d(x, -1., z), Vec3d(x, 1., z - 0.2)}, 0.4));
+        // Nonmonotonic queries must not consume the index's lower layers.
+        for (double query_z : {10., 0., 6., 2., 4., 8., 1.}) {
+            for (double direction : {-1., 1.}) {
+                const Vec3d start(0., 0., query_z), end(4., 0., query_z + direction * 0.5);
+                filter.select(start, end, obstacles, candidates, indices);
+                CHECK(std::is_sorted(indices.begin(), indices.end()));
+                REQUIRE(candidates.size() == indices.size());
+                for (size_t candidate = 0; candidate < candidates.size(); ++candidate)
+                    CHECK(candidates[candidate] == &obstacles[indices[candidate]]);
+                const auto compare = [&](ToolheadCollision full, ToolheadCollision filtered) {
+                    CHECK(bool(full) == bool(filtered));
+                    if (full && filtered) {
+                        REQUIRE(filtered.obstacle_index < indices.size());
+                        CHECK(full.obstacle_index == indices[filtered.obstacle_index]);
+                        CHECK(full.slice_index == filtered.slice_index);
+                    }
+                };
+                compare(check_nonplanar_deposition_clearance(start, end, gantry, obstacles, 0.2),
+                        check_nonplanar_deposition_clearance(start, end, gantry, candidates, 0.2));
+                compare(check_toolhead_clearance(start, end, gantry, obstacles),
+                        check_toolhead_clearance(start, end, gantry, candidates));
+            }
+        }
+    }
+    // Invalid entries interspersed with valid heights must survive even a
+    // query above every finite obstacle, in their original source order.
+    for (double invalid : {std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()}) {
+        obstacles.push_back(obstacle(invalid, 100., 100., 101., 101.));
+        obstacles.push_back(obstacle(-100., 100., 100., 101., 101.));
+    }
+    filter.select(Vec3d(0., 0., 100.), Vec3d(1., 0., 100.), obstacles, candidates, indices);
+    REQUIRE(indices.size() == 2);
+    CHECK(indices[0] == 24);
+    CHECK(indices[1] == 26);
 }
 
 TEST_CASE("Swept gantry geometry detects collisions between move endpoints",

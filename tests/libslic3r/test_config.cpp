@@ -178,6 +178,19 @@ TEST_CASE("Unqualified nonplanar modes are not offered by settings selectors", "
     CHECK(wall->enum_keys_map->count("interlocking_walls") == 1);
 }
 
+TEST_CASE("Curved angle selector offers automatic and editable manual limits", "[Config][Nonplanar][Regression]")
+{
+    const auto *angle = print_config_def.get("nonplanar_max_angle");
+    REQUIRE(angle);
+    CHECK(angle->gui_type == ConfigOptionDef::GUIType::f_enum_open);
+    CHECK(angle->enum_values == std::vector<std::string>{"0", "5", "10", "15", "20", "25", "30"});
+    CHECK(angle->enum_labels.size() == angle->enum_values.size());
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    CHECK_THAT(config.opt_float("nonplanar_max_angle"), Catch::Matchers::WithinAbs(0., EPSILON));
+    config.set_deserialize_strict("nonplanar_max_angle", "12.5");
+    CHECK_THAT(config.opt_float("nonplanar_max_angle"), Catch::Matchers::WithinAbs(12.5, EPSILON));
+}
+
 TEST_CASE("Per-print filament roles preserve profile intent and project slots",
           "[Config][ProjectFilamentBindings][Regression]")
 {

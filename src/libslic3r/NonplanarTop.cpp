@@ -3036,8 +3036,8 @@ struct SliceTransaction {
             saved.push_back(std::move(s));
         }
     }
-    ~SliceTransaction() {
-        if (committed) return;
+    ~SliceTransaction() { if (!committed) restore(); }
+    void restore() {
         for (Saved &s : saved) {
             for (size_t i = 0; i < s.regions.size(); ++i) {
                 s.layer->get_region(int(i))->slices.surfaces = std::move(s.regions[i]);
@@ -3048,6 +3048,8 @@ struct SliceTransaction {
             s.layer->lslices_with_floor = std::move(s.floor);
             s.layer->lslices_bboxes = std::move(s.boxes);
         }
+        saved.clear();
+        committed = true;
     }
 };
 
@@ -3082,17 +3084,32 @@ public:
 static void correct_native_transition_reach(PrintObject &object, NpCached &cached,
                                             const indexed_triangle_set &mesh)
 {
+    // Slice only active transition layers in one mesh traversal. Their order,
+    // float conversion and section parameters match the single-layer query;
+    // native perimeters still use each layer's current, corrected neighbors.
+    std::vector<size_t> active_layers;
+    std::vector<float> section_z;
     for (size_t li = 0; li < cached.transition_corridors.size(); ++li) {
         if (cached.transition_corridors[li].empty()) continue;
         if (object.print()->canceled()) throw CanceledException();
+        active_layers.push_back(li);
+        section_z.push_back(float(object.layers()[li]->print_z -
+            object.slicing_parameters().object_print_z_min - 1e-4));
+    }
+    MeshSlicingParamsEx params;
+    params.closing_radius = object.config().slice_closing_radius.value;
+    const auto sections = section_z.empty() ? std::vector<ExPolygons>() :
+        slice_mesh_ex(mesh, section_z, params, [&object] {
+            if (object.print()->canceled()) throw CanceledException();
+        });
+    const ExPolygons empty_section;
+    for (size_t index = 0; index < active_layers.size(); ++index) {
+        if (object.print()->canceled()) throw CanceledException();
+        const size_t li = active_layers[index];
         Layer &layer = *object.layers()[li];
         NativeClearanceLayer native(layer, cached.cut.at(li));
         native.make_perimeters();
-        MeshSlicingParamsEx params;
-        params.closing_radius = object.config().slice_closing_radius.value;
-        const auto sections = slice_mesh_ex(mesh,
-            {float(layer.print_z - object.slicing_parameters().object_print_z_min - 1e-4)}, params);
-        const ExPolygons section = sections.empty() ? ExPolygons() : sections.front();
+        const ExPolygons &section = index < sections.size() ? sections[index] : empty_section;
         bool changed = false;
         for (const auto &[ri, corridor] : cached.transition_corridors[li]) {
             if (object.print()->canceled()) throw CanceledException();
@@ -3579,8 +3596,9 @@ static void repair_self_colliding_courses(const PrintObject &object, NpCached &c
 }
 
 static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops, NonplanarTopFailure &failure,
-                                     int layer_count_override = 0)
+                                     int layer_count_override = 0, bool *used_exclusions = nullptr)
 {
+    if (used_exclusions != nullptr) *used_exclusions = false;
     failure = NonplanarTopFailure::Configuration;
     if (skipped_tops != nullptr)
         *skipped_tops = 0;
@@ -3721,6 +3739,7 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
         std::lock_guard<std::mutex> lock(g_np_cache_mutex);
         g_np_cache[&object] = std::move(cached);
         transaction.committed = true;
+        if (used_exclusions != nullptr) *used_exclusions = !rejected.empty();
         return std::string();
     }
     return clearance_failure;
@@ -3728,18 +3747,82 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
 
 std::string nonplanar_top_clip_slices(PrintObject &object, size_t *skipped_tops)
 {
+    bool all_automatic = true, multiple_layers = false;
+    for (size_t region = 0; region < object.num_printing_regions(); ++region) {
+        const auto &config = object.printing_region(region).config();
+        if (!config.nonplanar_layers.value) continue;
+        all_automatic &= config.nonplanar_layer_count.value == 0;
+        multiple_layers |= nonplanar_layer_count(config, object.config().layer_height.value) > 1;
+    }
+    const bool compare_courses = all_automatic && multiple_layers;
+    std::unique_ptr<SliceTransaction> original;
+    if (compare_courses) original = std::make_unique<SliceTransaction>(object);
     NonplanarTopDiagnostic diagnostic;
-    diagnostic.detail = plan_nonplanar_top(object, skipped_tops, diagnostic.failure);
+    bool used_exclusions = false;
+    diagnostic.detail = plan_nonplanar_top(object, skipped_tops, diagnostic.failure, 0, &used_exclusions);
+    // The accepted result now owns its slice state. The original is only a
+    // reusable baseline for a trial, not an automatic rollback of that result.
+    if (original) original->committed = true;
+    if (compare_courses && diagnostic.detail.empty() && used_exclusions) {
+        std::shared_ptr<NpCached> accepted;
+        {
+            std::lock_guard<std::mutex> lock(g_np_cache_mutex);
+            const auto found = g_np_cache.find(&object);
+            if (found != g_np_cache.end()) accepted = found->second;
+        }
+        if (accepted) {
+            const auto covered_area = [](const NpCached &candidate) {
+                double area = 0.;
+                for (const ExPolygon &polygon : union_ex(candidate.cover)) area += polygon.area();
+                return area;
+            };
+            const double accepted_area = covered_area(*accepted);
+            const size_t accepted_skipped = skipped_tops != nullptr ? *skipped_tops : 0;
+            SliceTransaction accepted_slices(object);
+            const auto restore_accepted = [&] {
+                std::lock_guard<std::mutex> lock(g_np_cache_mutex);
+                accepted_slices.restore();
+                g_np_cache[&object] = accepted;
+                if (skipped_tops != nullptr) *skipped_tops = accepted_skipped;
+            };
+            try {
+                {
+                    std::lock_guard<std::mutex> lock(g_np_cache_mutex);
+                    g_np_cache.erase(&object);
+                    original->restore();
+                }
+                // A surviving sliver is not necessarily the best automatic
+                // result. Compare one fresh, fully checked finishing course
+                // after exact exclusions damaged the deeper candidate.
+                NonplanarTopDiagnostic trial;
+                trial.detail = plan_nonplanar_top(object, skipped_tops, trial.failure, 1);
+                std::shared_ptr<NpCached> candidate;
+                {
+                    std::lock_guard<std::mutex> lock(g_np_cache_mutex);
+                    const auto found = g_np_cache.find(&object);
+                    if (found != g_np_cache.end()) candidate = found->second;
+                }
+                const double candidate_area = candidate ? covered_area(*candidate) : 0.;
+                if (trial.detail.empty() && candidate && candidate_area > accepted_area) {
+                    BOOST_LOG_TRIVIAL(info) << "Automatic curved coverage selects one finishing course: " <<
+                        accepted_area * SCALING_FACTOR * SCALING_FACTOR << " -> " <<
+                        candidate_area * SCALING_FACTOR * SCALING_FACTOR << " mm2";
+                    accepted_slices.committed = true;
+                    diagnostic = std::move(trial);
+                } else {
+                    // Ties preserve the original deeper shell. Restore cache
+                    // and slices together even when the trial had no result.
+                    restore_accepted();
+                }
+            } catch (...) {
+                restore_accepted();
+                throw;
+            }
+        }
+    }
     if (!diagnostic.detail.empty() &&
         (diagnostic.failure == NonplanarTopFailure::Clearance || diagnostic.failure == NonplanarTopFailure::Geometry)) {
-        bool all_automatic = true, multiple_layers = false;
-        for (size_t region = 0; region < object.num_printing_regions(); ++region) {
-            const auto &config = object.printing_region(region).config();
-            if (!config.nonplanar_layers.value) continue;
-            all_automatic &= config.nonplanar_layer_count.value == 0;
-            multiple_layers |= nonplanar_layer_count(config, object.config().layer_height.value) > 1;
-        }
-        if (all_automatic && multiple_layers) {
+        if (compare_courses) {
             // The first strategy has returned: every failed slice transaction
             // is already restored. A fresh bounded strategy can reserve the
             // remaining top-shell thickness as native solid foundation without

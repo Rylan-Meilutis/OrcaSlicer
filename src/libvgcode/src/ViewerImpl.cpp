@@ -3,6 +3,7 @@
 ///|/ libvgcode is released under the terms of the AGPLv3 or higher
 ///|/
 #include "ViewerImpl.hpp"
+#include "Settings.hpp"
 #include "../include/GCodeInputData.hpp"
 #include "Shaders.hpp"
 #include "ShadersES.hpp"
@@ -2215,19 +2216,7 @@ size_t ViewerImpl::get_used_gpu_memory() const
 
 static bool is_visible(const PathVertex& v, const Settings& settings)
 {
-    // Keep the timeline independent of filament filters. Actual drawing filters
-    // every role (including adhesion and support) in update_enabled_entities().
-    const EOptionType option_type = move_type_to_option(v.type);
-    try
-    {
-        return (option_type == EOptionType::COUNT) ?
-            (v.type == EMoveType::Extrude) ? settings.extrusion_roles_visibility[size_t(v.role)] : false :
-            settings.options_visibility[size_t(option_type)];
-    }
-    catch (...)
-    {
-        return false;
-    }
+    return is_timeline_visible(v, settings);
 }
 
 void ViewerImpl::update_view_full_range()

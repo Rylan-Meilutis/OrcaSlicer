@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <functional>
 #include <limits>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -113,9 +114,13 @@ public:
                 std::vector<size_t> &indices);
 private:
     struct Band { double height; BoundingBox bounds; };
-    struct Obstacle { double top; BoundingBox bounds; bool valid; };
+    struct Obstacle { BoundingBox bounds; };
     std::vector<Band> m_bands;
     std::vector<Obstacle> m_obstacles;
+    // Ordered by conservative top, not insertion height: curved paths may
+    // descend and subsequent queries may revisit lower layers.
+    std::multimap<double, size_t> m_by_height;
+    std::vector<size_t> m_invalid_obstacles;
     double m_top = -std::numeric_limits<double>::infinity();
     double m_lowest_band = 0.;
     bool m_valid = false;
