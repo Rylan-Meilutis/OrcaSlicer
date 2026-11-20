@@ -4252,10 +4252,12 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionPercents{ 100 });
     
     def = this->add("filament_shrinkage_compensation_z", coPercents);
-    def->label = L("Shrinkage (Z)");
+    def->label = L("Remaining size after shrinkage (Z)");
     // xgettext:no-c-format, no-boost-format
-    def->tooltip = L("Enter the shrinkage percentage that the filament will get after cooling (94% if you measure 94mm instead of 100mm)."
-        " The part will be scaled in Z to compensate.");
+    def->tooltip = L("Enter the remaining height after cooling, not the amount lost. Use 100% for no compensation, "
+        "or 99.78% for 0.22% shrinkage. The part will be scaled in Z to compensate. "
+        "Saved values from 0% through 5% are interpreted as the amount lost and converted when loaded; "
+        "for example, 0.22% becomes 99.78%.");
     def->sidetext = "%";
     def->ratio_over = "";
     def->min = 50;
@@ -11336,6 +11338,22 @@ void PrintConfigDef::init_sla_params()
 
 void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &value)
 {
+    if (opt_key == "filament_shrinkage_compensation_z") {
+        // The old "Shrinkage (Z)" label led to contraction amounts being saved
+        // where remaining size is required. These small values are outside the
+        // supported 50..150 range; never reinterpret valid compensation values.
+        ConfigOptionPercents remaining;
+        if (remaining.deserialize(value)) {
+            bool changed = false;
+            for (double &size : remaining.values) {
+                if (std::isfinite(size) && size >= 0. && size <= 5.) {
+                    size = 100. - size;
+                    changed = true;
+                }
+            }
+            if (changed) value = remaining.serialize();
+        }
+    }
     //BBS: handle legacy options
     if (opt_key == "third_wall_flow_ratio" || opt_key == "staggered_perimeter_flow_ratio")
         opt_key = "inner_walls_flow_ratio";

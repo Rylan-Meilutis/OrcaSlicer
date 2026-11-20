@@ -2351,6 +2351,38 @@ TEST_CASE("min_object_distance yields no floor when an FFF config lacks the opti
     }
 }
 
+TEST_CASE("Saved Z contraction amounts load as remaining size without changing valid compensation", "[Config][ShrinkageHeight]")
+{
+    const auto [input, expected] = GENERATE(table<std::string, double>({
+        {"0.22%", 99.78}, {"0.22", 99.78}, {"0%", 100.}, {"5%", 95.},
+        {"99.78%", 99.78}, {"100%", 100.}, {"50%", 50.}, {"150%", 150.},
+        {"5.01%", 5.01}, {"-1%", -1.}, {"49.99%", 49.99}, {"150.01%", 150.01}
+    }));
+    DynamicPrintConfig config;
+    config.set_deserialize_strict("filament_shrinkage_compensation_z", input);
+    const auto *option = config.option<ConfigOptionPercents>("filament_shrinkage_compensation_z");
+    REQUIRE(option->values.size() == 1);
+    CHECK_THAT(option->values.front(), Catch::Matchers::WithinAbs(expected, 1e-10));
+    // Migration is idempotent on subsequent saves and loads.
+    config.set_deserialize_strict("filament_shrinkage_compensation_z", option->serialize());
+    CHECK_THAT(config.option<ConfigOptionPercents>("filament_shrinkage_compensation_z")->values.front(),
+               Catch::Matchers::WithinAbs(expected, 1e-10));
+}
+
+TEST_CASE("Z shrinkage conversion preserves mixed filament slots and XY settings", "[Config][ShrinkageHeight]")
+{
+    DynamicPrintConfig config;
+    config.set_deserialize_strict("filament_shrinkage_compensation_z", "0.22%,100%,99%,0%");
+    const auto &values = config.option<ConfigOptionPercents>("filament_shrinkage_compensation_z")->values;
+    REQUIRE(values.size() == 4);
+    CHECK_THAT(values[0], Catch::Matchers::WithinAbs(99.78, 1e-10));
+    CHECK(values[1] == 100.);
+    CHECK(values[2] == 99.);
+    CHECK(values[3] == 100.);
+    config.set_deserialize_strict("filament_shrink", "0.22%");
+    CHECK_THAT(config.option<ConfigOptionPercents>("filament_shrink")->values.front(), Catch::Matchers::WithinAbs(.22, 1e-10));
+}
+
 TEST_CASE("handle_legacy maps the boolean arc fitting values to modes", "[Config]") {
     const auto [value, mode] = GENERATE(table<std::string, ArcFittingMode>({
         { "0",             ArcFittingMode::Disabled },
