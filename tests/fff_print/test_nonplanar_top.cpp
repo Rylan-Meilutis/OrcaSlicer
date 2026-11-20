@@ -27,6 +27,7 @@
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/NonplanarTopSlice.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/PrintBase.hpp"
 #include "libslic3r/Surface.hpp"
 #include "libslic3r/SLA/IndexedMesh.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
@@ -334,6 +335,17 @@ TEST_CASE("Automatic curved candidates are certified against finite toolhead geo
         CHECK(shell_paths(*print.objects().front()) == 0);
         CHECK(diagnostic.failure == NonplanarTopFailure::Clearance);
         CHECK_FALSE(diagnostic.detail.empty());
+        // Later segment failures and local-exclusion retries must not erase
+        // the modeled-material and native-bead evidence from the first hit.
+        INFO(diagnostic.detail);
+        CHECK(diagnostic.detail.find("; obstruction ") != std::string::npos);
+        CHECK(diagnostic.detail.find("native perimeter") != std::string::npos);
+        const auto warnings = print.objects().front()->step_state_with_warnings(posSlice).warnings;
+        const auto fallback = std::find_if(warnings.begin(), warnings.end(), [](const PrintStateBase::Warning &warning) {
+            return warning.current && warning.message_id == PrintStateBase::SlicingNonplanarFallback;
+        });
+        REQUIRE(fallback != warnings.end());
+        CHECK(fallback->level == PrintStateBase::WarningLevel::NON_CRITICAL);
     } else {
         CHECK(shell_paths(*print.objects().front()) > 0);
         CHECK(diagnostic.failure == NonplanarTopFailure::None);

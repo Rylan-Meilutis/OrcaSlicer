@@ -1157,10 +1157,12 @@ void PrintObject::slice()
                 break;
             }
         }
-        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, message);
+        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, message,
+            PrintStateBase::SlicingNonplanarFallback);
     } else if (skipped_curved_tops > 0) {
         this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
-            L("Some curved top areas could not be filled safely and retain their planar layers."));
+            L("Some curved top areas could not be filled safely and retain their planar layers."),
+            PrintStateBase::SlicingNonplanarFallback);
     }
     // BBS
     this->set_done(posSlice);

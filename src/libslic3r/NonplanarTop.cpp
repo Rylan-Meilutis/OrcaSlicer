@@ -3076,7 +3076,7 @@ public:
 
 static bool shell_clearance_valid(const PrintObject &object, const NpCached &cached,
                                   const SequentialGantryGeometry &gantry, const indexed_triangle_set &mesh,
-                                  std::string &failure,
+                                  std::string &failure, std::string &first_detailed_collision,
                                   std::vector<CurvedDomain> &rejected, std::vector<CurvedDomain> &rejected_owners,
                                   NonplanarTopFailure &failure_kind,
                                   bool refine_locally)
@@ -3368,6 +3368,8 @@ static bool shell_clearance_valid(const PrintObject &object, const NpCached &cac
                                 native_bead_sources[native_collision.obstacle_index] + ")";
                         }
                         BOOST_LOG_TRIVIAL(info) << "Curved clearance first detailed collision: " << failure;
+                        if (first_detailed_collision.empty())
+                            first_detailed_collision = failure;
                     }
                     for (size_t segment : failed_segments)
                         if (!reject_at(owner, points[segment], &points[segment - 1], path->width)) return false;
@@ -3572,6 +3574,10 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
     std::vector<CurvedDomain> locally_rejected_owners;
     bool promoted_local_exclusions = false;
     std::string clearance_failure;
+    // Local exclusions may move the last failure to a different boundary.
+    // Keep the first corroborated collision available even with info logging
+    // disabled; otherwise its modeled/native evidence is silently overwritten.
+    std::string first_detailed_collision;
     NonplanarTopFailure clearance_failure_kind = NonplanarTopFailure::Clearance;
     // Restored planar patches can obstruct their neighbors. Rebuild and check
     // the complete candidate after each rejection, including all handoffs.
@@ -3603,8 +3609,10 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
         const bool refine_locally = attempt < 2 && !promoted_local_exclusions;
         // Refine only the obstructed corridors first. If these create new
         // boundary conflicts, bounded whole-domain rejection remains available.
-        if (!shell_clearance_valid(object, *cached, gantry, tmesh.its, clearance_failure, failed_domains,
+        if (!shell_clearance_valid(object, *cached, gantry, tmesh.its, clearance_failure, first_detailed_collision, failed_domains,
                                    failed_owners, failure, refine_locally)) {
+            if (!first_detailed_collision.empty() && clearance_failure != first_detailed_collision)
+                clearance_failure += "; first detailed collision: " + first_detailed_collision;
             clearance_failure_kind = failure;
             if (failure == NonplanarTopFailure::Geometry && !promoted_local_exclusions && attempt < 7 &&
                 !locally_rejected_owners.empty()) {

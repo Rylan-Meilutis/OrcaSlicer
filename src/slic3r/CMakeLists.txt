@@ -434,6 +434,7 @@ set(SLIC3R_GUI_SOURCES
     GUI/Notebook.hpp
     GUI/NotificationManager.cpp
     GUI/NotificationManager.hpp
+    GUI/WarpWarningState.hpp
     GUI/OAuthDialog.cpp
     GUI/OAuthDialog.hpp
     GUI/ObjectDataViewModel.cpp
