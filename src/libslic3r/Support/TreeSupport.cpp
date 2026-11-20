@@ -31,6 +31,7 @@
 #include "format.hpp"
 #include "ClipperUtils.hpp"
 #include "Fill/FillBase.hpp"
+#include "Fill/FillProgress.hpp"
 #include "I18N.hpp"
 #include "Layer.hpp"
 #include "MinimumSpanningTree.hpp"
@@ -39,6 +40,7 @@
 #include "SupportCommon.hpp"
 #include "TreeSupportCommon.hpp"
 #include "TreeSupport.hpp"
+#include "TreeSupportArcShelf.hpp"
 #include "TreeSupport3D.hpp"
 #include "BeltFloorContext.hpp"
 #include "libslic3r/libslic3r.h"
@@ -1758,10 +1760,30 @@ void TreeSupport::generate_toolpaths()
     BeltFloorContext belt_ctx;
     const bool belt_floor_active = belt_ctx.init(m_slicing_params, *m_print_config);
 
+    const bool arc_shelves = object_config.support_tree_arc_shelves.value &&
+        object_config.support_tree_arc_shelf_max_span.value > 0. && !belt_floor_active &&
+        object_config.support_bottom_z_distance.value > 0. && m_support_params.can_merge_support_regions;
+    ExPolygons grounded_support;
+    double previous_support_z = 0.;
+    const auto grounded_footprint = [](const SupportLayer &layer, const ExPolygons &below) {
+        ExPolygons grounded;
+        const ExPolygons islands = union_ex(layer.support_fills.polygons_covered_by_width());
+        for (const ExPolygon &island : islands)
+            if (layer.bottom_z() <= EPSILON ||
+                !intersection_ex(ExPolygons{island}, below).empty())
+                grounded.push_back(island);
+        return grounded;
+    };
+    if (arc_shelves)
+        for (size_t i = 0; i < m_raft_layers; ++i) {
+            const SupportLayer &layer = *m_object->get_support_layer(i);
+            if (std::abs(layer.bottom_z() - previous_support_z) > EPSILON) grounded_support.clear();
+            grounded_support = grounded_footprint(layer, grounded_support);
+            previous_support_z = layer.print_z;
+        }
+
     // generate tree support tool paths
-    tbb::parallel_for(
-        tbb::blocked_range<size_t>(m_raft_layers, m_object->support_layer_count()),
-        [&](const tbb::blocked_range<size_t>& range)
+    const auto generate_range = [&](const tbb::blocked_range<size_t>& range)
         {
             for (size_t layer_id = range.begin(); layer_id < range.end(); layer_id++) {
                 if (m_object->print()->canceled())
@@ -1770,11 +1792,14 @@ void TreeSupport::generate_toolpaths()
                 //m_object->print()->set_status(70, (boost::format(_u8L("Support: generate toolpath at layer %d")) % layer_id).str());
 
                 SupportLayer* ts_layer = m_object->get_support_layer(layer_id);
+                if (arc_shelves && std::abs(ts_layer->bottom_z() - previous_support_z) > EPSILON)
+                    grounded_support.clear();
                 Flow support_flow(support_extrusion_width, ts_layer->height, nozzle_diameter);
                 Flow interface_flow = support_material_interface_flow(m_object, ts_layer->height); // update flow using real support layer height
                 coordf_t support_spacing         = object_config.support_base_pattern_spacing.value + support_flow.spacing();
                 coordf_t support_density         = std::min(1., support_flow.spacing() / support_spacing);
                 ts_layer->support_fills.no_sort = false;
+                bool has_arc_shelf = false;
                 // ORCA: per-layer Fill instances to avoid shared-state races during interlaced interfaces.
                 std::shared_ptr<Fill> filler_interface = std::shared_ptr<Fill>(Fill::new_from_type(m_support_params.contact_fill_pattern));
                 std::shared_ptr<Fill> filler_Roof1stLayer = std::shared_ptr<Fill>(Fill::new_from_type(ipRectilinear));
@@ -1845,6 +1870,65 @@ void TreeSupport::generate_toolpaths()
 
                         Flow interface_base_flow = interface_as_base ? support_flow : interface_flow;
                         ExtrusionRole interface_role = interface_as_base ? erSupportMaterial : erSupportMaterialInterface;
+                        // Replace only an existing model-resting start, and only
+                        // after the lateral shelf has real deposited anchors and
+                        // ordered paths covering its landing. All failures retain
+                        // the ordinary floor paths below, including their gap.
+                        if (arc_shelves && !grounded_support.empty() &&
+                            std::abs(interface_base_flow.width() - support_flow.width()) < EPSILON) {
+                            ExPolygons keepout = union_ex(get_trim_support_regions(*m_object, ts_layer,
+                                object_config.support_top_z_distance.value,
+                                object_config.support_bottom_z_distance.value,
+                                object_config.support_object_xy_distance.value));
+                            // Slices of other objects may be prepared in parallel.
+                            // Use their immutable instance bounds conservatively,
+                            // checking every placement sharing these support paths.
+                            for (const PrintInstance &instance : m_object->instances())
+                                for (const PrintObject *other : m_object->print()->objects())
+                                    for (const PrintInstance &other_instance : other->instances()) {
+                                        if (&instance == &other_instance) continue;
+                                        const BoundingBoxf3 bounds = other_instance.get_bounding_box();
+                                        if (bounds.min.z() > ts_layer->print_z + object_config.support_top_z_distance.value ||
+                                            bounds.max.z() < ts_layer->bottom_z() - object_config.support_bottom_z_distance.value)
+                                            continue;
+                                        const double gap = object_config.support_object_xy_distance.value;
+                                        ExPolygon obstacle(Points{
+                                            Point::new_scale(bounds.min.x() - gap, bounds.min.y() - gap) - instance.shift,
+                                            Point::new_scale(bounds.max.x() + gap, bounds.min.y() - gap) - instance.shift,
+                                            Point::new_scale(bounds.max.x() + gap, bounds.max.y() + gap) - instance.shift,
+                                            Point::new_scale(bounds.min.x() - gap, bounds.max.y() + gap) - instance.shift});
+                                        keepout.push_back(std::move(obstacle));
+                                    }
+                            const auto shelf = plan_tree_support_arc_shelf(poly, grounded_support, keepout,
+                                object_config.support_tree_arc_shelf_max_span.value, interface_base_flow.width());
+                            if (shelf) {
+                                Polylines deposited;
+                                ts_layer->support_fills.collect_polylines(deposited);
+                                const FillProgressCallback progress = [this](FillProgressStage, size_t, size_t) {
+                                    throw_on_cancel();
+                                };
+                                Polylines paths = generate_tree_support_arc_shelf_paths(*shelf, poly,
+                                    interface_base_flow, m_print_config->resolution.value, &progress, deposited);
+                                if (!paths.empty()) {
+                                    auto shelf_fills = std::make_unique<ExtrusionEntityCollection>();
+                                    extrusion_entities_append_paths(shelf_fills->entities, paths, interface_role,
+                                        float(interface_base_flow.mm3_per_mm()), float(interface_base_flow.width()),
+                                        float(interface_base_flow.height()));
+                                    for (ExtrusionEntity *entity : shelf_fills->entities) {
+                                        auto *path = static_cast<ExtrusionPath *>(entity);
+                                        path->support_arc_shelf = true;
+                                        path->set_reverse();
+                                    }
+                                    shelf_fills->no_sort = true;
+                                    append(ts_layer->lslices, union_ex(shelf_fills->polygons_covered_by_width()));
+                                    ts_layer->lslices = union_ex(ts_layer->lslices);
+                                    ts_layer->support_fills.entities.push_back(shelf_fills.release());
+                                    ts_layer->support_fills.no_sort = true;
+                                    has_arc_shelf = true;
+                                    continue;
+                                }
+                            }
+                        }
                         fill_expolygons_generate_paths(ts_layer->support_fills.entities, polys,
                             filler_interface.get(), fill_params, interface_role, interface_base_flow);
                     } else if (area_group.type == SupportLayer::RoofType) {
@@ -1956,9 +2040,19 @@ void TreeSupport::generate_toolpaths()
                 if (ts_layer->support_fills.no_sort == false) {
                     chain_and_reorder_extrusion_entities(ts_layer->support_fills.entities);
                 }
+                if (arc_shelves) {
+                    if (has_arc_shelf)
+                        ts_layer->support_islands = union_ex(ts_layer->support_fills.polygons_covered_by_width());
+                    grounded_support = grounded_footprint(*ts_layer, grounded_support);
+                    previous_support_z = ts_layer->print_z;
+                }
             }
-        }
-    );
+        };
+    const tbb::blocked_range<size_t> layers(m_raft_layers, m_object->support_layer_count());
+    // The opt-in planner consumes actual preceding-layer extrusion, not nominal
+    // filled polygons. Keep the existing parallel path entirely unchanged off.
+    if (arc_shelves) generate_range(layers);
+    else tbb::parallel_for(layers, generate_range);
 }
 
 void TreeSupport::move_bounds_to_contact_nodes(std::vector<TreeSupport3D::SupportElements> &move_bounds,

@@ -7,6 +7,7 @@
 #include <boost/log/trivial.hpp>
 #include <algorithm>
 #include <cstdint>
+#include <cstddef>
 #include <iostream>
 #include <cassert>
 #include <cinttypes>
@@ -14,6 +15,8 @@
 #include <utility>
 
 #include "../Line.hpp"
+#include "libslic3r/Exception.hpp"
+#include "libslic3r/I18N.hpp"
 #include "libslic3r/Arachne/utils/HalfEdge.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Arachne/utils/HalfEdgeNode.hpp"
@@ -233,31 +236,36 @@ void SkeletalTrapezoidationGraph::collapseSmallEdges(coord_t snap_dist)
         }
         
         edge_t* quad_start = &*edge_it;
-        edge_t* quad_end = quad_start; while (quad_end->next) quad_end = quad_end->next;
+        edge_t* quad_end = quad_start;
+        size_t quad_size = 1;
+        while (quad_end->next) {
+            quad_end = quad_end->next;
+            if (++quad_size > edges.size())
+                throw InvalidArgument(L("Arachne cell has a cyclic edge chain."));
+        }
+        if (!quad_start->from || !quad_start->to || !quad_end->from || !quad_end->to)
+            throw InvalidArgument(L("Arachne cell has missing endpoint nodes."));
         edge_t* quad_mid = (quad_start->next == quad_end)? nullptr : quad_start->next;
+        if (quad_mid && (!quad_mid->from || !quad_mid->to))
+            throw InvalidArgument(L("Arachne cell has missing endpoint nodes."));
 
         bool edge_it_is_updated = false;
         if (quad_mid && should_collapse(quad_mid->from, quad_mid->to))
         {
-            assert(quad_mid->twin);
-            if(!quad_mid->twin)
-            {
-                BOOST_LOG_TRIVIAL(warning) << "Encountered quad edge without a twin.";
-                continue; //Prevent accessing unallocated memory.
-            }
-            int count = 0;
+            // Degenerate Voronoi cells may lack a boundary twin. Reject the
+            // candidate before rewiring or erasing nodes, rather than crashing
+            // (or leaving the iterator stuck on the same invalid cell).
+            if (quad_mid->from == quad_mid->to || !quad_mid->twin || !quad_mid->prev || !quad_mid->next ||
+                !quad_mid->twin->prev || !quad_mid->twin->next)
+                throw InvalidArgument(L("Arachne cell has incomplete edge topology."));
+            size_t fan_size = 0;
+            for (edge_t* edge = quad_end; edge && edge != quad_mid->twin; edge = edge->twin->next)
+                if (!edge->twin || ++fan_size > edges.size())
+                    throw InvalidArgument(L("Arachne cell has an invalid incident edge chain."));
             for (edge_t* edge_from_3 = quad_end; edge_from_3 && edge_from_3 != quad_mid->twin; edge_from_3 = edge_from_3->twin->next)
             {
                 edge_from_3->from = quad_mid->from;
                 edge_from_3->twin->to = quad_mid->from;
-                if (count > 50)
-                {
-                    std::cerr << edge_from_3->from->p << " - " << edge_from_3->to->p << '\n';
-                }
-                if (++count > 1000) 
-                {
-                    break;
-                }
             }
 
             // o-o > collapse top
@@ -293,6 +301,12 @@ void SkeletalTrapezoidationGraph::collapseSmallEdges(coord_t snap_dist)
         //  o o
         if ( should_collapse(quad_start->from, quad_end->to) && should_collapse(quad_start->to, quad_end->from))
         { // Collapse start and end edges and remove whole cell
+
+            if (quad_start == quad_end || quad_start->from == quad_end->to ||
+                !quad_start->twin || !quad_end->twin ||
+                (quad_end->from->incident_edge == quad_end && !quad_end->twin->next &&
+                 (!quad_end->prev || !quad_end->prev->twin)))
+                throw InvalidArgument(L("Arachne cell has incomplete boundary topology."));
 
             quad_start->twin->to = quad_end->to;
             quad_end->to->incident_edge = quad_end->twin;

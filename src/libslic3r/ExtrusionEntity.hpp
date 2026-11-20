@@ -7,6 +7,7 @@
 #include "Polyline.hpp"
 
 #include <assert.h>
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <cstddef>
@@ -228,6 +229,10 @@ public:
     // The path follows the model's actual top surface. It shares the variable-Z
     // transport machinery with Z contouring, but keeps normal bead volume.
     bool nonplanar_surface = false;
+    // An ordered curved-shell course from the Unlayered top-layer planner.
+    bool nonplanar_shell = false;
+    // Curved-shell volume multiplier for each XY segment; empty means unity.
+    std::vector<float> np_flow;
     // A geometrically planar foundation that belongs to the non-planar
     // dependency graph. The graph still uses nonplanar_surface to preserve
     // replacement ownership, while this explicit marker lets G-code and
@@ -282,6 +287,9 @@ public:
     // Preview-only marker for walls whose geometry was changed by localized
     // shrinkage mitigation. The functional extrusion role remains unchanged.
     bool shrinkage_compensation = false;
+    // Sacrificial arc shelf: retain the support role/tool, but use arc speed and
+    // cooling while depositing this ordered support path.
+    bool support_arc_shelf = false;
 
     ExtrusionPath() : mm3_per_mm(-1), width(-1), height(-1), m_role(erNone), m_no_extrusion(false) {}
     ExtrusionPath(ExtrusionRole role) : mm3_per_mm(-1), width(-1), height(-1), m_role(role), m_no_extrusion(false) {}
@@ -298,6 +306,8 @@ public:
         , z_contoured(rhs.z_contoured)
         , contour_z_generated(rhs.contour_z_generated)
         , nonplanar_surface(rhs.nonplanar_surface)
+        , nonplanar_shell(rhs.nonplanar_shell)
+        , np_flow(rhs.np_flow)
         , nonplanar_schedule_owned(rhs.nonplanar_schedule_owned)
         , nonplanar_replacement_remainder(rhs.nonplanar_replacement_remainder)
         , nonplanar_transition(rhs.nonplanar_transition)
@@ -312,6 +322,7 @@ public:
         , nonplanar_infill(rhs.nonplanar_infill)
         , nonplanar_interlocking_wall(rhs.nonplanar_interlocking_wall)
         , shrinkage_compensation(rhs.shrinkage_compensation)
+        , support_arc_shelf(rhs.support_arc_shelf)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -327,6 +338,8 @@ public:
         , z_contoured(rhs.z_contoured)
         , contour_z_generated(rhs.contour_z_generated)
         , nonplanar_surface(rhs.nonplanar_surface)
+        , nonplanar_shell(rhs.nonplanar_shell)
+        , np_flow(rhs.np_flow)
         , nonplanar_schedule_owned(rhs.nonplanar_schedule_owned)
         , nonplanar_replacement_remainder(rhs.nonplanar_replacement_remainder)
         , nonplanar_transition(rhs.nonplanar_transition)
@@ -341,6 +354,7 @@ public:
         , nonplanar_infill(rhs.nonplanar_infill)
         , nonplanar_interlocking_wall(rhs.nonplanar_interlocking_wall)
         , shrinkage_compensation(rhs.shrinkage_compensation)
+        , support_arc_shelf(rhs.support_arc_shelf)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -356,6 +370,8 @@ public:
         , z_contoured(rhs.z_contoured)
         , contour_z_generated(rhs.contour_z_generated)
         , nonplanar_surface(rhs.nonplanar_surface)
+        , nonplanar_shell(rhs.nonplanar_shell)
+        , np_flow(rhs.np_flow)
         , nonplanar_schedule_owned(rhs.nonplanar_schedule_owned)
         , nonplanar_replacement_remainder(rhs.nonplanar_replacement_remainder)
         , nonplanar_transition(rhs.nonplanar_transition)
@@ -370,6 +386,7 @@ public:
         , nonplanar_infill(rhs.nonplanar_infill)
         , nonplanar_interlocking_wall(rhs.nonplanar_interlocking_wall)
         , shrinkage_compensation(rhs.shrinkage_compensation)
+        , support_arc_shelf(rhs.support_arc_shelf)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -385,6 +402,8 @@ public:
         , z_contoured(rhs.z_contoured)
         , contour_z_generated(rhs.contour_z_generated)
         , nonplanar_surface(rhs.nonplanar_surface)
+        , nonplanar_shell(rhs.nonplanar_shell)
+        , np_flow(rhs.np_flow)
         , nonplanar_schedule_owned(rhs.nonplanar_schedule_owned)
         , nonplanar_replacement_remainder(rhs.nonplanar_replacement_remainder)
         , nonplanar_transition(rhs.nonplanar_transition)
@@ -399,6 +418,7 @@ public:
         , nonplanar_infill(rhs.nonplanar_infill)
         , nonplanar_interlocking_wall(rhs.nonplanar_interlocking_wall)
         , shrinkage_compensation(rhs.shrinkage_compensation)
+        , support_arc_shelf(rhs.support_arc_shelf)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -415,6 +435,8 @@ public:
         this->z_contoured = rhs.z_contoured;
         this->contour_z_generated = rhs.contour_z_generated;
         this->nonplanar_surface = rhs.nonplanar_surface;
+        this->nonplanar_shell = rhs.nonplanar_shell;
+        this->np_flow = rhs.np_flow;
         this->nonplanar_schedule_owned = rhs.nonplanar_schedule_owned;
         this->nonplanar_replacement_remainder = rhs.nonplanar_replacement_remainder;
         this->nonplanar_transition = rhs.nonplanar_transition;
@@ -429,6 +451,7 @@ public:
         this->nonplanar_infill = rhs.nonplanar_infill;
         this->nonplanar_interlocking_wall = rhs.nonplanar_interlocking_wall;
         this->shrinkage_compensation = rhs.shrinkage_compensation;
+        this->support_arc_shelf = rhs.support_arc_shelf;
         this->overhang_degree = rhs.overhang_degree;
         this->curve_degree = rhs.curve_degree;
         this->polyline = rhs.polyline;
@@ -446,6 +469,8 @@ public:
         this->z_contoured = rhs.z_contoured;
         this->contour_z_generated = rhs.contour_z_generated;
         this->nonplanar_surface = rhs.nonplanar_surface;
+        this->nonplanar_shell = rhs.nonplanar_shell;
+        this->np_flow = rhs.np_flow;
         this->nonplanar_schedule_owned = rhs.nonplanar_schedule_owned;
         this->nonplanar_replacement_remainder = rhs.nonplanar_replacement_remainder;
         this->nonplanar_transition = rhs.nonplanar_transition;
@@ -460,6 +485,7 @@ public:
         this->nonplanar_infill = rhs.nonplanar_infill;
         this->nonplanar_interlocking_wall = rhs.nonplanar_interlocking_wall;
         this->shrinkage_compensation = rhs.shrinkage_compensation;
+        this->support_arc_shelf = rhs.support_arc_shelf;
         this->overhang_degree = rhs.overhang_degree;
         this->curve_degree = rhs.curve_degree;
         this->polyline = std::move(rhs.polyline);
@@ -470,7 +496,7 @@ public:
 	ExtrusionEntity* clone() const override { return new ExtrusionPath(*this); }
     // Create a new object, initialize it with this object using the move semantics.
 	ExtrusionEntity* clone_move() override { return new ExtrusionPath(std::move(*this)); }
-    void reverse() override { this->polyline.reverse(); }
+    void reverse() override { this->polyline.reverse(); std::reverse(np_flow.begin(), np_flow.end()); }
     Point first_point() const override { return this->polyline.points.front().to_point(); }
     const Point3& first_point3() const override { return this->polyline.points.front(); }
     Point last_point() const override { return this->polyline.points.back().to_point(); }
@@ -505,7 +531,14 @@ public:
     void   collect_polylines(Polylines &dst) const override { if (! this->polyline.empty()) dst.emplace_back(this->polyline.to_polyline()); }
     void   collect_points(Points &dst) const override;
     void   collect_points3(Points3 &dst) const { append(dst, this->polyline.points); }
-    double total_volume() const override { return mm3_per_mm * unscale<double>(length()); }
+    double total_volume() const override {
+        if (!nonplanar_shell) return mm3_per_mm * unscale<double>(length());
+        double volume = 0.;
+        for (size_t i = 1; i < polyline.points.size(); ++i)
+            volume += unscale<double>((polyline.points[i].to_point() - polyline.points[i-1].to_point()).cast<double>().norm()) *
+                      (np_flow.empty() ? 1. : np_flow.at(i-1));
+        return volume * mm3_per_mm;
+    }
 
     //BBS: add new simplifing method by fitting arc
     void simplify_by_fitting_arc(double tolerance);

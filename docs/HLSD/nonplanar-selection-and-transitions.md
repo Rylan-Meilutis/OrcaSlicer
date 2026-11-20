@@ -1,10 +1,14 @@
 # Non-planar selection and transitions
 
-Experimental surface-following slicing remains quarantined: the normal UI does
+The legacy `NonplanarSurface` surface-following planner remains quarantined: the normal UI does
 not offer its modes, and print validation rejects imported enabled settings.
 The internal planner and tests retain the implementation independently of that
 availability gate. This is fixed-nozzle, three-axis surface following, not
 rotary-axis or tilted-chunk slicing.
+
+This document describes that legacy planner, not the independently configured
+`NonplanarTop` curved-top engine (`nonplanar_layers`) or the declarative tilted
+segments. Those paths do not remove the legacy settings' validation gate.
 
 ## Course ownership
 

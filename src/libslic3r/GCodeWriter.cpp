@@ -96,23 +96,57 @@ void GCodeWriter::set_kinematics(std::unique_ptr<MachineKinematics> kinematics)
 // Kept as the writer-facing name for "this move must emit every axis word".
 bool GCodeWriter::has_axis_remap() const
 {
-    return m_kinematics->must_emit_all_axes();
+    return m_has_slice_frame || m_kinematics->must_emit_all_axes();
+}
+
+void GCodeWriter::set_slice_frame(const Transform3d &frame)
+{
+    if (frame.matrix().isApprox(m_slice_frame.matrix()))
+        return;
+    const Vec3d physical = m_slice_frame * m_pos;
+    m_slice_frame = frame;
+    m_has_slice_frame = !frame.matrix().isApprox(Transform3d::Identity().matrix());
+    m_pos = frame.inverse() * physical;
+    // A slice-normal hop from the preceding segment cannot be carried into a
+    // differently tilted frame. Physical position is preserved above.
+    m_lifted = m_to_lift = 0.;
+}
+
+std::string GCodeWriter::travel_to_clearance_position(const Vec3d &position, const std::string &comment)
+{
+    // The caller has checked this exact physical segment, so do not add a
+    // wipe, delayed lift, or an intermediate slice-frame XY/Z move.
+    const Vec3d delta = position - m_slice_frame * m_pos;
+    m_pos = m_slice_frame.inverse() * position;
+    m_lifted = m_to_lift = 0.;
+    set_current_position_clear(true);
+    GCodeG1Formatter w(high_precision());
+    w.emit_xyz(Vec3d(position.x() - m_x_offset, position.y() - m_y_offset, position.z()));
+    double speed = config.travel_speed.get_at(m_cached_extruder_idx);
+    const double z_speed = config.travel_speed_z.get_at(m_cached_extruder_idx);
+    if (z_speed > 0. && std::abs(delta.z()) > EPSILON)
+        speed = std::min(speed, z_speed * delta.norm() / std::abs(delta.z()));
+    w.emit_f(speed * 60.);
+    w.emit_comment(GCodeWriter::full_gcode_comment, comment);
+    return w.string();
 }
 
 std::optional<Vec3d> GCodeWriter::quantized_clearance_position(const Vec3d &position) const
 {
     const MachineKinematics *kinematics = m_kinematics.get();
     if (!kinematics || typeid(*kinematics) != typeid(CartesianKinematics) ||
-        has_axis_remap() || !position.allFinite())
+        m_kinematics->must_emit_all_axes() || !position.allFinite())
         return std::nullopt;
-    return Vec3d(GCodeFormatter::quantize_xyz(position.x() - m_x_offset, high_precision()) + m_x_offset,
-                 GCodeFormatter::quantize_xyz(position.y() - m_y_offset, high_precision()) + m_y_offset,
-                 GCodeFormatter::quantize_xyz(position.z(), high_precision()));
+    const Vec3d physical = m_slice_frame * position;
+    return Vec3d(GCodeFormatter::quantize_xyz(physical.x() - m_x_offset, high_precision()) + m_x_offset,
+                 GCodeFormatter::quantize_xyz(physical.y() - m_y_offset, high_precision()) + m_y_offset,
+                 GCodeFormatter::quantize_xyz(physical.z(), high_precision()));
 }
 
 Vec3d GCodeWriter::apply_axis_remap(const Vec3d &pos) const
 {
-    return m_kinematics->to_machine(pos);
+    const Vec3d offset(m_x_offset, m_y_offset, 0.);
+    return m_kinematics->to_machine(m_has_slice_frame ? Vec3d(m_slice_frame * (pos + offset) - offset) : pos);
 }
 
 bool GCodeWriter::supports_separate_travel_acceleration(GCodeFlavor flavor)
@@ -275,6 +309,18 @@ bool GCodeWriter::spiral_lift_fits_printable_area(const Vec2d &center, double ra
         if (Line::distance_to_squared(c, pts[i], pts[(i + 1) % n]) < r2)
             return false;
     return true;
+}
+
+bool GCodeWriter::clearance_segment_fits_printable_area(const Vec3d &start, const Vec3d &end) const
+{
+    const Polygon *area = active_printable_area();
+    if (!area || !start.allFinite() || !end.allFinite())
+        return false;
+    const Point a = Point::new_scale(start.x() - m_x_offset, start.y() - m_y_offset);
+    const Point b = Point::new_scale(end.x() - m_x_offset, end.y() - m_y_offset);
+    if (!area->contains(a) || !area->contains(b))
+        return false;
+    return a == b || polygon_is_convex(*area) || diff_pl(Polylines{Polyline{a, b}}, Polygons{*area}).empty();
 }
 
 void GCodeWriter::set_extruders(std::vector<unsigned int> extruder_ids)
@@ -1413,7 +1459,7 @@ void GCodeWriter::extrude_arc_to_xy(std::string &out, const Vec2d& point, const 
     // its diameter and a full circle a stationary blob -- so approximate the arc
     // with linear segments bounded by a chord tolerance, splitting dE between
     // them in proportion to arc length.
-    if (! m_kinematics->supports_arc_moves()) {
+    if (m_has_slice_frame || ! m_kinematics->supports_arc_moves()) {
         this->extrude_arc_as_polyline(out, point, center_offset, dE, is_ccw, comment, force_no_extrusion);
         return;
     }

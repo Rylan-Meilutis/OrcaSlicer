@@ -92,9 +92,10 @@ void PrintRegion::collect_object_printing_extruders(const PrintConfig &print_con
     }
     if (region_config.sparse_infill_density.value > 0)
     	emplace_extruder(region_config.sparse_infill_filament_id);
-    if (region_config.sparse_infill_density.value > 0 || region_config.top_shell_layers.value > 0 || region_config.bottom_shell_layers.value > 0)
+    const bool has_top_shell = region_config.top_shell_layers.value > 0 || region_config.nonplanar_layers.value;
+    if (region_config.sparse_infill_density.value > 0 || has_top_shell || region_config.bottom_shell_layers.value > 0)
     	emplace_extruder(region_config.internal_solid_filament_id);
-    if (region_config.top_shell_layers.value > 0)
+    if (has_top_shell)
     	emplace_extruder(region_config.top_surface_filament_id);
     if (region_config.bottom_shell_layers.value > 0)
     	emplace_extruder(region_config.bottom_surface_filament_id);

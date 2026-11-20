@@ -606,6 +606,10 @@ void Layer::simplify_support_entity_collection(ExtrusionEntityCollection* entity
 //BBS: method to simplify support path
 void Layer::simplify_support_path(ExtrusionPath * path)
 {
+    // Shelf endpoints and short lead-ins were validated in deposition order.
+    // Coarser generic support simplification can move them off their anchors.
+    if (path->support_arc_shelf)
+        return;
     const auto &print_config = this->object()->print()->config();
     const bool spiral_mode = print_config.spiral_mode;
     const bool enable_arc_fitting = print_config.enable_arc_fitting.value == ArcFittingMode::Enabled;

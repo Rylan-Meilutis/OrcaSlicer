@@ -2,6 +2,7 @@
 
 #include <string>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -42,6 +43,10 @@ struct SequentialGantryGeometry
 
 // Expand a convex footprint by a rectangle in machine space.
 Polygon sequential_clearance_hull(const Polygon &footprint, const Vec2d &half_extent);
+
+// Conservative sweep of a nozzle-centred toolhead band along an XY move.
+// Uses the same convex endpoint hull as the exact toolhead collision checks.
+Polygon swept_toolhead_polygon(const Polygon &shape, const Point &from, const Point &to);
 
 // Converts a nozzle-centred STL into conservative horizontal collision bands.
 // The model's lowest Z is treated as the nozzle tip. Each generated footprint
@@ -87,6 +92,31 @@ struct ToolheadClearanceFallback
     double angle_degrees = 0.;
 };
 
+// Broadphase for one append-only obstacle list. Existing obstacle geometry and
+// metadata must remain immutable (lazy footprint materialization is allowed).
+// The exact collision predicates remain authoritative; returned indices retain
+// source ordering and refer to the original obstacle vector, not its addresses.
+// Intended for geometry-based checks with nonnegative vertical/contact
+// tolerances and zero additional XY clearance; a
+// fallback envelope or a widened clearance requires an unfiltered exact check.
+class ToolheadObstacleBroadphase
+{
+public:
+    explicit ToolheadObstacleBroadphase(const SequentialGantryGeometry &gantry);
+    void select(const Vec3d &start, const Vec3d &end,
+                const std::vector<PrintedToolpathObstacle> &obstacles,
+                std::vector<const PrintedToolpathObstacle *> &candidates,
+                std::vector<size_t> &indices);
+private:
+    struct Band { double height; BoundingBox bounds; };
+    struct Obstacle { double top; BoundingBox bounds; bool valid; };
+    std::vector<Band> m_bands;
+    std::vector<Obstacle> m_obstacles;
+    double m_top = -std::numeric_limits<double>::infinity();
+    double m_lowest_band = 0.;
+    bool m_valid = false;
+};
+
 // Builds the rotationally symmetric non-planar fallback used when a printer
 // has no detailed gantry geometry. The cone starts at the physical nozzle tip;
 // the much larger sequential-print clearance radius is intentionally not used.
@@ -129,6 +159,41 @@ ToolheadCollision check_toolhead_clearance(
     const ToolheadClearanceFallback          &fallback = {},
     double                                    vertical_epsilon = 1e-4,
     double                                    xy_clearance = 0.);
+
+// Deposition allows at most 0.04 mm of contact at the height-zero nozzle tip,
+// bounded further by the deposited layer height. Every upper gantry band keeps
+// the strict 1e-4 mm tolerance. This allowance must never be used for travel.
+ToolheadCollision check_nonplanar_deposition_clearance(
+    const Vec3d &start, const Vec3d &end, const SequentialGantryGeometry &gantry,
+    const std::vector<PrintedToolpathObstacle> &obstacles, double layer_height);
+ToolheadCollision check_nonplanar_deposition_clearance(
+    const Vec3d &start, const Vec3d &end, const SequentialGantryGeometry &gantry,
+    const std::vector<const PrintedToolpathObstacle *> &obstacles, double layer_height);
+
+// Check each segment against the already deposited prefix of this same path,
+// including the earlier portion of the current descending segment.
+// collision_segment is the failing endpoint index (1..N-1), or zero for invalid
+// geometry. obstacle_index identifies the obstructing segment's starting index
+// (which may be collision_segment-1 for a self-obstructing descent).
+// Flat/rising paths avoid constructing prefix obstacles when height alone
+// proves that no earlier bead can intersect any nonnegative toolhead band.
+ToolheadCollision check_toolpath_self_clearance(
+    const std::vector<Vec3d> &points, double line_width,
+    const SequentialGantryGeometry &gantry, double layer_height,
+    size_t *collision_segment = nullptr,
+    const std::function<void()> &throw_if_canceled = {});
+
+// Only a vertical upward departure from an already validated extrusion
+// endpoint may retain its bounded tip contact while separating from the bead.
+// All other moves use strict travel clearance, including lateral escapes.
+ToolheadCollision check_nonplanar_departure_clearance(
+    const Vec3d &start, const Vec3d &end, const Vec3d &validated_endpoint,
+    const SequentialGantryGeometry &gantry, const std::vector<PrintedToolpathObstacle> &obstacles,
+    double layer_height);
+ToolheadCollision check_nonplanar_departure_clearance(
+    const Vec3d &start, const Vec3d &end, const Vec3d &validated_endpoint,
+    const SequentialGantryGeometry &gantry, const std::vector<const PrintedToolpathObstacle *> &obstacles,
+    double layer_height);
 
 // Convenience helpers for validating and then recording an ordered extrusion
 // path. Points are absolute machine-space positions. The recorded obstacle is

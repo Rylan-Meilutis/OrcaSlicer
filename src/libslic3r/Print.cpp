@@ -6,6 +6,7 @@
 
 #include "PrintBase.hpp"
 #include <utility>
+#include <initializer_list>
 #include <string>
 #include <mutex>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "calib.hpp"
 #include <cassert>
 #include "CustomGCode.hpp"
+#include "CutPlaneSegmentation.hpp"
 #include "ObjectID.hpp"
 #include <cstddef>
 #include "Point.hpp"
@@ -83,6 +85,7 @@
 #include "Utils.hpp"
 #include "PrintConfig.hpp"
 #include "SequentialGantryGeometry.hpp"
+#include "NonplanarGantryGeometry.hpp"
 #include "MaterialType.hpp"
 #include "Model.hpp"
 #include "format.hpp"
@@ -524,6 +527,14 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "filament_shrinkage_compensation_z"
             || opt_key == "resolution"
             || opt_key == "precise_z_height"
+            // These bounds decide which curved slices can replace planar
+            // material, so changing a collision model must regenerate slices.
+            || opt_key == "sequential_print_gantry_model"
+            || opt_key == "sequential_print_gantry_geometry"
+            || opt_key == "nonplanar_toolhead_clearance_angle"
+            || opt_key == "enable_nonplanar"
+            || opt_key == "nonplanar_virtual_max_angle"
+            || opt_key == "nonplanar_virtual_max_z"
             // Spiral Vase forces different kind of slicing than the normal model:
             // In Spiral Vase mode, holes are closed and only the largest area contour is kept at each layer.
             // Therefore toggling the Spiral Vase on / off requires complete reslicing.
@@ -2203,8 +2214,25 @@ bool Print::wipe_tower_certain_before_slicing() const
     return extruders.size() > 1;
 }
 
+static std::optional<StringObjectException> invalid_shrinkage_compensation(const PrintConfig &config)
+{
+    for (const char *key : {"filament_shrink", "filament_shrinkage_compensation_z"}) {
+        const auto &values = config.option<ConfigOptionPercents>(key)->values;
+        const ConfigOptionDef &definition = *print_config_def.get(key);
+        for (size_t i = 0; i < values.size(); ++i)
+            if (!std::isfinite(values[i]) || values[i] < definition.min || values[i] > definition.max)
+                return StringObjectException{
+                    // TRN: %1% is the filament number, %2% and %3% are the allowed percentage limits.
+                    Slic3r::format(_u8L("Filament %1% has an invalid shrinkage value. Enter the remaining size after cooling, between %2% and %3% percent. Use 100 for no compensation, or 99.78 for 0.22 percent shrinkage."),
+                        i + 1, definition.min, definition.max), nullptr, key};
+    }
+    return std::nullopt;
+}
+
 StringObjectException Print::validate(std::vector<StringObjectException> *warnings, Polygons* collison_polygons, std::vector<std::pair<Polygon, float>>* height_polygons) const
 {
+    if (const auto error = invalid_shrinkage_compensation(m_config))
+        return *error;
     auto add_warning = [warnings](StringObjectException w) {
         w.is_warning = true;
         if (warnings != nullptr)
@@ -2263,6 +2291,102 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
             [](unsigned char c) { return c < 32 || c == 127; }))
         return {L("G-code printer model must be a single line without control characters."),
                 nullptr, "gcode_printer_model"};
+
+    if (m_default_region_config.layer_rotation_b.value != 0. || m_default_region_config.layer_rotation_c.value != 0.)
+        return {L("Segment build directions must be set on individual parts, not the process preset."),
+                nullptr, "layer_rotation_b"};
+    for (const PrintObject *object : m_objects) {
+        const auto &config = object->model_object()->config;
+        for (const char *key : {"layer_rotation_b", "layer_rotation_c"})
+            if (config.has(key) && config.opt_float(key) != 0.)
+                return {L("Segment build directions must be set on individual parts, not the assembly."),
+                        object->model_object(), key};
+    }
+    const bool curved_top_requested = std::any_of(m_print_regions.begin(), m_print_regions.end(),
+        [](const PrintRegion *region) { return region->config().nonplanar_layers.value; });
+    const bool tilted_segments_requested = std::any_of(m_objects.begin(), m_objects.end(),
+        [](const PrintObject *object) {
+            return object->model_object()->cut_planes.active() || object_has_directed_parts(*object->model_object());
+        });
+    if (tilted_segments_requested && !m_config.enable_nonplanar)
+        return {L("This object has tilted segments. Enable tilted segments in Printer settings or remove the object's segment directions."),
+                nullptr, "enable_nonplanar"};
+    if (tilted_segments_requested && std::any_of(m_objects.begin(), m_objects.end(), [&](const PrintObject *object) {
+            return object->model_object() != m_objects.front()->model_object() || object->instances().size() != 1;
+        }))
+        return {L("Tilted segments currently require one object instance on the plate. Slice other objects separately."),
+                nullptr, "enable_nonplanar"};
+    if (tilted_segments_requested && m_config.automatic_warp_mitigation)
+        return {L("Tilted segments currently require automatic warp mitigation to be disabled. Its bed-adhesion helpers are not generated in tilted segment coordinates."),
+                nullptr, "automatic_warp_mitigation"};
+    if (curved_top_requested || tilted_segments_requested) {
+        const SequentialGantryGeometry gantry = load_nonplanar_gantry_geometry(m_config);
+        if (!gantry.validation_error().empty() || gantry.slices.front().height > EPSILON)
+            return {L("Non-planar printing requires a valid toolhead and gantry model. Select a model in Printer settings before slicing."),
+                    nullptr, "sequential_print_gantry_model"};
+        if (m_config.belt_printer || m_config.build_plate_tilt_x.value != 0. || m_config.build_plate_tilt_y.value != 0. ||
+            m_config.gcode_remap_x.value != RemapAxis::PosX || m_config.gcode_remap_y.value != RemapAxis::PosY ||
+            m_config.gcode_remap_z.value != RemapAxis::PosZ)
+            return {L("Non-planar printing requires unmodified Cartesian XYZ coordinates. Disable belt printing, build plate tilt and axis remapping."),
+                    nullptr, "nonplanar_layers"};
+        if (m_config.spiral_mode)
+            return {L("Non-planar printing cannot be combined with spiral vase mode."),
+                    nullptr, "nonplanar_layers"};
+        if (tilted_segments_requested && extruders.size() != 1)
+            return {L("Tilted segments currently require a single filament. Curved top layers support multiple filaments."),
+                    nullptr, "enable_nonplanar"};
+        // Layer hooks are checked after template expansion during export. Raw
+        // conditionals are not motion; their generated commands determine safety.
+        for (const PrintObject *object : m_objects) {
+            const ModelObject *model_object = object->model_object();
+            const bool segmented = model_object->cut_planes.active() || object_has_directed_parts(*model_object);
+            if (segmented && !object->cut_segment())
+                return {L("The requested tilted segments could not be generated. Check that the cut planes intersect the model and that each segment has a valid build direction."),
+                        model_object, "layer_rotation_b"};
+            if (segmented && (object->config().enable_support || object->config().raft_layers.value > 0 ||
+                              model_object->has_custom_layering()))
+                return {L("Tilted segments cannot currently be combined with supports, rafts, variable layer heights or height-range settings."),
+                        model_object, "layer_rotation_b"};
+            if (segmented && (m_config.skirt_loops.value > 0 || object->config().brim_type.value != btNoBrim))
+                return {L("Tilted segments currently require skirts and brims to be disabled."),
+                        model_object, "layer_rotation_b"};
+            if (const CutSegmentDescriptor *segment = object->cut_segment()) {
+                const Vec3d normal = (object->trafo().linear().inverse().transpose() * segment->build_normal).normalized();
+                const double tilt = std::acos(std::clamp(normal.z(), -1., 1.)) * 180. / PI;
+                double limit = 89.;
+                if (m_config.nonplanar_virtual_max_angle.value > 0.)
+                    limit = std::min(limit, m_config.nonplanar_virtual_max_angle.value);
+                if (!normal.allFinite() || tilt > limit + EPSILON)
+                    return {L("A segment's build tilt exceeds the printer's non-planar angle limit."),
+                            model_object, "nonplanar_virtual_max_angle"};
+            }
+            const auto regions = object->all_regions();
+            const bool curved = std::any_of(regions.begin(), regions.end(),
+                [](const auto &region) { return region.get().config().nonplanar_layers.value; });
+            if (curved && segmented)
+                return {L("Curved top layers and tilted segments cannot currently be combined on the same object."),
+                        model_object, "nonplanar_layers"};
+            if (curved && object->config().raft_layers.value > 0)
+                return {L("Curved top layers cannot currently be combined with a raft."),
+                        model_object, "nonplanar_layers"};
+        }
+        for (const PrintRegion *region : m_print_regions) {
+            const auto &config = region->config();
+            if (tilted_segments_requested &&
+                (config.perimeter_layering != PerimeterLayeringMode::Standard || config.seam_slope_type != SeamScarfType::None))
+                return {L("Tilted segments currently require standard perimeter layering without scarf seams."),
+                        nullptr, "perimeter_layering"};
+            if (config.nonplanar_layers && config.perimeter_layering != PerimeterLayeringMode::Standard &&
+                config.perimeter_layering != PerimeterLayeringMode::Brick)
+                return {L("Curved top layers currently support standard or brick perimeter layering."),
+                        nullptr, "perimeter_layering"};
+            if ((config.nonplanar_layers && config.nonplanar_hold_back) ||
+                (config.top_surface_z_mode != TopSurfaceZMode::Disabled &&
+                 (tilted_segments_requested || config.top_surface_z_mode != TopSurfaceZMode::ZContouring)))
+                return {L("Non-planar printing cannot currently be combined with raised-feature holdback or other top-surface Z modes."),
+                        nullptr, "nonplanar_layers"};
+        }
+    }
 
     // Keep old projects readable, but do not let imported or cloud presets
     // bypass the temporary UI quarantine of unqualified non-planar paths.
@@ -2717,11 +2841,11 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
         if (shrinkage_compensation_z != 1. && compensated_max_z > this->config().printable_height + EPSILON &&
             uncompensated_max_z <= this->config().printable_height + EPSILON) {
             // The object exceeds the maximum build volume height because of shrinkage compensation.
-            return StringObjectException{
+            add_warning(StringObjectException{
                 Slic3r::format(_u8L("While the object %1% itself fits the build volume, it exceeds the maximum build volume height because of material shrinkage compensation."), print_object.model_object()->name),
                 print_object.model_object(),
-                ""
-            };
+                "filament_shrinkage_compensation_z"
+            });
         } else if (compensated_max_z > this->config().printable_height + EPSILON) {
             return StringObjectException{
                 last_layer_below_max ?
@@ -3535,6 +3659,20 @@ std::map<ObjectID, unsigned int> getObjectExtruderMap(const Print& print) {
 // Slicing process, running at a background thread.
 void Print::process(long long *time_cost_with_cache, bool use_cache)
 {
+    if (const auto error = invalid_shrinkage_compensation(m_config))
+        throw SlicingError(error->string);
+    // The legacy sliced-object cache does not preserve derived segment frames
+    // or curved-shell ownership. Rebuild these from model/config, never replay
+    // a cached planar graph as if it had the new geometric invariants.
+    if (use_cache && (std::any_of(m_objects.begin(), m_objects.end(), [](const PrintObject *object) {
+            return object->cut_segment() != nullptr;
+        }) || std::any_of(m_print_regions.begin(), m_print_regions.end(), [](const PrintRegion *region) {
+            return region->config().nonplanar_layers.value;
+        }))) {
+        use_cache = false;
+        for (PrintObject *object : m_objects)
+            object->invalidate_step(posSlice);
+    }
     long long start_time = 0, end_time = 0;
     if (time_cost_with_cache)
         *time_cost_with_cache = 0;
@@ -3582,6 +3720,10 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 
     //add the print_object share check logic
     auto is_print_object_the_same = [](const PrintObject* object1, const PrintObject* object2) -> bool{
+        // Segments share source meshes and placement, but not clips or slice
+        // frames. Shared Layer objects would also retain the wrong owner.
+        if (object1->cut_segment() || object2->cut_segment())
+            return false;
         if (object1->trafo().matrix() != object2->trafo().matrix())
             return false;
         // Layers are stored relative to center_offset(), which comes from the first instance of each ModelObject, so it
@@ -4271,6 +4413,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 // It is up to the caller to show an error message.
 std::string Print::export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb)
 {
+    if (const auto error = invalid_shrinkage_compensation(m_config))
+        throw SlicingError(error->string);
     // output everything to a G-code file
     // The following call may die if the filename_format template substitution fails.
     std::string path = this->output_filepath(path_template);
@@ -6017,6 +6161,8 @@ void Print::set_gcode_file_invalidated()
 //BBS: add gcode file preload logic
 void Print::export_gcode_from_previous_file(const std::string& file, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb)
 {
+    if (const auto error = invalid_shrinkage_compensation(m_config))
+        throw SlicingError(error->string);
     {
         LifecycleEventContext ctx;
         ctx.id = std::to_string(m_model.id().id);

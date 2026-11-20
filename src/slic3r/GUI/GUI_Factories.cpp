@@ -219,6 +219,9 @@ std::vector<std::string> SettingsFactory::get_options(const bool is_part)
     PrintRegionConfig reg_config;
     auto options = reg_config.keys();
     if (!is_part) {
+        options.erase(std::remove_if(options.begin(), options.end(), [](const std::string &key) {
+            return key == "layer_rotation_b" || key == "layer_rotation_c";
+        }), options.end());
         PrintObjectConfig obj_config;
         std::vector<std::string> obj_options = obj_config.keys();
         options.insert(options.end(), obj_options.begin(), obj_options.end());

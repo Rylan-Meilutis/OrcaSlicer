@@ -8,6 +8,11 @@
 #include "libslic3r/Config.hpp"
 #include "libslic3r/calib.hpp"
 #include "libslic3r/GCodeReader.hpp"
+#include "libslic3r/GCode.hpp"
+#include "libslic3r/Exception.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/ModelArrange.hpp"
 #include "libslic3r/Print.hpp"
@@ -24,6 +29,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdlib>
+#include <utility>
 #include <fstream>
 #include <ios>
 #include <regex>
@@ -33,9 +40,285 @@
 #include <string>
 #include <vector>
 #include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 using namespace Slic3r;
+
+TEST_CASE("Curved tool change scripts trace explicit Cartesian motion", "[GCode][NonplanarShell]")
+{
+    const auto moves = GCode::nonplanar_script_moves(
+        "G1 Z12\nM104 S220\nG91\nG1 X2 Y-3\nG90\nM83\nG1 X15 E0.2\n",
+        Vec3d(10., 20., 11.), 0., true);
+    REQUIRE(moves);
+    REQUIRE(moves->size() == 3);
+    CHECK((*moves)[0].position.isApprox(Vec3d(10., 20., 12.)));
+    CHECK((*moves)[1].position.isApprox(Vec3d(12., 17., 12.)));
+    CHECK((*moves)[2].position.isApprox(Vec3d(15., 17., 12.)));
+    CHECK_FALSE((*moves)[0].depositing);
+    CHECK((*moves)[2].depositing);
+}
+
+TEST_CASE("Curved tool changes reject opaque motion and coordinate changes", "[GCode][NonplanarShell]")
+{
+    const auto script = GENERATE("G28", "G27 W3", "G12 S90", "G750 Y85", "P0 S1",
+        "G2 X10 Y20 I1 J0", "G92 X0", "M98 Pfoo", "G91\nG1 X2", "SET_GCODE_OFFSET Z=1",
+        "G1 Xnan", "G1 Xinf", "G1 X", "G1 X1junk", "G1 X1 X2", "G1 X1e3", "M82",
+        "G90", "G91\nG1 X1 E1\nG90\nM83", "T4 S1", "T4S1", "T4 L0 D0", "T4 X10");
+    CHECK_FALSE(GCode::nonplanar_script_moves(script, Vec3d(10., 20., 11.), 0., true));
+}
+
+TEST_CASE("Curved tool change extrusion tracing respects absolute E resets", "[GCode][NonplanarShell]")
+{
+    const auto moves = GCode::nonplanar_script_moves(
+        "M82\nG1 X1 E4\nG92 E0\nG1 X2 E0.5\n", Vec3d::Zero(), 5., false);
+    REQUIRE(moves);
+    REQUIRE(moves->size() == 2);
+    CHECK_FALSE((*moves)[0].depositing);
+    CHECK((*moves)[1].depositing);
+    CHECK_FALSE(GCode::nonplanar_script_moves("T1\nG1 X1 E6", Vec3d::Zero(), 5., false));
+    CHECK(GCode::nonplanar_script_moves("G92 E0\nG1 X1 E1", Vec3d::Zero(), 5., false));
+}
+
+TEST_CASE("Curved scripts reject tool selection even when the declared return pose is unchanged", "[GCode][NonplanarShell][Regression]")
+{
+    const auto tool = GENERATE("T0", "T1", "T4", "T255");
+    CHECK_FALSE(GCode::nonplanar_script_moves(tool, Vec3d(10., 20., 11.), 0., true));
+    // An explicit return and extrusion reset cannot describe the hidden route
+    // between selection and return, so neither makes the script verifiable.
+    CHECK_FALSE(GCode::nonplanar_script_moves(std::string(tool) + "\nG1 X10 Y20 Z11\nG92 E0\n",
+        Vec3d(10., 20., 11.), 0., true));
+}
+
+TEST_CASE("Nonplanar layer hooks allow stationary controls but reject motion", "[GCode][NonplanarShell]")
+{
+    const auto safe = GENERATE("", "; a comment\r\n", "G92 E0", "g92 e0.000 ; reset\n\tG92 E+0\r\n",
+        "M201 X4000 Y2500\nM106 P6 S255\nM74 W0.03\nM73 P10 R20\nM400");
+    CHECK(GCode::nonplanar_script_is_motionless(safe));
+    const auto unsafe = GENERATE("G1 X0", "G92 X0 E0", "G92 E1", "G92 E0 G1 X0", "G91", "M98 Pfoo",
+        "G92 E", "G92 Enan", "G92 E0junk", "G92 E0x0", "{layer_z}",
+        "M106 P6 S255 G1 X0", "M201 Xnan", "M74 W{layer_z}", "M98 Pfoo", "M400 G28");
+    CHECK_FALSE(GCode::nonplanar_script_is_motionless(unsafe));
+}
+
+TEST_CASE("Curved shell export rejects malformed segment flow and vertical overflow", "[GCode][NonplanarShell][Regression]")
+{
+    const bool invalid_flow = GENERATE(false, true);
+    auto config = Test::multifilament_config(1, {
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"machine_start_gcode", ""}, {"machine_end_gcode", ""},
+        {"before_layer_change_gcode", ""}, {"layer_change_gcode", ""},
+        {"printable_height", "100"}, {"nonplanar_virtual_max_z", "20"}
+    });
+    Print print;
+    Model model;
+    Test::init_print({Test::cube(4.)}, print, model, config);
+    print.set_status_silent();
+    print.process();
+    REQUIRE_FALSE(print.objects().empty());
+    auto *layer = print.objects().front()->layers().back();
+    REQUIRE_FALSE(layer->regions().empty());
+    ExtrusionPath shell(erTopSolidInfill, 0.08, 0.4, 0.2);
+    shell.nonplanar_shell = true;
+    shell.z_contoured = true;
+    const coord_t height = scale_(invalid_flow ? 0.2 : 30.);
+    shell.polyline.points = {Point3(coord_t(0), coord_t(0), height), Point3(coord_t(scale_(1.)), coord_t(0), height)};
+    if (invalid_flow)
+        shell.np_flow = {1.f, 1.f}; // Two multipliers cannot describe one segment.
+    ExtrusionEntityCollection course;
+    course.no_sort = true;
+    course.append(shell);
+    layer->regions().front()->fills.append(course);
+    REQUIRE_THROWS_AS(Test::gcode(print), SlicingError);
+}
+
+TEST_CASE("Initial nonplanar extrusion requires known startup coordinates", "[GCode][NonplanarShell][Regression]")
+{
+    auto config = Test::multifilament_config(1, {
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"machine_start_gcode", ""}, {"machine_end_gcode", ""}, {"filament_start_gcode", ""},
+        {"before_layer_change_gcode", ""}, {"layer_change_gcode", "G92 E0"},
+        {"skirt_loops", "0"}, {"brim_type", "no_brim"},
+        {"sequential_print_gantry_geometry", R"({"slices":[{"height":0,"polygons":["-0.01,-0.01;0.01,-0.01;0.01,0.01;-0.01,0.01"]}]})"}
+    });
+    Print print;
+    Model model;
+    Test::init_print({Test::cube(4.)}, print, model, config);
+    auto *instance = model.objects.front()->instances.front();
+    Vec3d placement = instance->get_offset();
+    placement.x() = placement.y() = 50.;
+    instance->set_offset(placement);
+    print.apply(model, config);
+    print.process();
+    auto *region = print.objects().front()->layers().front()->regions().front();
+    region->perimeters.clear();
+    region->fills.clear();
+    region->thin_fills.clear();
+    ExtrusionPath shell(erTopSolidInfill, 0.08, 0.4, 0.2);
+    shell.nonplanar_shell = true;
+    shell.z_contoured = true;
+    shell.polyline.points = {Point3(coord_t(0), coord_t(0), coord_t(0)),
+                             Point3(coord_t(scale_(1.)), coord_t(0), coord_t(0))};
+    ExtrusionEntityCollection course;
+    course.no_sort = true;
+    course.append(shell);
+    region->fills.append(course);
+    REQUIRE_THROWS_WITH(Test::gcode(print), Catch::Matchers::ContainsSubstring("known XYZ"));
+}
+
+TEST_CASE("Multimaterial export checks tool scripts after curved deposition", "[GCode][NonplanarShell][Regression]")
+{
+    const bool opaque = GENERATE(false, true);
+    const bool curved = GENERATE(false, true);
+    auto config = Test::multifilament_config(2, {
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"machine_start_gcode", "G90\nM83\nG1 X10 Y10 Z5"}, {"machine_end_gcode", ""},
+        {"before_layer_change_gcode", ""}, {"layer_change_gcode", ""},
+        {"use_relative_e_distances", "1"}, {"z_hop", "0"}, {"wipe", "0"},
+        {"skirt_loops", "0"}, {"brim_type", "no_brim"}, {"enable_prime_tower", "0"},
+        {"sequential_print_gantry_geometry", R"({"slices":[{"height":0,"polygons":["-0.01,-0.01;0.01,-0.01;0.01,0.01;-0.01,0.01"]}]})"}
+    });
+    config.set_deserialize_strict("change_filament_gcode", opaque ? "G27 W3" : "; explicit tool select follows");
+    config.set_key_value("filament_start_gcode", new ConfigOptionStrings{";none", ";none"});
+    config.set_key_value("filament_end_gcode", new ConfigOptionStrings{";none", ";none"});
+    Print print;
+    Model model;
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides{
+        {{"extruder", "1"}}, {{"extruder", "2"}}
+    };
+    Test::init_print(std::vector<TriangleMesh>{Test::cube(1.), Test::cube(1.)}, print, model, config, &overrides);
+    for (size_t i = 0; i < model.objects.size(); ++i) {
+        auto *instance = model.objects[i]->instances.front();
+        Vec3d placement = instance->get_offset();
+        placement.x() = 50. + 20. * i;
+        placement.y() = 50.;
+        instance->set_offset(placement);
+    }
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+    auto *region = print.objects().front()->layers().front()->regions().front();
+    ExtrusionPath shell(erTopSolidInfill, 0.08, 0.4, 0.2);
+    shell.nonplanar_shell = true;
+    shell.z_contoured = true;
+    shell.polyline.points = {Point3(coord_t(scale_(3.)), coord_t(0), coord_t(0)),
+                             Point3(coord_t(scale_(4.)), coord_t(0), coord_t(0))};
+    ExtrusionEntityCollection course;
+    course.no_sort = true;
+    course.append(shell);
+    if (curved) region->fills.append(course);
+    // Neither an opaque parking macro nor a bare returning tool selection
+    // exposes its full route. Both remain allowed in the same planar job.
+    if (curved)
+        REQUIRE_THROWS_WITH(Test::gcode(print), Catch::Matchers::ContainsSubstring("cannot be checked"));
+    else
+        REQUIRE_NOTHROW(Test::gcode(print));
+}
+
+TEST_CASE("Scarf clearance follows its emitted ramp below the nominal layer", "[GCode][NonplanarShell][Regression]")
+{
+    const bool intersect_shell = GENERATE(false, true);
+    const double start_ratio = GENERATE(0., 0.1);
+    const bool flat = GENERATE(false, true);
+    auto config = Test::multifilament_config(1, {
+        {"layer_height", "0.2"}, {"first_layer_height", "0.2"},
+        {"machine_start_gcode", "G90\nM83\nG1 X10 Y10 Z5"}, {"machine_end_gcode", ""},
+        {"before_layer_change_gcode", ""}, {"layer_change_gcode", ""},
+        {"use_relative_e_distances", "1"}, {"z_hop", "0"}, {"wipe", "0"},
+        {"skirt_loops", "0"}, {"brim_type", "no_brim"},
+        {"sequential_print_gantry_geometry", R"({"slices":[{"height":0,"polygons":["-0.01,-0.01;0.01,-0.01;0.01,0.01;-0.01,0.01"]}]})"}
+    });
+    Print print;
+    Model model;
+    Test::init_print({Test::cube(1.)}, print, model, config);
+    model.objects.front()->instances.front()->set_offset(Vec3d(50., 50., 0.));
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+    const auto &layers = print.objects().front()->layers();
+    REQUIRE(layers.size() >= 3);
+    ExtrusionPath shell(erTopSolidInfill, 0.08, 0.4, 0.2);
+    shell.nonplanar_shell = true;
+    shell.z_contoured = true;
+    shell.polyline.points = {Point3(coord_t(scale_(3.)), coord_t(0), coord_t(scale_(0.3))),
+                             Point3(coord_t(scale_(4.)), coord_t(0), coord_t(scale_(0.3)))};
+    ExtrusionEntityCollection course;
+    course.no_sort = true;
+    course.append(shell);
+    layers.front()->regions().front()->fills.append(course);
+
+    // Layer 3's nominal Z is 0.6; the actual scarf begins at 0.42.
+    // A nominal-only check misses the already printed shell at Z=0.5.
+    ExtrusionPath base(erSolidInfill, 0.08, 0.4, 0.2);
+    const coord_t y = intersect_shell ? coord_t(0) : coord_t(scale_(2.));
+    base.polyline.points = {Point3(coord_t(scale_(3.)), y, coord_t(0)),
+                           Point3(coord_t(scale_(4.)), y, coord_t(0))};
+    auto *scarf_course = new ExtrusionEntityCollection;
+    scarf_course->no_sort = true;
+    // Scarf paths normally exist only during loop export. Preserve the subtype
+    // while this injected fixture passes through infill's cloning/order stage.
+    struct StoredScarfPath final : ExtrusionPathSloped {
+        using ExtrusionPathSloped::ExtrusionPathSloped;
+        ExtrusionEntity *clone() const override { return new StoredScarfPath(*this); }
+        ExtrusionEntity *clone_move() override { return new StoredScarfPath(std::move(*this)); }
+    };
+    const double end_ratio = flat ? start_ratio : 1.;
+    scarf_course->entities.emplace_back(new StoredScarfPath(base, {start_ratio, start_ratio}, {end_ratio, end_ratio}));
+    layers[2]->regions().front()->fills.entities.emplace_back(scarf_course);
+    if (intersect_shell)
+        REQUIRE_THROWS_WITH(Test::gcode(print), Catch::Matchers::ContainsSubstring("collide with previously printed material"));
+    else {
+        const std::string gcode = Test::gcode(print);
+        bool saw_scarf_start_height = false;
+        GCodeReader reader;
+        reader.parse_buffer(gcode, [&](GCodeReader &, const GCodeReader::GCodeLine &line) {
+            if ((line.cmd_is("G0") || line.cmd_is("G1")) && line.has_z() &&
+                std::abs(line.precise_value(Z) - (0.4 + 0.2 * start_ratio)) < 1e-5)
+                saw_scarf_start_height = true;
+        });
+        CHECK(saw_scarf_start_height);
+    }
+}
+
+TEST_CASE("Curved export validates expanded layer hook commands", "[GCode][NonplanarShell][Regression]")
+{
+    const auto hook = GENERATE("before_layer_change_gcode", "layer_change_gcode", "time_lapse_gcode");
+    const bool moving = GENERATE(false, true);
+    auto config = Test::multifilament_config(1, {
+        {"machine_start_gcode", "G90\nM83\nG1 X10 Y10 Z5"}, {"machine_end_gcode", ""},
+        {"before_layer_change_gcode", ""}, {"layer_change_gcode", ""},
+        {"use_relative_e_distances", "1"}, {"z_hop", "0"}, {"wipe", "0"},
+        {"skirt_loops", "0"}, {"brim_type", "no_brim"},
+        {"sequential_print_gantry_geometry", R"({"slices":[{"height":0,"polygons":["-0.01,-0.01;0.01,-0.01;0.01,0.01;-0.01,0.01"]}]})"}
+    });
+    config.set_deserialize_strict(hook, moving ? "{if layer_num >= 0}G1 X0{endif}" :
+        "G92 E0\nM201 X{interpolate_table(extruded_weight_total, (0,4000), (1400,2500))} Y2500\n"
+        "{if layer_num >= 0}M106 P6 S255{endif}\nM74 W[extruded_weight_total]");
+    Print print;
+    Model model;
+    Test::init_print({Test::cube(1.)}, print, model, config);
+    model.objects.front()->instances.front()->set_offset(Vec3d(50., 50., 0.));
+    print.apply(model, config);
+    print.set_status_silent();
+    print.process();
+    ExtrusionPath shell(erTopSolidInfill, 0.08, 0.4, 0.2);
+    shell.nonplanar_shell = true;
+    shell.z_contoured = true;
+    shell.polyline.points = {Point3(coord_t(scale_(3.)), coord_t(0), coord_t(0)),
+                            Point3(coord_t(scale_(4.)), coord_t(0), coord_t(0))};
+    ExtrusionEntityCollection course;
+    course.no_sort = true;
+    course.append(shell);
+    print.objects().front()->layers().front()->regions().front()->fills.append(course);
+    if (moving)
+        REQUIRE_THROWS_WITH(Test::gcode(print), Catch::Matchers::ContainsSubstring("cannot verify motion"));
+    else {
+        const auto gcode = Test::gcode(print);
+        CHECK(gcode.find("M201 X4000") != std::string::npos);
+        CHECK(gcode.find("M106 P6 S255") != std::string::npos);
+        CHECK(gcode.find("M74 W") != std::string::npos);
+    }
+}
 
 TEST_CASE("Kobra 2 layer-change templates do not emit numeric commands", "[GCode][Kobra2][Regression]")
 {

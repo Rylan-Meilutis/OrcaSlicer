@@ -7,6 +7,7 @@
 #include "libslic3r/PrintConfig.hpp"
 
 #include "test_utils.hpp"
+#include "test_helpers.hpp"
 
 #include <cstddef>
 #include <fstream>
@@ -40,6 +41,38 @@ float processed_belt_tilt(const std::string &gcode)
 constexpr const char *body = "G1 X10 Y10 Z0.2 F3000\nG1 X20 Y10 E1 F1200\n";
 
 } // namespace
+
+TEST_CASE("Tool change statistics count transitions rather than initial pickup or parking", "[GCodeProcessor][ToolChanges]")
+{
+    struct BBLPrinterGuard {
+        bool previous = GCodeProcessor::s_IsBBLPrinter;
+        BBLPrinterGuard() { GCodeProcessor::s_IsBBLPrinter = false; }
+        ~BBLPrinterGuard() { GCodeProcessor::s_IsBBLPrinter = previous; }
+    } bbl_guard;
+
+    FullPrintConfig config;
+    config.apply(Test::multifilament_config(2, {
+        {"nozzle_diameter", "0.4,0.4"},
+        {"filament_map", "1,2"},
+        {"single_extruder_multi_material", false},
+        {"gcode_flavor", "marlin2"}
+    }));
+    GCodeProcessor processor;
+    processor.apply_config(config);
+    const auto &statistics = processor.get_result().print_statistics;
+
+    processor.process_buffer("T0 S1 L0 D0\n");
+    CHECK(statistics.total_extruder_changes == 0);
+    processor.process_buffer("T0 S1 L0 D0\n");
+    CHECK(statistics.total_extruder_changes == 0);
+    processor.process_buffer("T1 S1 L0 D0\n");
+    CHECK(statistics.total_extruder_changes == 1);
+    processor.process_buffer("T0 S1 L0 D0\n");
+    CHECK(statistics.total_extruder_changes == 2);
+    processor.process_buffer("T0 S1 L0 D0\nT255\n");
+    CHECK(statistics.total_extruder_changes == 2);
+    CHECK(statistics.total_filament_changes == 0);
+}
 
 TEST_CASE("The config block's belt angle does not mark G-code as belt G-code", "[GCodeProcessor][belt]")
 {

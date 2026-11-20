@@ -18,16 +18,22 @@
 #include <catch2/catch_all.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/catch_message.hpp>
 #include "libslic3r/Arachne/WallToolPaths.hpp"
 #include "libslic3r/Arachne/SkeletalTrapezoidation.hpp"
+#include "libslic3r/Arachne/SkeletalTrapezoidationGraph.hpp"
+#include "libslic3r/Arachne/SkeletalTrapezoidationEdge.hpp"
+#include "libslic3r/Arachne/SkeletalTrapezoidationJoint.hpp"
+#include "libslic3r/Exception.hpp"
 #include "libslic3r/Arachne/utils/ExtrusionLine.hpp"
 #include "libslic3r/Arachne/BeadingStrategy/BeadingStrategyFactory.hpp"
 #include "libslic3r/Arachne/BeadingStrategy/BeadingStrategy.hpp"
 #include "libslic3r/Feature/FuzzySkin/FuzzySkin.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/Polygon.hpp"
+#include "libslic3r/Polyline.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Point.hpp"
@@ -35,6 +41,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <memory>
 #include "libslic3r/libslic3r.h"
 #include <vector>
 #include <utility>
@@ -46,6 +53,114 @@
 
 using namespace Slic3r;
 using namespace Slic3r::Arachne;
+
+namespace {
+struct JunctionProbe : SkeletalTrapezoidation {
+    using SkeletalTrapezoidation::SkeletalTrapezoidation;
+    using SkeletalTrapezoidation::connectJunctions;
+};
+}
+
+TEST_CASE("Arachne rejects missing boundary junction storage", "[Arachne][Regression]")
+{
+    auto strategy = BeadingStrategyFactory::makeStrategy();
+    const Polygons outline {Polygon({Point(0, 0), Point(10000000, 0), Point(10000000, 10000000), Point(0, 10000000)})};
+    JunctionProbe probe(outline, *strategy, M_PI / 4, 100000, 100000, 100000, 100000);
+    probe.graph.edges.clear();
+    probe.graph.nodes.clear();
+
+    // One cell with an extra descending boundary edge. Its neighboring cells
+    // are not traversed: rejection must occur while reading this cell's data.
+    for (int radius : {0, 2000000, 1000000, 0}) {
+        probe.graph.nodes.emplace_back(SkeletalTrapezoidationJoint(), Point(radius, radius));
+        probe.graph.nodes.back().data.distance_to_boundary = radius;
+    }
+    auto node = probe.graph.nodes.begin();
+    for (int i = 0; i < 3; ++i) {
+        probe.graph.edges.emplace_back(SkeletalTrapezoidationEdge(SkeletalTrapezoidationEdge::EdgeType::NORMAL));
+        auto &edge = probe.graph.edges.back();
+        edge.from = &*node++;
+        edge.to = &*node;
+    }
+    auto edge = probe.graph.edges.begin();
+    auto *start = &*edge++;
+    auto *descending = &*edge++;
+    auto *boundary = &*edge;
+    start->next = descending;
+    descending->prev = start;
+    descending->next = boundary;
+    boundary->prev = descending;
+    for (auto *forward : {descending, boundary}) {
+        probe.graph.edges.emplace_back(SkeletalTrapezoidationEdge(SkeletalTrapezoidationEdge::EdgeType::NORMAL));
+        auto &twin = probe.graph.edges.back();
+        twin.from = forward->to;
+        twin.to = forward->from;
+        twin.twin = forward;
+        twin.prev = &twin; // Exclude the unvisited neighboring cells from seeds.
+        forward->twin = &twin;
+    }
+    std::vector<std::shared_ptr<LineJunctions>> storage;
+    SECTION("Missing storage") {
+        CHECK_FALSE(boundary->twin->data.getExtrusionJunctions());
+    }
+    SECTION("Expired storage") {
+        auto expired = std::make_shared<LineJunctions>();
+        boundary->twin->data.setExtrusionJunctions(expired);
+        expired.reset();
+    }
+    CHECK_THROWS_AS(probe.connectJunctions(storage), InvalidArgument);
+    CHECK_THROWS_WITH(probe.connectJunctions(storage), "Arachne junction cell has missing outgoing junctions");
+}
+
+TEST_CASE("Arachne rejects invalid collapsed cells before erasing nodes", "[Arachne][Regression]")
+{
+    SkeletalTrapezoidationGraph graph;
+    graph.nodes.emplace_back(SkeletalTrapezoidationJoint(), Point(0, 0));
+    auto *first = &graph.nodes.back();
+    graph.nodes.emplace_back(SkeletalTrapezoidationJoint(), Point(1, 0));
+    auto *last = &graph.nodes.back();
+    graph.nodes.emplace_back(SkeletalTrapezoidationJoint(), Point(0, 0));
+    auto *other = &graph.nodes.back();
+    graph.edges.emplace_back(SkeletalTrapezoidationEdge(SkeletalTrapezoidationEdge::EdgeType::NORMAL));
+    auto *start = &graph.edges.back();
+    graph.edges.emplace_back(SkeletalTrapezoidationEdge(SkeletalTrapezoidationEdge::EdgeType::NORMAL));
+    auto *end = &graph.edges.back();
+    graph.edges.emplace_back(SkeletalTrapezoidationEdge(SkeletalTrapezoidationEdge::EdgeType::NORMAL));
+    auto *twin = &graph.edges.back();
+    graph.edges.emplace_back(SkeletalTrapezoidationEdge(SkeletalTrapezoidationEdge::EdgeType::NORMAL));
+    auto *end_twin = &graph.edges.back();
+    start->from = first;
+    start->to = last;
+    start->next = end;
+    start->twin = twin;
+    end->from = last;
+    end->to = other;
+    end->prev = start;
+    twin->from = last;
+    twin->to = first;
+    twin->twin = start;
+    first->incident_edge = start;
+    last->incident_edge = end;
+    other->incident_edge = end_twin;
+    SECTION("Missing boundary twin") {
+        // Distinct but coincident nodes reach side-collapse with an unpaired
+        // boundary edge. Reject it before dereferencing the missing twin.
+        CHECK(end->twin == nullptr);
+    }
+    SECTION("Collapse would erase the surviving endpoint") {
+        end->to = first;
+        end->twin = end_twin;
+        end_twin->from = first;
+        end_twin->to = last;
+        end_twin->twin = end;
+        // Both twins exist, but the node to erase is also the surviving node.
+        CHECK(start->from == end->to);
+    }
+    CHECK_THROWS_AS(graph.collapseSmallEdges(), InvalidArgument);
+    CHECK(graph.nodes.size() == 3);
+    CHECK(graph.edges.size() == 4);
+    CHECK(start->next == end);
+}
 
 namespace {
 
@@ -215,6 +330,46 @@ size_t run_arachne_test(int min_bead_width_percent) {
 }
 
 } // anonymous namespace
+
+TEST_CASE("Arachne preserves a shallow clearance notch without opening its wall", "[Arachne][Regression]")
+{
+    auto params = make_bbl_x1c_028_params(50);
+    REQUIRE_FALSE(params.preserve_clearance_boundary);
+    params.preserve_clearance_boundary = true;
+    const Polygon boundary(Points{
+        Point::new_scale(0., 0.), Point::new_scale(10., 0.),
+        Point::new_scale(10., 10.), Point::new_scale(6., 10.),
+        Point::new_scale(6., 9.98), Point::new_scale(4., 9.98),
+        Point::new_scale(4., 10.), Point::new_scale(0., 10.)});
+    constexpr double height = 0.2;
+    constexpr double spacing = 0.4;
+    const double width = Flow::rounded_rectangle_extrusion_width_from_spacing(spacing, height);
+    // Match the outer-width correction used by PerimeterGenerator before
+    // Arachne receives its spacing-based outline.
+    const auto outline = offset(boundary, float(scale_(-0.5 * (width - spacing))));
+    WallToolPaths generator(outline, scale_(spacing), scale_(spacing), 2, 0, height, params);
+    const auto &paths = generator.getToolPaths();
+    REQUIRE_FALSE(paths.empty());
+    const Polygon notch(Points{Point::new_scale(4.25, 9.985), Point::new_scale(5.75, 9.985),
+        Point::new_scale(5.75, 10.005), Point::new_scale(4.25, 10.005)});
+    size_t closed_outer_walls = 0;
+    for (const auto &group : paths)
+        for (const auto &line : group) {
+            if (line.inset_idx != 0 || line.is_odd) continue;
+            REQUIRE(line.is_closed);
+            REQUIRE(line.junctions.size() >= 3);
+            ++closed_outer_walls;
+            for (size_t i = 1; i < line.junctions.size(); ++i) {
+                const auto &a = line.junctions[i-1], &b = line.junctions[i];
+                const double bead_width = Flow::rounded_rectangle_extrusion_width_from_spacing(
+                    unscale<double>(std::max(a.w, b.w)), height);
+                const auto bead = offset(Polylines{Polyline({a.p, b.p})}, float(scale_(0.5 * bead_width)),
+                    jtRound, DefaultLineMiterLimit, etOpenRound);
+                CHECK(intersection(bead, Polygons{notch}).empty());
+            }
+        }
+    REQUIRE(closed_outer_walls > 0);
+}
 
 TEST_CASE("Arachne wall generation - 50% min_bead_width", "[Arachne]") {
     size_t duplicates = run_arachne_test(50);

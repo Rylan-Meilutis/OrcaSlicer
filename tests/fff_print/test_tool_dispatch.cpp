@@ -328,11 +328,21 @@ TEST_CASE("An imported project retains applied settings across physical tool dis
     CHECK_FALSE(source.is_step_done(psSlicingFinished));
     CHECK_FALSE(mapped.is_step_done(psSlicingFinished));
     if (const char *slice = std::getenv("ORCA_TOOL_MAPPING_SLICE"); slice && std::string_view(slice) == "1") {
+        CAPTURE(source.is_BBL_printer(), source.config().nozzle_diameter.size(),
+                source.config().single_extruder_multi_material.value, source.config().is_imex.value);
         // One logical slice supplies the in-memory certificate. Older exported
         // G-code cannot prove its macro inputs. The helper's only temporary
         // G-code file is removed before this in-memory remapping check.
         GCodeProcessorResult generated;
         const auto original = Test::gcode(source, &generated);
+        if (!generated.dispatch_data) {
+            std::size_t markers = 0, position = 0;
+            while ((position = original.find("; ORCA_DISPATCH_BEGIN ", position)) != std::string::npos) {
+                ++markers;
+                ++position;
+            }
+            WARN("Dispatch capture absent; retained stream markers=" << markers << "; G-code bytes=" << original.size());
+        }
         if (std::getenv("ORCA_PROJECT_CONNECTIVITY")) {
             Model native_model(model);
             auto native_config = source_config;
@@ -446,6 +456,9 @@ TEST_CASE("An imported project retains applied settings across physical tool dis
         CHECK(preview_colors_match_filaments);
         REQUIRE(generated.dispatch_data);
         REQUIRE(generated.dispatch_data->sealed);
+        WARN("Dispatch capture snapshots=" << generated.dispatch_data->templates.size()
+             << "; retained bytes=" << generated.dispatch_data->memory_bytes);
+        CHECK(generated.dispatch_data->memory_bytes <= 64 * 1024 * 1024);
         const auto used_materials = source.extruders(true);
         REQUIRE(equivalent_tool_mapping_config(source.full_print_config(), mapped.full_print_config(), tools, &used_materials));
         const auto timestamp = source.step_state_with_timestamp(psSlicingFinished).timestamp;

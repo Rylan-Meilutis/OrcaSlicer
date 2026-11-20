@@ -21,6 +21,7 @@
 #include <utility>
 #include "slic3r/GUI/Gizmos/GLGizmoBase.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Geometry.hpp"
 #include <wx/intl.h>
@@ -3075,6 +3076,28 @@ void GLGizmoCut3D::render_cut_plane_input_window(CutConnectors &connectors, floa
         m_imgui->disabled_end();
     }
 
+    if (mode == CutMode::cutPlanar && !has_connectors) {
+        ImGui::Separator();
+        const auto &printer_config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+        const bool enabled = printer_config.opt_bool("enable_nonplanar");
+        const int selected_object_idx = m_parent.get_selection().get_object_idx();
+        const auto &model_objects = wxGetApp().plater()->model().objects;
+        const bool can_add_plane = selected_object_idx >= 0 && size_t(selected_object_idx) < model_objects.size() &&
+                                  model_objects[selected_object_idx]->cut_planes.planes.size() < 64;
+        m_imgui->disabled_begin(!enabled || !can_add_plane || !can_perform_cut());
+        if (m_imgui->button(_L("Add slicing plane"),
+            _L("Use this plane to change the build direction above it without cutting the model. Enable tilted segments and select a gantry model in Printer settings first.")))
+            add_slicing_plane(m_parent.get_selection());
+        m_imgui->disabled_end();
+        const int object_idx = m_parent.get_selection().get_object_idx();
+        const auto &objects = wxGetApp().plater()->model().objects;
+        if (object_idx >= 0 && size_t(object_idx) < objects.size() && !objects[object_idx]->cut_planes.empty()) {
+            if (m_imgui->button(_L("Remove slicing planes"),
+                _L("Remove this object's non-destructive slicing planes. Per-part build directions are unchanged.")))
+                remove_slicing_planes(m_parent.get_selection());
+        }
+    }
+
     ImGui::SameLine();
     GLGizmoUtils::begin_right_aligned_buttons({_L("Perform cut"), _L("Cancel")});
     m_imgui->disabled_begin(!can_perform_cut());
@@ -3608,6 +3631,44 @@ void synchronize_model_after_cut(Model& model, const CutObjectBase& cut_id)
     for (ModelObject* obj : model.objects)
         if (obj->is_cut() && obj->cut_id.has_same_id(cut_id) && !obj->cut_id.is_equal(cut_id))
             obj->cut_id.copy(cut_id);
+}
+
+void GLGizmoCut3D::add_slicing_plane(const Selection& selection)
+{
+    const int object_idx = selection.get_object_idx();
+    const int instance_idx = selection.get_instance_idx();
+    Plater *plater = wxGetApp().plater();
+    if (object_idx < 0 || size_t(object_idx) >= plater->model().objects.size())
+        return;
+    ModelObject &object = *plater->model().objects[object_idx];
+    if (instance_idx < 0 || size_t(instance_idx) >= object.instances.size() || object.cut_planes.planes.size() >= 64)
+        return;
+    const Transform3d placement = object.instances[instance_idx]->get_matrix();
+    Slic3r::CutPlane plane;
+    plane.point = placement.inverse() * m_plane_center;
+    // Normals are covectors: world -> local uses the transpose, not the
+    // inverse used for points (instances may have non-uniform scaling).
+    plane.normal = (placement.linear().transpose() * m_cut_normal).normalized();
+    if (!plane.point.allFinite() || !plane.normal.allFinite())
+        return;
+    Plater::TakeSnapshot snapshot(plater, _u8L("Add slicing plane"));
+    object.cut_planes.enabled = true;
+    object.cut_planes.planes.push_back(std::move(plane));
+    m_parent.reset_all_gizmos();
+    plater->changed_object(object);
+}
+
+void GLGizmoCut3D::remove_slicing_planes(const Selection& selection)
+{
+    const int object_idx = selection.get_object_idx();
+    Plater *plater = wxGetApp().plater();
+    if (object_idx < 0 || size_t(object_idx) >= plater->model().objects.size())
+        return;
+    ModelObject &object = *plater->model().objects[object_idx];
+    Plater::TakeSnapshot snapshot(plater, _u8L("Remove slicing planes"));
+    object.cut_planes = CutPlaneStack{};
+    m_parent.reset_all_gizmos();
+    plater->changed_object(object);
 }
 
 void GLGizmoCut3D::perform_cut(const Selection& selection)

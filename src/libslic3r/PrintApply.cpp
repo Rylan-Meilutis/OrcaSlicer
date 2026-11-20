@@ -7,6 +7,8 @@
 #include "Point.hpp"
 #include "Polygon.hpp"
 #include "Print.hpp"
+#include "CutPlaneSegmentation.hpp"
+#include <optional>
 #include "BeltTransform.hpp"
 #include "FilamentMixer.hpp"
 #include "Slicing.hpp"
@@ -22,6 +24,7 @@
 #include <boost/log/trivial.hpp>
 #include <cassert>
 #include <cfloat>
+#include <cmath>
 #include <utility>
 #include <vector>
 #include <cstddef>
@@ -190,6 +193,7 @@ struct PrintObjectTrafoAndInstances
 {
     Transform3d    	trafo;
     PrintInstances	instances;
+    std::optional<CutSegmentDescriptor> segment;
     bool operator<(const PrintObjectTrafoAndInstances &rhs) const { return transform3d_lower(this->trafo, rhs.trafo); }
 };
 
@@ -1286,10 +1290,17 @@ static PrintObjectRegions* generate_print_object_regions(
 void Print::update_shrinkage_compensation(size_t num_extruders, std::vector<int> &variant_index)
 {
     const auto set_compensation = [this](unsigned int extruder) {
-        // 100% from the user is the equivalent to 0 in orca.
-        const double xy_compensation = 100.0 / m_config.filament_shrink.get_at(extruder);
-        const double z_compensation  = 100.0 / m_config.filament_shrinkage_compensation_z.get_at(extruder);
-        m_shrinkage_compensation = { xy_compensation, xy_compensation, z_compensation };
+        const double xy = m_config.filament_shrink.get_at(extruder);
+        const double z = m_config.filament_shrinkage_compensation_z.get_at(extruder);
+        const auto valid = [](double value, const char *key) {
+            const ConfigOptionDef &definition = *print_config_def.get(key);
+            return std::isfinite(value) && value >= definition.min && value <= definition.max;
+        };
+        // apply() also runs while editing invalid imported settings, before
+        // validate(). Keep the editable model bounded without changing those
+        // settings; validation, process and export reject them explicitly.
+        m_shrinkage_compensation = valid(xy, "filament_shrink") && valid(z, "filament_shrinkage_compensation_z") ?
+            Vec3d(100. / xy, 100. / xy, 100. / z) : Vec3d(1., 1., 1.);
     };
     const auto same_shrinkage = [this](unsigned int a, unsigned int b) {
         return m_config.filament_shrink.get_at(a) == m_config.filament_shrink.get_at(b) &&
@@ -1867,7 +1878,8 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                                           model_mmu_segmentation_data_changed(model_object, model_object_new) ||
                                           (model_object_new.is_mm_painted() && num_extruders_changed) ||
                                           model_fuzzy_skin_data_changed(model_object, model_object_new) ||
-                                          model_painted_modifier_data_changed(model_object, model_object_new);
+                                          model_painted_modifier_data_changed(model_object, model_object_new) ||
+                                          model_object.cut_planes != model_object_new.cut_planes;
         bool supports_differ            = model_volume_list_changed(model_object, model_object_new, ModelVolumeType::SUPPORT_BLOCKER) ||
                                           model_volume_list_changed(model_object, model_object_new, ModelVolumeType::SUPPORT_ENFORCER);
         bool precise_seam_differ        = model_volume_list_changed(model_object, model_object_new, precise_seam_types);
@@ -2004,6 +2016,25 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             // gets independent layer Z values (its bed position is folded into them).
             bool belt_force_separate = m_config.belt_printer.value;
             model_object_status.print_instances = print_objects_from_model_object(*model_object, this->shrinkage_compensation(), belt_force_separate);
+            if (m_config.enable_nonplanar.value &&
+                (model_object->cut_planes.active() || object_has_directed_parts(*model_object))) {
+                std::vector<PrintObjectTrafoAndInstances> segmented_instances;
+                const double minimum_height = model_object->config.has("layer_height") ?
+                    model_object->config.opt_float("layer_height") : m_default_object_config.layer_height.value;
+                for (const auto &group : model_object_status.print_instances) {
+                    const auto segments = derive_cut_segments(*model_object, group.trafo, minimum_height);
+                    if (segments.empty()) {
+                        segmented_instances.push_back(group);
+                        continue;
+                    }
+                    for (const auto &segment : segments) {
+                        auto item = group;
+                        item.segment = segment;
+                        segmented_instances.push_back(std::move(item));
+                    }
+                }
+                model_object_status.print_instances = std::move(segmented_instances);
+            }
             std::vector<const PrintObjectStatus*> old;
             old.reserve(print_object_status_db.count(*model_object));
             for (const PrintObjectStatus &print_object_status : print_object_status_db.get_range(*model_object))
@@ -2021,7 +2052,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             if (old.empty()) {
                 // Simple case, just generate new instances.
                 for (PrintObjectTrafoAndInstances &print_instances : model_object_status.print_instances) {
-                    PrintObject *print_object = new PrintObject(this, model_object, print_instances.trafo, std::move(print_instances.instances));
+                    PrintObject *print_object = new PrintObject(this, model_object, print_instances.trafo, std::move(print_instances.instances), print_instances.segment);
                     print_object_apply_config(print_object);
                     print_objects_new.emplace_back(print_object);
                     // print_object_status.emplace(PrintObjectStatus(print_object, PrintObjectStatus::New));
@@ -2030,6 +2061,32 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                 continue;
             }
             // Complex case, try to merge the two lists.
+            // A partition shares one placement transform but has multiple frame
+            // identities. Match descriptors as well as placement rather than
+            // accidentally reusing the root for every segment.
+            const bool segmented = std::any_of(model_object_status.print_instances.begin(), model_object_status.print_instances.end(),
+                [](const auto &item) { return item.segment.has_value(); }) ||
+                std::any_of(old.begin(), old.end(), [](const auto *item) { return item->print_object->cut_segment() != nullptr; });
+            if (segmented) {
+                for (auto &item : model_object_status.print_instances) {
+                    const auto found = std::find_if(old.begin(), old.end(), [&](const auto *candidate) {
+                        const auto *segment = candidate->print_object->cut_segment();
+                        return candidate->status != PrintObjectStatus::Reused && transform3d_equal(candidate->trafo, item.trafo) &&
+                            (segment ? item.segment && *segment == *item.segment : !item.segment);
+                    });
+                    if (found == old.end()) {
+                        auto *object = new PrintObject(this, model_object, item.trafo, std::move(item.instances), item.segment);
+                        print_object_apply_config(object);
+                        print_objects_new.push_back(object);
+                        new_objects = true;
+                    } else {
+                        (*found)->print_object->set_instances(std::move(item.instances));
+                        print_objects_new.push_back((*found)->print_object);
+                        const_cast<PrintObjectStatus *>(*found)->status = PrintObjectStatus::Reused;
+                    }
+                }
+                continue;
+            }
             // Sort the old lexicographically by their trafos.
             std::sort(old.begin(), old.end(), [](const PrintObjectStatus *lhs, const PrintObjectStatus *rhs){ return transform3d_lower(lhs->trafo, rhs->trafo); });
             // Merge the old / new lists.

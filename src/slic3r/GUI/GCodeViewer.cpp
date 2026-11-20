@@ -6814,6 +6814,8 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     ImGui::Dummy({ window_padding, window_padding });
     ImGui::SameLine();
     imgui.text(tool_changes_str + ":");
+    if (ImGui::IsItemHovered())
+        imgui.tooltip(_L("Changes between physical tools. The initial tool pickup, repeated selection of the same tool, and final parking are not counted."), ImGui::GetFontSize() * 30.0f);
     ImGui::SameLine(max_len);
     imgui.text(std::to_string(m_print_statistics.total_extruder_changes));
 

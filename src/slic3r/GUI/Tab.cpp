@@ -3164,7 +3164,8 @@ void TabPrint::build()
         optgroup->append_single_option_line("ironing_angle", "quality_settings_ironing#angle-offset");
         optgroup->append_single_option_line("ironing_angle_fixed", "quality_settings_ironing#fixed-angle");
 
-        optgroup = page->new_optgroup(L("Z contouring"), L"param_z_contouring");
+        auto nonplanar_page = add_options_page(L("Non-planar"), "param_z_contouring");
+        optgroup = nonplanar_page->new_optgroup(L("Z contouring"), L"param_z_contouring");
         optgroup->append_single_option_line("top_surface_z_mode", "quality_settings_z_contouring");
         optgroup->append_single_option_line("zaa_minimize_perimeter_height", "quality_settings_z_contouring#minimize-wall-height-angle");
         optgroup->append_single_option_line("zaa_min_z", "quality_settings_z_contouring#minimum-z-height");
@@ -3175,6 +3176,31 @@ void TabPrint::build()
         optgroup->append_single_option_line("nonplanar_top_surface_min_height");
         optgroup->append_single_option_line("nonplanar_selection_min_z");
         optgroup->append_single_option_line("nonplanar_selection_max_z");
+
+        optgroup = nonplanar_page->new_optgroup(L("Curved top layers"), L"param_z_contouring");
+        optgroup->append_single_option_line("nonplanar_layers");
+        optgroup->append_single_option_line("nonplanar_max_angle");
+        optgroup->append_single_option_line("nonplanar_max_height");
+        optgroup->append_single_option_line("nonplanar_layer_count");
+        optgroup->append_single_option_line("nonplanar_hold_back");
+        optgroup->append_single_option_line("nonplanar_top_surface_direction_enable");
+        optgroup->append_single_option_line("nonplanar_top_surface_direction");
+        optgroup->append_single_option_line("nonplanar_top_surface_flow_ratio_enable");
+        optgroup->append_single_option_line("nonplanar_top_surface_flow_ratio");
+
+        optgroup = nonplanar_page->new_optgroup(L("Non-planar infill"), L"param_z_contouring");
+        optgroup->append_single_option_line("nonplanar_infill");
+        optgroup->append_single_option_line("nonplanar_infill_amplitude");
+        optgroup->append_single_option_line("nonplanar_infill_wavelength");
+        optgroup->append_single_option_line("nonplanar_infill_resolution");
+
+        // Build directions belong to individual model parts, not a process
+        // preset or a height range in the original world-Z frame.
+        if (dynamic_cast<TabPrintPart *>(this) != nullptr) {
+            optgroup = nonplanar_page->new_optgroup(L("Tilted segments"), L"param_z_contouring");
+            optgroup->append_single_option_line("layer_rotation_b");
+            optgroup->append_single_option_line("layer_rotation_c");
+        }
 
         optgroup = page->new_optgroup(L("Perimeter layering"), L"param_z_contouring");
         optgroup->append_single_option_line("perimeter_layering");
@@ -3324,10 +3350,6 @@ void TabPrint::build()
         optgroup->append_single_option_line("sparse_infill_density", "strength_settings_infill#sparse-infill-density");
         optgroup->append_single_option_line("fill_multiline", "strength_settings_infill#fill-multiline");
         optgroup->append_single_option_line("sparse_infill_pattern", "strength_settings_infill#sparse-infill-pattern");
-        optgroup->append_single_option_line("nonplanar_infill");
-        optgroup->append_single_option_line("nonplanar_infill_amplitude");
-        optgroup->append_single_option_line("nonplanar_infill_wavelength");
-        optgroup->append_single_option_line("nonplanar_infill_resolution");
         optgroup->append_single_option_line("adaptive_infill_mode", "strength_settings_patterns#adaptive-density");
         optgroup->append_single_option_line("adaptive_infill_interior_density", "strength_settings_patterns#interior-density");
         optgroup->append_single_option_line("adaptive_infill_gradient", "strength_settings_patterns#adaptive-gradient");
@@ -3474,6 +3496,11 @@ void TabPrint::build()
         optgroup->append_single_option_line("support_interface_filament", "support_settings_filament#interface");
         optgroup->append_single_option_line("support_interface_not_for_body", "support_settings_filament#avoid-interface-filament-for-base");
 
+        optgroup = page->new_optgroup(L("Dissimilar material contacts"), L"param_support_filament");
+        optgroup->append_single_option_line("slow_down_layer_above_dissimilar_support_interface");
+        optgroup->append_single_option_line("dissimilar_support_interface_speed");
+        optgroup->append_single_option_line("dissimilar_support_interface_speed_layers");
+
         optgroup = page->new_optgroup(L("Support ironing"), L"param_ironing");
         optgroup->append_single_option_line("support_ironing", "support_settings_ironing");
         optgroup->append_single_option_line("support_ironing_pattern", "support_settings_ironing#pattern");
@@ -3495,9 +3522,6 @@ void TabPrint::build()
         optgroup->append_single_option_line("support_angle", "support_settings_advanced#pattern-angle");
         optgroup->append_single_option_line("support_interface_top_layers", "support_settings_advanced#interface-layers");
         optgroup->append_single_option_line("support_interface_top_temperature");
-        optgroup->append_single_option_line("slow_down_layer_above_dissimilar_support_interface");
-        optgroup->append_single_option_line("dissimilar_support_interface_speed");
-        optgroup->append_single_option_line("dissimilar_support_interface_speed_layers");
         optgroup->append_single_option_line("support_interface_bottom_layers", "support_settings_advanced#interface-layers");
         optgroup->append_single_option_line("support_interface_pattern", "support_settings_advanced#interface-pattern");
         optgroup->append_single_option_line("support_interface_spacing", "support_settings_advanced#interface-spacing");
@@ -3524,6 +3548,8 @@ void TabPrint::build()
         optgroup->append_single_option_line("tree_support_angle_slow", "support_settings_tree#preferred-branch-angle");
         optgroup->append_single_option_line("tree_support_auto_brim", "support_settings_tree#auto-brim-width");
         optgroup->append_single_option_line("tree_support_brim_width", "support_settings_tree#tree-support-brim-width");
+        optgroup->append_single_option_line("support_tree_arc_shelves");
+        optgroup->append_single_option_line("support_tree_arc_shelf_max_span");
 
     page = add_options_page(L("Multimaterial"), "custom-gcode_multi_material"); // ORCA: icon only visible on placeholders
         optgroup = page->new_optgroup(L("Prime tower"), L"param_tower");
@@ -6140,6 +6166,11 @@ void TabPrinter::build_fff()
             });
             optgroup->append_line(import_line);
         }
+
+        optgroup = page->new_optgroup(L("Non-planar printing"), "param_extruder_clearance");
+        optgroup->append_single_option_line("enable_nonplanar");
+        optgroup->append_single_option_line("nonplanar_virtual_max_angle");
+        optgroup->append_single_option_line("nonplanar_virtual_max_z");
 
         optgroup = page->new_optgroup(L("Adaptive bed mesh"), "param_adaptive_mesh");
         optgroup->append_single_option_line("bed_mesh_min", "printer_basic_information_adaptive_bed_mesh#bed-mesh");

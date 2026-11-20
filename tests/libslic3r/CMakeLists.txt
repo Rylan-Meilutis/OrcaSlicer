@@ -82,8 +82,12 @@ add_executable(${_TEST_NAME}_tests
     test_preset_setting_id.cpp
     test_preset_diff.cpp
     test_sequential_gantry_geometry.cpp
+    test_nonplanar_gantry_geometry.cpp
     test_nonplanar_surface.cpp
+    test_nonplanar_path_scheduling.cpp
+    test_cut_plane_segmentation.cpp
     test_support_paint.cpp
+    test_tree_support_arc_shelf.cpp
     test_publish_settings.cpp
     test_vendor_cache.cpp
     test_preset_options.cpp

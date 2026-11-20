@@ -2,6 +2,7 @@
 #define slic3r_Layer_hpp_
 
 #include "Polyline.hpp"
+#include "Point.hpp"
 #include <cstdint>
 #include "Polygon.hpp"
 #include "Line.hpp"
@@ -120,9 +121,7 @@ public:
     void    simplify_wall_extrusion_entity() { simplify_entity_collection(&perimeters); }
 private:
     void    simplify_entity_collection(ExtrusionEntityCollection* entity_collection);
-    void    simplify_path(ExtrusionPath* path);
-    void    simplify_multi_path(ExtrusionMultiPath* multipath);
-    void    simplify_loop(ExtrusionLoop* loop);
+    void    simplify_path(ExtrusionPath* path, const ExPolygons &clearance_boundary);
 
 protected:
     friend class Layer;
@@ -219,6 +218,12 @@ public:
     Polylines               generate_sparse_infill_polylines_for_anchoring(const FillAdaptive::RegionOctrees *fill_octrees,
                                                                            FillLightning::Generator* lightning_generator) const;
     void 					make_ironing();
+    struct ContourZCeiling {
+        Vec3d normal;
+        double offset;
+    };
+    // Additional deposited support under islands postponed until a curved shell.
+    ExPolygons lslices_with_floor;
     void                    make_contour_z(const sla::IndexedMesh &mesh,
                                            bool rejected_nonplanar_fallback = false);
     void                    make_nonplanar_top_surfaces(const sla::IndexedMesh &mesh,

@@ -9,6 +9,7 @@
 #include <boost/filesystem/path.hpp>
 #include <boost/log/trivial.hpp>
 #include <exception>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -498,7 +499,9 @@ bool overlaps_obstacle(Polygon swept, const PrintedToolpathObstacle &obstacle,
         envelope = offset(swept, float(scale_(xy_clearance)), jtRound);
     else
         envelope.emplace_back(std::move(swept));
-    return !intersection(envelope, obstacle.footprint()).empty();
+    // Discard remote vertices only outside the complete query envelope's
+    // bounding box. The final Boolean and its fill rule remain unchanged.
+    return !intersection_clipped(envelope, obstacle.footprint()).empty();
 }
 
 bool swept_polygon_overlaps_centerline(const Polygon &swept,
@@ -642,9 +645,24 @@ ToolheadCollision check_toolhead_clearance_impl(
     const Obstacles                          &obstacles,
     const ToolheadClearanceFallback          &fallback,
     double                                    vertical_epsilon,
-    double                                    xy_clearance)
+    double                                    xy_clearance,
+    double                                    nozzle_contact = -1.)
 {
     if (!gantry.empty()) {
+        // Public callers may supply unsorted geometry. Prove ordering once per
+        // query before bounding each obstacle's reachable band prefix; retain
+        // the original order and indices in every exact collision result.
+        bool ordered_heights = start.allFinite() && end.allFinite() &&
+            std::isfinite(vertical_epsilon) && vertical_epsilon >= 0.;
+        double previous_height = -std::numeric_limits<double>::infinity();
+        for (const auto &slice : gantry.slices) {
+            if (!std::isfinite(slice.height) || slice.height < previous_height) {
+                ordered_heights = false;
+                break;
+            }
+            previous_height = slice.height;
+        }
+        const double minimum_z = std::min(start.z(), end.z());
         for (size_t obstacle_idx = 0; obstacle_idx < obstacles.size(); ++obstacle_idx) {
             const PrintedToolpathObstacle &obstacle = obstacle_at(obstacles, obstacle_idx);
             if (obstacle.empty())
@@ -660,16 +678,38 @@ ToolheadCollision check_toolhead_clearance_impl(
                 std::all_of(obstacle.centerline_z.begin(), obstacle.centerline_z.end(),
                     [](double z) { return std::isfinite(z); }) &&
                 *std::max_element(obstacle.centerline_z.begin(), obstacle.centerline_z.end()) == obstacle.top_z;
-            for (size_t slice_idx = 0; slice_idx < gantry.slices.size(); ++slice_idx) {
+            const size_t band_count = ordered_heights ? size_t(std::partition_point(
+                gantry.slices.begin(), gantry.slices.end(), [&](const SequentialGantrySlice &slice) {
+                    return minimum_z + slice.height <= conservative_top + EPSILON;
+                }) - gantry.slices.begin()) : gantry.slices.size();
+            for (size_t slice_idx = 0; slice_idx < band_count; ++slice_idx) {
                 const SequentialGantrySlice &slice = gantry.slices[slice_idx];
+                const double slice_epsilon = nozzle_contact >= 0. && slice.height <= EPSILON ?
+                    std::max(vertical_epsilon, nozzle_contact) : vertical_epsilon;
                 if (sloped) {
-                    if (sloped_bead_overlaps_slice(start, end, slice, obstacle, vertical_epsilon, xy_clearance))
+                    // Reject only complete conservative envelopes. The exact
+                    // affine bead test below remains responsible for contact.
+                    if (slice_epsilon >= 0. &&
+                        std::min(start.z(), end.z()) + slice.height > conservative_top + EPSILON)
+                        continue;
+                    if (xy_clearance >= 0. && obstacle.bbox.defined) {
+                        const Point from_xy = segment_point(start, end, 0.);
+                        const Point to_xy = segment_point(start, end, 1.);
+                        // Two units cover the relative-XY rounding in the exact
+                        // test; one more covers rounding of the bead's bbox.
+                        if (std::none_of(slice.polygons.begin(), slice.polygons.end(), [&](const Polygon &polygon) {
+                                return swept_bbox_overlaps(polygon, from_xy, to_xy, obstacle,
+                                    xy_clearance + 3. * SCALING_FACTOR);
+                            }))
+                            continue;
+                    }
+                    if (sloped_bead_overlaps_slice(start, end, slice, obstacle, slice_epsilon, xy_clearance))
                         return {ToolheadCollisionType::GantryGeometry, obstacle_idx, slice_idx};
                     continue;
                 }
                 double from = 0., to = 0.;
                 if (!collision_interval(start.z(), end.z(), slice.height,
-                                        conservative_top, vertical_epsilon, from, to))
+                                        conservative_top, slice_epsilon, from, to))
                     continue;
                 const Point from_xy = segment_point(start, end, std::max(0., from));
                 const Point to_xy   = segment_point(start, end, std::min(1., to));
@@ -763,6 +803,118 @@ ToolheadCollision check_toolpath_clearance_impl(
 
 } // namespace
 
+ToolheadCollision check_nonplanar_deposition_clearance(
+    const Vec3d &start, const Vec3d &end, const SequentialGantryGeometry &gantry,
+    const std::vector<PrintedToolpathObstacle> &obstacles, double layer_height)
+{
+    if (gantry.empty() || !start.allFinite() || !end.allFinite() || !std::isfinite(layer_height) || layer_height <= 0.)
+        return {ToolheadCollisionType::GantryGeometry, 0, 0};
+    return check_toolhead_clearance_impl(start, end, gantry, obstacles, {}, 1e-4, 0.,
+        std::min(0.04, layer_height));
+}
+
+ToolheadCollision check_nonplanar_deposition_clearance(
+    const Vec3d &start, const Vec3d &end, const SequentialGantryGeometry &gantry,
+    const std::vector<const PrintedToolpathObstacle *> &obstacles, double layer_height)
+{
+    if (gantry.empty() || !start.allFinite() || !end.allFinite() || !std::isfinite(layer_height) || layer_height <= 0.)
+        return {ToolheadCollisionType::GantryGeometry, 0, 0};
+    return check_toolhead_clearance_impl(start, end, gantry, obstacles, {}, 1e-4, 0.,
+        std::min(0.04, layer_height));
+}
+
+ToolheadCollision check_toolpath_self_clearance(
+    const std::vector<Vec3d> &points, double line_width,
+    const SequentialGantryGeometry &gantry, double layer_height,
+    size_t *collision_segment, const std::function<void()> &throw_if_canceled)
+{
+    if (collision_segment != nullptr) *collision_segment = 0;
+    // Leave arithmetic headroom for bead inflation, toolhead translation and
+    // relative-coordinate envelopes before any conversion to scaled integers.
+    // This is a representation limit, not a printer-size restriction.
+    const coord_t coordinate_limit = std::numeric_limits<coord_t>::max() / 16;
+    const double coordinate_limit_mm = unscale_(double(coordinate_limit));
+    if (!std::isfinite(line_width) || line_width <= 0. ||
+        0.5 * line_width >= coordinate_limit_mm ||
+        !std::isfinite(layer_height) || layer_height <= 0. ||
+        std::any_of(points.begin(), points.end(), [coordinate_limit_mm](const Vec3d &p) {
+            return !p.allFinite() || std::abs(p.x()) >= coordinate_limit_mm || std::abs(p.y()) >= coordinate_limit_mm;
+        }))
+        return {ToolheadCollisionType::GantryGeometry, 0, 0};
+    for (const auto &slice : gantry.slices)
+        for (const Polygon &polygon : slice.polygons)
+            for (const Point &point : polygon.points)
+                if (point.x() <= -coordinate_limit || point.x() >= coordinate_limit ||
+                    point.y() <= -coordinate_limit || point.y() >= coordinate_limit)
+                    return {ToolheadCollisionType::GantryGeometry, 0, 0};
+    if (!gantry.validation_error().empty())
+        return {ToolheadCollisionType::GantryGeometry, 0, 0};
+    if (points.size() < 2) return {};
+
+    double prefix_top = points.front().z();
+    std::vector<PrintedToolpathObstacle> prefix;
+    std::vector<BoundingBox> band_bounds;
+    band_bounds.reserve(gantry.slices.size());
+    for (const auto &slice : gantry.slices) {
+        BoundingBox bounds;
+        for (const Polygon &polygon : slice.polygons) bounds.merge(get_extents(polygon.points));
+        band_bounds.push_back(bounds);
+    }
+    std::vector<const PrintedToolpathObstacle *> candidates;
+    for (size_t end = 1; end < points.size(); ++end) {
+        if (throw_if_canceled) throw_if_canceled();
+        // A validated gantry has no negative-height bands. Keeping this bound
+        // exact also avoids constructing thousands of obstacles on flat paths.
+        const bool descending = points[end].z() < points[end - 1].z();
+        if (descending || (end > 1 && prefix_top > std::min(points[end - 1].z(), points[end].z()))) {
+            // For a descending affine segment, obstacle_z(s) > nozzle_z(t)
+            // plus any nonnegative band/contact allowance implies s < t.
+            // Testing its full sloped bead therefore includes exactly its
+            // already deposited part, never future material farther downhill.
+            const size_t prefix_count = descending ? end : end - 1;
+            while (prefix.size() < prefix_count) {
+                const size_t first = prefix.size();
+                prefix.push_back(make_printed_toolpath_obstacle({points[first], points[first + 1]}, line_width));
+            }
+            const double minimum_z = std::min(points[end - 1].z(), points[end].z());
+            BoundingBox query;
+            const Point from = segment_point(points[end - 1], points[end], 0.);
+            const Point to = segment_point(points[end - 1], points[end], 1.);
+            for (size_t band = 0; band < gantry.slices.size(); ++band) {
+                if (minimum_z + gantry.slices[band].height > prefix_top + EPSILON) continue;
+                const BoundingBox &bounds = band_bounds[band];
+                query.merge(bounds.min + from);
+                query.merge(bounds.max + from);
+                query.merge(bounds.min + to);
+                query.merge(bounds.max + to);
+            }
+            // Bead bboxes already include half the deposited width. Match
+            // the exact sloped check's conservative integer-rounding guard.
+            if (query.defined) query.offset(3);
+            candidates.clear();
+            for (const auto &bead : prefix) {
+                if (minimum_z > bead.top_z + EPSILON) continue;
+                if (!query.defined || (bead.bbox.defined && !query.overlap(bead.bbox))) continue;
+                candidates.push_back(&bead);
+            }
+            auto collision = check_nonplanar_deposition_clearance(
+                points[end - 1], points[end], gantry, candidates, layer_height);
+            if (collision) {
+                // A synthetic invalid-geometry result has no candidate to map.
+                // Keep segment zero so callers reject the whole path rather
+                // than attempting a local repair with an invented index.
+                if (collision.obstacle_index >= candidates.size())
+                    return {collision.type, 0, collision.slice_index};
+                collision.obstacle_index = size_t(candidates[collision.obstacle_index] - prefix.data());
+                if (collision_segment != nullptr) *collision_segment = end;
+                return collision;
+            }
+        }
+        prefix_top = std::max(prefix_top, points[end].z());
+    }
+    return {};
+}
+
 ToolheadCollision check_toolhead_clearance(
     const Vec3d                              &start,
     const Vec3d                              &end,
@@ -774,6 +926,32 @@ ToolheadCollision check_toolhead_clearance(
 {
     return check_toolhead_clearance_impl(start, end, gantry, obstacles, fallback,
                                          vertical_epsilon, xy_clearance);
+}
+
+ToolheadCollision check_nonplanar_departure_clearance(
+    const Vec3d &start, const Vec3d &end, const Vec3d &validated_endpoint,
+    const SequentialGantryGeometry &gantry, const std::vector<PrintedToolpathObstacle> &obstacles,
+    double layer_height)
+{
+    if (!start.allFinite() || !end.allFinite() || !validated_endpoint.allFinite())
+        return {ToolheadCollisionType::GantryGeometry, 0, 0};
+    if ((start - validated_endpoint).norm() <= 1e-6 &&
+        (start.head<2>() - end.head<2>()).norm() <= 1e-6 && end.z() > start.z())
+        return check_nonplanar_deposition_clearance(start, end, gantry, obstacles, layer_height);
+    return check_toolhead_clearance(start, end, gantry, obstacles);
+}
+
+ToolheadCollision check_nonplanar_departure_clearance(
+    const Vec3d &start, const Vec3d &end, const Vec3d &validated_endpoint,
+    const SequentialGantryGeometry &gantry, const std::vector<const PrintedToolpathObstacle *> &obstacles,
+    double layer_height)
+{
+    if (!start.allFinite() || !end.allFinite() || !validated_endpoint.allFinite())
+        return {ToolheadCollisionType::GantryGeometry, 0, 0};
+    if ((start - validated_endpoint).norm() <= 1e-6 &&
+        (start.head<2>() - end.head<2>()).norm() <= 1e-6 && end.z() > start.z())
+        return check_nonplanar_deposition_clearance(start, end, gantry, obstacles, layer_height);
+    return check_toolhead_clearance(start, end, gantry, obstacles);
 }
 
 ToolheadCollision check_toolhead_clearance(
@@ -836,7 +1014,10 @@ PrintedToolpathObstacle make_printed_toolpath_obstacle(
         for (const Vec3d &point : points)
             obstacle.centerline_z.push_back(point.z());
     }
-    obstacle.bbox = get_extents(obstacle.centerline.points);
+    // A straight axis-aligned centerline has zero area, but its deposited bead
+    // does not. offset() preserves the defined flag, so include the boundary
+    // before inflating by the positive bead width.
+    obstacle.bbox = get_extents<true>(obstacle.centerline.points);
     obstacle.bbox.offset(scale_(0.5 * line_width));
     return obstacle;
 }
@@ -847,6 +1028,74 @@ const Polygons &PrintedToolpathObstacle::footprint() const
         polygons = offset_polyline_raw(centerline, float(scale_(0.5 * line_width)), jtRound,
                                        DefaultLineMiterLimit, Slic3r::etOpenRound);
     return polygons;
+}
+
+Polygon swept_toolhead_polygon(const Polygon &shape, const Point &from, const Point &to)
+{
+    return swept_polygon(shape, from, to);
+}
+
+ToolheadObstacleBroadphase::ToolheadObstacleBroadphase(const SequentialGantryGeometry &gantry)
+{
+    const coord_t limit = std::numeric_limits<coord_t>::max() / 16;
+    for (const auto &slice : gantry.slices)
+        for (const Polygon &polygon : slice.polygons)
+            for (const Point &p : polygon.points)
+                if (p.x() <= -limit || p.x() >= limit || p.y() <= -limit || p.y() >= limit) return;
+    if (gantry.empty() || !gantry.validation_error().empty()) return;
+    m_lowest_band = std::numeric_limits<double>::max();
+    for (const auto &slice : gantry.slices) {
+        m_bands.push_back({slice.height, get_extents(slice.polygons)});
+        m_lowest_band = std::min(m_lowest_band, slice.height);
+    }
+    m_valid = true;
+}
+
+void ToolheadObstacleBroadphase::select(const Vec3d &start, const Vec3d &end,
+    const std::vector<PrintedToolpathObstacle> &obstacles,
+    std::vector<const PrintedToolpathObstacle *> &candidates, std::vector<size_t> &indices)
+{
+    candidates.clear();
+    indices.clear();
+    // A smaller vector violates append-only use. Retain everything rather than
+    // accidentally reusing stale bounds; the caller can construct a new filter.
+    if (obstacles.size() < m_obstacles.size()) m_valid = false;
+    const double limit = unscale_(double(std::numeric_limits<coord_t>::max() / 16));
+    if (!m_valid || !start.allFinite() || !end.allFinite() ||
+        start.head<2>().cwiseAbs().maxCoeff() >= limit || end.head<2>().cwiseAbs().maxCoeff() >= limit) {
+        for (size_t i = 0; i < obstacles.size(); ++i) { candidates.push_back(&obstacles[i]); indices.push_back(i); }
+        return;
+    }
+    for (size_t i = m_obstacles.size(); i < obstacles.size(); ++i) {
+        const auto &obstacle = obstacles[i];
+        bool valid = std::isfinite(obstacle.top_z) && std::isfinite(obstacle.line_width) && obstacle.line_width >= 0. &&
+            obstacle.bbox.defined;
+        if (!obstacle.centerline_z.empty())
+            valid = valid && obstacle.centerline_z.size() == obstacle.centerline.points.size() &&
+                std::all_of(obstacle.centerline_z.begin(), obstacle.centerline_z.end(), [](double z) { return std::isfinite(z); }) &&
+                *std::max_element(obstacle.centerline_z.begin(), obstacle.centerline_z.end()) == obstacle.top_z;
+        m_obstacles.push_back({obstacle.top_z, obstacle.bbox, valid});
+        if (valid) m_top = std::max(m_top, obstacle.top_z);
+    }
+    const double minimum_z = std::min(start.z(), end.z());
+    const Point from = segment_point(start, end, 0.), to = segment_point(start, end, 1.);
+    BoundingBox query;
+    for (const Band &band : m_bands) {
+        if (minimum_z + band.height > m_top + EPSILON) continue;
+        query.merge(band.bounds.min + from);
+        query.merge(band.bounds.max + from);
+        query.merge(band.bounds.min + to);
+        query.merge(band.bounds.max + to);
+    }
+    // Match the existing exact sloped-bead broadphase rounding envelope.
+    if (query.defined) query.offset(3);
+    for (size_t i = 0; i < m_obstacles.size(); ++i) {
+        const Obstacle &obstacle = m_obstacles[i];
+        if (obstacle.valid && (obstacle.top < minimum_z + m_lowest_band - EPSILON ||
+            !query.defined || !query.overlap(obstacle.bounds))) continue;
+        candidates.push_back(&obstacles[i]);
+        indices.push_back(i);
+    }
 }
 
 } // namespace Slic3r

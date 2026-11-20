@@ -113,6 +113,52 @@ namespace Catch {
 
 using namespace Slic3r;
 
+TEST_CASE("Non-destructive cut planes survive a real project round trip", "[3mf][CutPlaneSegmentation]")
+{
+    ScopedSlic3rTemporaryDir backup("cut_plane_project");
+    Model model;
+    model.set_backup_path(backup.string());
+    auto *object = model.add_object("Segmented object", "", make_cube(4., 4., 4.));
+    object->cut_planes.enabled = true;
+    object->cut_planes.user_ordered = true;
+    CutPlane plane;
+    plane.point = Vec3d(0., 0., 2.);
+    plane.normal = Vec3d(0.1, 0., 1.).normalized();
+    object->cut_planes.planes.push_back(plane);
+    plane.enabled = false;
+    plane.point.z() = 3.;
+    object->cut_planes.planes.push_back(plane);
+    model.add_default_instances();
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    ScopedTemporaryFile file(".3mf");
+    StoreParams params;
+    params.path = file.string();
+    params.model = &model;
+    params.config = &config;
+    params.strategy = SaveStrategy::Zip64 | SaveStrategy::Silence;
+    REQUIRE(store_bbs_3mf(params));
+    Model loaded;
+    ScopedTemporaryDir loaded_backup("cut_plane_loaded");
+    loaded.set_backup_path(loaded_backup.string());
+    DynamicPrintConfig loaded_config;
+    ConfigSubstitutionContext substitutions{ForwardCompatibilitySubstitutionRule::Enable};
+    struct Resources {
+        PlateDataPtrs plates;
+        std::vector<Preset *> presets;
+        ~Resources() {
+            release_PlateData_list(plates);
+            for (Preset *preset : presets) delete preset;
+        }
+    } resources;
+    bool bbl = false, orca = false;
+    Semver version;
+    REQUIRE(load_bbs_3mf(params.path.c_str(), &loaded_config, &substitutions, &loaded,
+        &resources.plates, &resources.presets, &bbl, &orca, &version, nullptr,
+        LoadStrategy::LoadModel | LoadStrategy::LoadConfig));
+    REQUIRE(loaded.objects.size() == 1);
+    CHECK(loaded.objects.front()->cut_planes == object->cut_planes);
+}
+
 TEST_CASE("Manual support object and part overrides survive a real project round trip", "[3mf][ManualSupport]")
 {
     ScopedSlic3rTemporaryDir backup("manual_support_project");

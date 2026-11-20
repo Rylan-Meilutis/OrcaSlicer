@@ -3,12 +3,14 @@
 #include "../PlaceholderParser.hpp"
 #include "../Preset.hpp"
 #include "../PrintConfig.hpp"
+#include "../Point.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <ios>
 #include <istream>
@@ -16,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <ostream>
+#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -26,34 +29,190 @@
 #include <vector>
 
 namespace Slic3r {
+namespace {
+bool dispatch_float_equal(double a, double b)
+{
+    // Preserve signed zero and nullable NaN payloads as well as finite values.
+    return std::memcmp(&a, &b, sizeof(double)) == 0;
+}
+
+template<class Vector> bool dispatch_point_equal(const Vector &a, const Vector &b)
+{
+    for (int i = 0; i < a.size(); ++i)
+        if (!dispatch_float_equal(a[i], b[i])) return false;
+    return true;
+}
+
+bool dispatch_option_equal(const ConfigOption &a, const ConfigOption &b)
+{
+    if (a.type() != b.type() || a.nullable() != b.nullable()) return false;
+    switch (a.type()) {
+    case coFloat:
+    case coPercent:
+        return dispatch_float_equal(static_cast<const ConfigOptionSingle<double>&>(a).value,
+                                    static_cast<const ConfigOptionSingle<double>&>(b).value);
+    case coFloatOrPercent: {
+        const auto &left = static_cast<const ConfigOptionFloatOrPercent&>(a);
+        const auto &right = static_cast<const ConfigOptionFloatOrPercent&>(b);
+        return dispatch_float_equal(left.value, right.value) && left.percent == right.percent;
+    }
+    case coFloats:
+    case coPercents: {
+        const auto &left = static_cast<const ConfigOptionVector<double>&>(a).values;
+        const auto &right = static_cast<const ConfigOptionVector<double>&>(b).values;
+        return std::equal(left.begin(), left.end(), right.begin(), right.end(), dispatch_float_equal);
+    }
+    case coFloatsOrPercents: {
+        const auto &left = static_cast<const ConfigOptionVector<FloatOrPercent>&>(a).values;
+        const auto &right = static_cast<const ConfigOptionVector<FloatOrPercent>&>(b).values;
+        if (left.size() != right.size()) return false;
+        for (std::size_t i = 0; i < left.size(); ++i)
+            if (!dispatch_float_equal(left[i].value, right[i].value) || left[i].percent != right[i].percent) return false;
+        return true;
+    }
+    case coPoint:
+        return dispatch_point_equal(static_cast<const ConfigOptionPoint&>(a).value,
+                                    static_cast<const ConfigOptionPoint&>(b).value);
+    case coPoint3:
+        return dispatch_point_equal(static_cast<const ConfigOptionPoint3&>(a).value,
+                                    static_cast<const ConfigOptionPoint3&>(b).value);
+    case coPoints: {
+        const auto &left = static_cast<const ConfigOptionPoints&>(a).values;
+        const auto &right = static_cast<const ConfigOptionPoints&>(b).values;
+        return std::equal(left.begin(), left.end(), right.begin(), right.end(), dispatch_point_equal<Vec2d>);
+    }
+    case coPointsGroups: {
+        const auto &left = static_cast<const ConfigOptionPointsGroups&>(a).values;
+        const auto &right = static_cast<const ConfigOptionPointsGroups&>(b).values;
+        if (left.size() != right.size()) return false;
+        for (std::size_t i = 0; i < left.size(); ++i)
+            if (!std::equal(left[i].begin(), left[i].end(), right[i].begin(), right[i].end(), dispatch_point_equal<Vec2d>))
+                return false;
+        return true;
+    }
+    default:
+        // Integer, boolean, string and enum options compare exactly.
+        return a == b;
+    }
+}
+
+bool dispatch_config_equal(const DynamicConfig &a, const DynamicConfig &b)
+{
+    const auto keys = a.keys();
+    if (keys != b.keys()) return false;
+    for (const auto &key : keys)
+        if (!dispatch_option_equal(*a.option(key), *b.option(key))) return false;
+    return true;
+}
+
+std::size_t dispatch_config_bytes(const DynamicConfig &config)
+{
+    std::size_t size = 0;
+    for (const auto &key : config.keys())
+        size += key.size() + config.option(key)->serialize().size() + 128;
+    return size;
+}
+
+std::shared_ptr<const DynamicConfig> share_dispatch_config(const DynamicConfig &config,
+    const std::shared_ptr<const DynamicConfig> &previous, std::size_t &owned_bytes)
+{
+    if (previous && dispatch_config_equal(*previous, config)) return previous;
+    owned_bytes += sizeof(DynamicConfig) + 64 + dispatch_config_bytes(config);
+    return std::make_shared<const DynamicConfig>(config);
+}
+
+DynamicConfig restore_dispatch_parser(const GCodeTemplateEnvironment &environment,
+    const std::shared_ptr<const GCodeTemplateParserState> &state)
+{
+    DynamicConfig result(environment.parser_config);
+    std::vector<const GCodeTemplateParserState*> chain;
+    for (auto node = state.get(); node; node = node->parent.get()) {
+        if (chain.size() >= 32) throw std::runtime_error("Invalid dispatch parser checkpoint chain.");
+        chain.push_back(node);
+    }
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        // Runtime placeholders need not have PrintConfig definitions (and a
+        // removed placeholder may be reintroduced by a later delta).
+        for (const auto &key : (*it)->changes.keys())
+            result.set_key_value(key, (*it)->changes.option(key)->clone());
+        for (const auto &key : (*it)->removed_keys) result.erase(key);
+    }
+    return result;
+}
+
+void dispatch_parser_delta(const DynamicConfig &current, const DynamicConfig &base,
+                           GCodeTemplateParserState &state)
+{
+    for (const auto &key : current.keys()) {
+        const auto *value = current.option(key);
+        const auto *old = base.option(key);
+        if (!old || !dispatch_option_equal(*value, *old)) state.changes.set_key_value(key, value->clone());
+    }
+    for (const auto &key : base.keys())
+        if (!current.has(key)) state.removed_keys.push_back(key);
+}
+}
 
 GCodeTemplateSnapshot GCodeTemplateSnapshot::capture(const std::string &name, const std::string &text,
     unsigned current_tool, const PlaceholderParser &parser, const DynamicConfig *overrides,
     const DynamicConfig &outputs, const PlaceholderParser::ContextData &context,
-    std::shared_ptr<const GCodeTemplateEnvironment> environment)
+    std::shared_ptr<const GCodeTemplateEnvironment> environment,
+    std::shared_ptr<const std::string> shared_text,
+    std::shared_ptr<const std::mt19937> shared_rng, const GCodeTemplateSnapshot *previous)
 {
     GCodeTemplateSnapshot snapshot;
     snapshot.name = name;
-    snapshot.text = text;
+    // Repeated layer scripts normally leave the large RNG state unchanged.
+    // Share only exact immutable values: replay still verifies every state.
+    if (shared_text && *shared_text == text)
+        snapshot.text = std::move(shared_text);
+    else {
+        snapshot.text = std::make_shared<const std::string>(text);
+        snapshot.owned_state_bytes += sizeof(std::string) + text.size() + 64;
+    }
     snapshot.current_tool = current_tool;
-    if (!environment || (parser.external_config() && environment->external_config != *parser.external_config())) {
+    if (!environment || (parser.external_config() && !dispatch_config_equal(environment->external_config, *parser.external_config()))) {
         auto owned = std::make_shared<GCodeTemplateEnvironment>();
         owned->parser_config = parser.config();
         if (parser.external_config()) owned->external_config = *parser.external_config();
         environment = std::move(owned);
     }
     snapshot.environment = std::move(environment);
-    for (const auto &key : parser.config().keys()) {
-        const auto *value = parser.config().option(key);
-        const auto *base = snapshot.environment->parser_config.option(key);
-        if (!base || *value != *base) snapshot.parser_changes.set_key_value(key, value->clone());
+    const auto prior_state = previous && previous->environment == snapshot.environment ? previous->parser_state : nullptr;
+    auto state = std::make_shared<GCodeTemplateParserState>();
+    const DynamicConfig prior = prior_state ? restore_dispatch_parser(*snapshot.environment, prior_state) :
+                                             snapshot.environment->parser_config;
+    dispatch_parser_delta(parser.config(), prior, *state);
+    if (prior_state && state->changes.empty() && state->removed_keys.empty())
+        snapshot.parser_state = prior_state;
+    else {
+        if (prior_state && prior_state->depth < 31) {
+            state->parent = prior_state;
+            state->depth = prior_state->depth + 1;
+        } else if (prior_state) {
+            // Checkpoints contain only differences from the shared static
+            // environment, never another copy of the full printer config.
+            state->changes.clear();
+            state->removed_keys.clear();
+            dispatch_parser_delta(parser.config(), snapshot.environment->parser_config, *state);
+        }
+        snapshot.owned_state_bytes += sizeof(GCodeTemplateParserState) + 64 + dispatch_config_bytes(state->changes);
+        for (const auto &key : state->removed_keys)
+            snapshot.owned_state_bytes += sizeof(std::string) + key.size();
+        snapshot.parser_state = std::move(state);
     }
-    for (const auto &key : snapshot.environment->parser_config.keys())
-        if (!parser.config().has(key)) snapshot.removed_parser_keys.push_back(key);
-    if (overrides) snapshot.overrides = *overrides;
-    snapshot.outputs_before = outputs;
-    if (context.global_config) snapshot.globals_before = *context.global_config;
-    snapshot.rng_before = context.rng;
+    snapshot.overrides = share_dispatch_config(overrides ? *overrides : DynamicConfig{},
+        previous ? previous->overrides : nullptr, snapshot.owned_state_bytes);
+    snapshot.outputs_before = share_dispatch_config(outputs, previous ? previous->outputs_after : nullptr,
+                                                    snapshot.owned_state_bytes);
+    snapshot.globals_before = share_dispatch_config(context.global_config ? *context.global_config : DynamicConfig{},
+        previous ? previous->globals_after : nullptr, snapshot.owned_state_bytes);
+    if (shared_rng && *shared_rng == context.rng)
+        snapshot.rng_before = std::move(shared_rng);
+    else {
+        snapshot.rng_before = std::make_shared<const std::mt19937>(context.rng);
+        snapshot.owned_state_bytes += sizeof(std::mt19937) + 64;
+    }
     snapshot.inactive_before = context.inactive_global_variables;
     snapshot.legacy_machine_mode_index = context.legacy_machine_mode_index;
     return snapshot;
@@ -63,10 +222,27 @@ void GCodeTemplateSnapshot::finish(const std::string &output, const DynamicConfi
                                   const PlaceholderParser::ContextData &context)
 {
     rendered = output;
-    outputs_after = outputs;
-    if (context.global_config) globals_after = *context.global_config;
-    rng_after = context.rng;
+    outputs_after = share_dispatch_config(outputs, outputs_before, owned_state_bytes);
+    globals_after = share_dispatch_config(context.global_config ? *context.global_config : DynamicConfig{},
+                                         globals_before, owned_state_bytes);
+    if (*rng_before == context.rng)
+        rng_after = rng_before;
+    else {
+        rng_after = std::make_shared<const std::mt19937>(context.rng);
+        owned_state_bytes += sizeof(std::mt19937) + 64;
+    }
     inactive_after = context.inactive_global_variables;
+}
+
+std::size_t GCodeTemplateSnapshot::retained_memory_bytes(bool count_environment) const
+{
+    std::size_t bytes = sizeof(*this) + name.size() + rendered.size() + owned_state_bytes;
+    for (const auto *keys : {&inactive_before, &inactive_after})
+        for (const auto &key : *keys) bytes += key.size() + 128;
+    if (count_environment && environment)
+        bytes += sizeof(GCodeTemplateEnvironment) + 64 + dispatch_config_bytes(environment->parser_config) +
+                 dispatch_config_bytes(environment->external_config);
+    return bytes;
 }
 
 namespace {
@@ -223,10 +399,12 @@ DynamicConfig relocate_template_config(const DynamicConfig &source, const Dynami
 std::string replay_tool_mapped_template(const GCodeTemplateSnapshot &snapshot,
     const DynamicPrintConfig &target, const std::vector<int> &tools)
 {
-    if (!snapshot.environment || tools.empty() || snapshot.current_tool >= tools.size())
+    if (!snapshot.environment || !snapshot.parser_state || !snapshot.overrides || !snapshot.text || !snapshot.rng_before || !snapshot.rng_after ||
+        !snapshot.outputs_before || !snapshot.outputs_after || !snapshot.globals_before || !snapshot.globals_after ||
+        tools.empty() || snapshot.current_tool >= tools.size())
         throw std::invalid_argument("Invalid custom-template tool mapping.");
-    if (snapshot.text.find("nozzle_id") != std::string::npos || snapshot.text.find("nozzle_volume_types") != std::string::npos ||
-        snapshot.text.find("filament_nozzle_map") != std::string::npos)
+    if (snapshot.text->find("nozzle_id") != std::string::npos || snapshot.text->find("nozzle_volume_types") != std::string::npos ||
+        snapshot.text->find("filament_nozzle_map") != std::string::npos)
         throw std::runtime_error("Logical nozzle-group templates require normal regeneration.");
     std::set<int> assigned;
     for (int tool : tools)
@@ -236,29 +414,27 @@ std::string replay_tool_mapped_template(const GCodeTemplateSnapshot &snapshot,
     if (const auto *types = target.option<ConfigOptionStrings>("filament_type")) capacity = std::max(capacity, types->size());
     if (capacity > 256) throw std::runtime_error("Tool-dispatch slot budget exceeded.");
 
-    DynamicConfig parser_config(snapshot.environment->parser_config);
-    parser_config.apply(snapshot.parser_changes);
-    for (const auto &key : snapshot.removed_parser_keys) parser_config.erase(key);
+    DynamicConfig parser_config = restore_dispatch_parser(*snapshot.environment, snapshot.parser_state);
     const auto evaluate = [&](bool mapped) {
         const auto external = mapped ? relocate_template_config(snapshot.environment->external_config, &target, tools, capacity) : snapshot.environment->external_config;
         PlaceholderParser parser(&external);
         parser.config_writable() = mapped ? relocate_template_config(parser_config, &target, tools, capacity) : parser_config;
-        const auto overrides = mapped ? relocate_template_config(snapshot.overrides, nullptr, tools, capacity) : snapshot.overrides;
-        auto outputs = mapped ? relocate_template_config(snapshot.outputs_before, nullptr, tools, capacity) : snapshot.outputs_before;
+        const auto overrides = mapped ? relocate_template_config(*snapshot.overrides, nullptr, tools, capacity) : *snapshot.overrides;
+        auto outputs = mapped ? relocate_template_config(*snapshot.outputs_before, nullptr, tools, capacity) : *snapshot.outputs_before;
         PlaceholderParser::ContextData context;
-        context.rng = snapshot.rng_before;
+        context.rng = *snapshot.rng_before;
         context.inactive_global_variables = snapshot.inactive_before;
         context.legacy_machine_mode_index = snapshot.legacy_machine_mode_index;
         if (mapped && !context.legacy_machine_mode_index)
             context.legacy_machine_mode_index = snapshot.current_tool;
         context.global_config = std::make_unique<DynamicConfig>(mapped ?
-            relocate_template_config(snapshot.globals_before, nullptr, tools, capacity) : snapshot.globals_before);
-        const std::string output = parser.process(snapshot.text,
+            relocate_template_config(*snapshot.globals_before, nullptr, tools, capacity) : *snapshot.globals_before);
+        const std::string output = parser.process(*snapshot.text,
             mapped ? unsigned(tools[snapshot.current_tool]) : snapshot.current_tool, &overrides, &outputs, &context);
-        const auto expected_outputs = mapped ? relocate_template_config(snapshot.outputs_after, nullptr, tools, capacity) : snapshot.outputs_after;
-        const auto expected_globals = mapped ? relocate_template_config(snapshot.globals_after, nullptr, tools, capacity) : snapshot.globals_after;
-        if (outputs != expected_outputs || *context.global_config != expected_globals ||
-            context.rng != snapshot.rng_after || context.inactive_global_variables != snapshot.inactive_after) {
+        const auto expected_outputs = mapped ? relocate_template_config(*snapshot.outputs_after, nullptr, tools, capacity) : *snapshot.outputs_after;
+        const auto expected_globals = mapped ? relocate_template_config(*snapshot.globals_after, nullptr, tools, capacity) : *snapshot.globals_after;
+        if (!dispatch_config_equal(outputs, expected_outputs) || !dispatch_config_equal(*context.global_config, expected_globals) ||
+            context.rng != *snapshot.rng_after || context.inactive_global_variables != snapshot.inactive_after) {
             std::string changed;
             const auto describe = [&](const DynamicConfig &actual, const DynamicConfig &expected, const char *prefix) {
                 std::set<std::string> keys;
@@ -266,12 +442,12 @@ std::string replay_tool_mapped_template(const GCodeTemplateSnapshot &snapshot,
                 for (const auto &key : expected.keys()) keys.insert(key);
                 for (const auto &key : keys) {
                     const auto *a = actual.option(key), *b = expected.option(key);
-                    if (!a || !b || *a != *b) changed += std::string(prefix) + key + " ";
+                    if (!a || !b || !dispatch_option_equal(*a, *b)) changed += std::string(prefix) + key + " ";
                 }
             };
             describe(outputs, expected_outputs, "output:");
             describe(*context.global_config, expected_globals, "global:");
-            if (context.rng != snapshot.rng_after) changed += "random-generator ";
+            if (context.rng != *snapshot.rng_after) changed += "random-generator ";
             if (context.inactive_global_variables != snapshot.inactive_after) changed += "inactive-globals ";
             throw std::runtime_error("Tool mapping changes custom-script state in " + snapshot.name + ": " + changed.substr(0, 1024));
         }

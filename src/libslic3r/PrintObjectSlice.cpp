@@ -28,10 +28,13 @@
 #include "Layer.hpp"
 #include "Model.hpp"
 #include "MultiMaterialSegmentation.hpp"
+#include "NonplanarTopSlice.hpp"
+#include "NonplanarTop.hpp"
 #include "ObjectID.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
 #include "Print.hpp"
+#include "CutPlaneSegmentation.hpp"
 #include "BeltTransform.hpp"
 #include "BeltSliceStrategy.hpp"
 #include "Geometry.hpp"
@@ -396,7 +399,7 @@ static std::vector<std::vector<ExPolygons>> slices_to_regions(
                 // so the Z components of region.bbox aren't comparable to z. Skipping the Z filter here
                 // pushes those layers into the parallel_for path below, which handles multi-volume
                 // clipping per layer without relying on the bbox Z range.
-                const bool bbox_z_in_layer_frame = !(print_config.belt_printer.value &&
+                const bool bbox_z_in_layer_frame = !print_object.cut_segment() && !(print_config.belt_printer.value &&
                     BeltTransformPipeline::has_rotation(print_config));
                 // Belt-transform addendum: with bbox-Z untrusted, the simple path's
                 // "first model_part wins" logic drops subsequent volumes' slices unless
@@ -468,7 +471,7 @@ static std::vector<std::vector<ExPolygons>> slices_to_regions(
         }
         tbb::parallel_for(
             tbb::blocked_range<size_t>(0, zs_complex.size()),
-            [&slices_by_region, &print_object_regions, &zs_complex, &layer_ranges_regions_to_slices, clip_multipart_objects, &throw_on_cancel_callback]
+            [&slices_by_region, &print_object, &print_object_regions, &zs_complex, &layer_ranges_regions_to_slices, clip_multipart_objects, &throw_on_cancel_callback]
                 (const tbb::blocked_range<size_t> &range) {
                 float z              = zs_complex[range.begin()].second;
                 auto  it_layer_range = layer_range_first(print_object_regions.layer_ranges, z);
@@ -555,7 +558,8 @@ static std::vector<std::vector<ExPolygons>> slices_to_regions(
                                         // Skip trim_overlap for now, because it slow down the performace so much for some special cases
 #if 1
                                         if (const PrintObjectRegions::VolumeRegion& region2 = layer_range.volume_regions[idx_region2];
-                                            !region2.model_volume->is_negative_volume() && overlap_in_xy(*region.bbox, *region2.bbox))
+                                            !region2.model_volume->is_negative_volume() &&
+                                            (print_object.cut_segment() || overlap_in_xy(*region.bbox, *region2.bbox)))
                                             temp_slices[idx_region2].expolygons = diff_ex(temp_slices[idx_region2].expolygons, temp_slices[idx_region].expolygons);
 #else
                                         const PrintObjectRegions::VolumeRegion& region2 = layer_range.volume_regions[idx_region2];
@@ -1117,6 +1121,47 @@ void PrintObject::slice()
         }
     }
 
+    size_t skipped_curved_tops = 0;
+    if (nonplanar_top_requested(*this))
+        report_slice_progress(*this, 9., L("Generating curved top layers"), 0, m_layers.size());
+    const std::string nonplanar_skip = nonplanar_top_clip_slices(*this, &skipped_curved_tops);
+    if (!nonplanar_skip.empty()) {
+        BOOST_LOG_TRIVIAL(warning) << "Curved top kept planar: " << nonplanar_skip;
+        bool depth_limited = false;
+        const double h = config().layer_height.value;
+        for (size_t region_index = 0; region_index < num_printing_regions(); ++region_index) {
+            const auto &region = printing_region(region_index).config();
+            if (region.nonplanar_layers.value &&
+                region.nonplanar_max_height.value < (nonplanar_layer_count(region, h) + 1) * h)
+                depth_limited = true;
+        }
+        std::string message;
+        if (depth_limited)
+            message = L("Maximum curved surface depth is too small for the selected curved layer count. Reduce Curved top layer count or increase Maximum curved surface depth. This object retains its planar layers.");
+        else {
+            switch (nonplanar_top_diagnostic(*this).failure) {
+            case NonplanarTopFailure::Configuration:
+                message = L("Curved top layers could not be planned with the current printer or process settings. Check the detailed toolhead and gantry model and the non-planar settings. This object retains its planar layers.");
+                break;
+            case NonplanarTopFailure::SurfaceEligibility:
+                message = L("No curved top area met the surface geometry, material ownership, angle and depth requirements. This object retains its planar layers.");
+                break;
+            case NonplanarTopFailure::Clearance:
+                message = L("Curved top toolpaths could not pass the toolhead clearance or machine height checks. This object retains its planar layers.");
+                break;
+            case NonplanarTopFailure::Geometry:
+                message = L("Curved top boundaries could not be processed safely by the wall generator. This object retains its planar layers.");
+                break;
+            case NonplanarTopFailure::None:
+                message = L("Curved top layers could not be generated within the configured geometry and clearance limits. This object retains its planar layers.");
+                break;
+            }
+        }
+        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, message);
+    } else if (skipped_curved_tops > 0) {
+        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
+            L("Some curved top areas could not be filled safely and retain their planar layers."));
+    }
     // BBS
     this->set_done(posSlice);
     report_slice_progress(*this, 10., L("Mesh preparation complete"), m_layers.size(), m_layers.size());
@@ -1422,12 +1467,43 @@ void PrintObject::slice_volumes()
     std::vector<VolumeSlices> objSliceByVolume;
     if (!slice_zs.empty()) {
         objSliceByVolume = slice_volumes_inner(
-            print->config(), this->config(), this->trafo_centered(),
+            print->config(), this->config(), m_cut_segment ? m_cut_frame.object_to_slice : this->trafo_centered(),
             this->model_object()->volumes, m_shared_regions->layer_ranges, slice_zs, throw_on_cancel_callback,
             &m_belt_min_z, [this](size_t completed, size_t total) {
                 report_slice_progress(*this, 0.5 + double(completed) / std::max(size_t(1), total),
                                       L("Slicing mesh volumes"), completed, total);
             });
+        if (m_cut_segment) {
+            const Transform3d inverse = m_cut_frame.object_to_slice.inverse();
+            for (auto &volume_slices : objSliceByVolume) {
+                const auto volume = std::find_if(model_object()->volumes.begin(), model_object()->volumes.end(),
+                    [&](const ModelVolume *item) { return item->id() == volume_slices.volume_id; });
+                if (volume != model_object()->volumes.end() && !segment_includes_volume(cut_segment(), **volume)) {
+                    for (auto &slice : volume_slices.slices)
+                        slice.clear();
+                    continue;
+                }
+                for (size_t layer = 0; layer < volume_slices.slices.size(); ++layer) {
+                    auto &slice = volume_slices.slices[layer];
+                    for (const CutSegmentClip &clip : m_cut_segment->clips) {
+                        const Vec3d normal = inverse.linear().transpose() * clip.normal;
+                        double offset = clip.offset - clip.normal.dot(inverse.translation()) - normal.z() * slice_zs[layer];
+                        if (clip.role == CutClipRole::Bed)
+                            offset -= 0.5 * m_layers[layer]->height * std::abs(normal.z());
+                        if (normal.head<2>().squaredNorm() < EPSILON * EPSILON) {
+                            if (offset < -EPSILON)
+                                slice.clear();
+                        } else if (!slice.empty()) {
+                            BoundingBox bounds;
+                            for (const ExPolygon &polygon : slice)
+                                for (const Point &point : polygon.contour.points)
+                                    bounds.merge(point);
+                            slice = clip_expolygons_by_half_plane(std::move(slice), normal.head<2>(), offset, bounds);
+                        }
+                    }
+                }
+            }
+        }
         // A painted modifier was sliced as its whole host, keep only what its paint covers.
         for (const ModelVolume *model_volume : this->model_object()->volumes)
             if (model_volume->is_painted_modifier())
@@ -1589,7 +1665,8 @@ void PrintObject::slice_volumes()
         const size_t num_extruders = print->config().filament_diameter.size();
         const auto   xy_hole_scaled = (num_extruders > 1 && this->is_mm_painted()) ? scaled<float>(0.f) : scaled<float>(m_config.xy_hole_compensation.value);
         const auto   xy_contour_scaled            = (num_extruders > 1 && this->is_mm_painted()) ? scaled<float>(0.f) : scaled<float>(m_config.xy_contour_compensation.value);
-        const float  elephant_foot_compensation_scaled = (m_config.raft_layers == 0) ?
+        const float  elephant_foot_compensation_scaled = (m_config.raft_layers == 0 &&
+            (!m_cut_segment || m_cut_segment->is_root())) ?
         	// Only enable Elephant foot compensation if printing directly on the print bed.
             float(scale_(m_config.elefant_foot_compensation.value)) :
         	0.f;
@@ -1885,6 +1962,8 @@ ExPolygons PrintObject::_shrink_contour_holes(double contour_delta, double hole_
 
 Transform3d PrintObject::trafo_sliced() const
 {
+    if (m_cut_segment)
+        return m_cut_frame.object_to_slice;
     Transform3d trafo = this->trafo_centered();
     BeltSliceStrategy::apply_preslice_transforms(trafo, this->print()->config(), this->model_object()->volumes);
     return trafo;

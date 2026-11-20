@@ -34,26 +34,39 @@ struct GCodeTemplateEnvironment {
     DynamicConfig parser_config, external_config;
 };
 
+struct GCodeTemplateParserState {
+    std::shared_ptr<const GCodeTemplateParserState> parent;
+    DynamicConfig changes;
+    std::vector<std::string> removed_keys;
+    unsigned depth = 0;
+};
+
 // A self-contained expansion snapshot. It owns every parser input; no pointer
 // into a Print, GCode writer or preset survives slicing. Only custom sections
 // are replayed: the surrounding generated motion is copied verbatim.
 struct GCodeTemplateSnapshot {
-    std::string name, text, rendered;
+    std::string name, rendered;
+    std::shared_ptr<const std::string> text;
     unsigned current_tool = 0;
     std::shared_ptr<const GCodeTemplateEnvironment> environment;
-    DynamicConfig parser_changes, overrides, outputs_before, outputs_after;
-    std::vector<std::string> removed_parser_keys;
-    DynamicConfig globals_before, globals_after;
-    std::mt19937 rng_before, rng_after;
+    std::shared_ptr<const GCodeTemplateParserState> parser_state;
+    std::shared_ptr<const DynamicConfig> overrides;
+    std::shared_ptr<const DynamicConfig> outputs_before, outputs_after, globals_before, globals_after;
+    std::shared_ptr<const std::mt19937> rng_before, rng_after;
+    std::size_t owned_state_bytes = 0;
     std::set<std::string> inactive_before, inactive_after;
     std::optional<std::size_t> legacy_machine_mode_index;
 
     static GCodeTemplateSnapshot capture(const std::string &name, const std::string &text,
         unsigned current_tool, const PlaceholderParser &parser, const DynamicConfig *overrides,
         const DynamicConfig &outputs, const PlaceholderParser::ContextData &context,
-        std::shared_ptr<const GCodeTemplateEnvironment> environment = {});
+        std::shared_ptr<const GCodeTemplateEnvironment> environment = {},
+        std::shared_ptr<const std::string> shared_text = {},
+        std::shared_ptr<const std::mt19937> shared_rng = {},
+        const GCodeTemplateSnapshot *previous = nullptr);
     void finish(const std::string &output, const DynamicConfig &outputs,
                 const PlaceholderParser::ContextData &context);
+    std::size_t retained_memory_bytes(bool count_environment) const;
 };
 
 struct GCodeDispatchData {

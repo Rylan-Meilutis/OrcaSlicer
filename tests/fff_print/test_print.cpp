@@ -2790,6 +2790,61 @@ TEST_CASE("Sequential printing counts a raft toward the height checked against t
     CHECK(error.find("too tall") != std::string::npos);
 }
 
+TEST_CASE("Explicit curved courses retain their top filament when planar top shells are disabled", "[Print][NonplanarShell]")
+{
+    auto config = Test::multifilament_config(2, {
+        {"nonplanar_layers", "1"}, {"nonplanar_layer_count", "3"}, {"top_shell_layers", "0"},
+        {"top_surface_filament_id", "2"},
+        {"sequential_print_gantry_geometry", R"({"slices":[{"height":0,"type":"convex","polygons":["-0.2,-0.2;0.2,-0.2;0.2,0.2;-0.2,0.2"]}]})"},
+        {"before_layer_change_gcode", ""}, {"layer_change_gcode", "G92 E0"}, {"time_lapse_gcode", ""}
+    });
+    Print print;
+    Model model;
+    Test::init_print({Test::cube(4.)}, print, model, config);
+    const auto error = print.validate();
+    INFO(error.string);
+    CHECK(error.string.empty());
+    const auto tools = print.extruders();
+    CHECK(std::find(tools.begin(), tools.end(), 1u) != tools.end());
+}
+
+TEST_CASE("A curved job accepts scarf settings on its ordinary objects", "[Print][NonplanarShell]")
+{
+    auto config = Test::multifilament_config(1, {
+        {"sequential_print_gantry_geometry", R"({"slices":[{"height":0,"type":"convex","polygons":["-0.2,-0.2;0.2,-0.2;0.2,0.2;-0.2,0.2"]}]})"},
+        {"before_layer_change_gcode", ""}, {"layer_change_gcode", "G92 E0"}, {"time_lapse_gcode", ""}
+    });
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides{
+        {{"nonplanar_layers", "1"}}, {{"seam_slope_type", "external"}}
+    };
+    Print print;
+    Model model;
+    Test::init_print(std::vector<TriangleMesh>{Test::cube(4.), Test::cube(4.)}, print, model, config, &overrides);
+    CHECK(print.validate().string.empty());
+}
+
+TEST_CASE("Curved slicing defers layer hook validation until template expansion", "[Print][NonplanarShell]")
+{
+    const bool moving_script = GENERATE(false, true);
+    const bool between_objects = GENERATE(false, true);
+    auto config = Test::multifilament_config(1, {
+        {"nonplanar_layers", "1"},
+        {"sequential_print_gantry_geometry", R"({"slices":[{"height":0,"type":"convex","polygons":["-0.2,-0.2;0.2,-0.2;0.2,0.2;-0.2,0.2"]}]})"},
+        {"before_layer_change_gcode", ""},
+        {"print_sequence", between_objects ? "by object" : "by layer"},
+        {"printing_by_object_gcode", between_objects && moving_script ? "G1 X0" : ""},
+        {"layer_change_gcode", !between_objects && moving_script ? "G1 X0\nG92 E0" : "G92 E0 ; reset extrusion"},
+        {"time_lapse_gcode", ""}
+    });
+    Print print;
+    Model model;
+    Test::init_print({Test::cube(4.)}, print, model, config);
+    const auto error = print.validate();
+    INFO(error.string);
+    // Export checks the expanded commands; the raw template is not a motion certificate.
+    CHECK(error.string.empty());
+}
+
 TEST_CASE("Sequential printing counts a raft toward whether an object is short", "[Print]")
 {
     // Objects below nozzle_height only need to clear the nozzle cone, so they may stand close together,
@@ -3807,12 +3862,24 @@ TEST_CASE("The build height check counts the Z shrinkage compensation once", "[P
     Print print;
     Model model;
     init_print({ make_cube(20., 20., height) }, print, model, config);
-    const std::string error = print.validate().string;
+    std::vector<StringObjectException> warnings;
+    const std::string error = print.validate(&warnings).string;
     INFO(error);
-    if (expected.empty())
+    const bool compensation_only = height == 97.;
+    if (expected.empty() || compensation_only)
         CHECK(error.empty());
     else
         CHECK(error.find(expected) != std::string::npos);
+    const auto warning = std::find_if(warnings.begin(), warnings.end(), [](const StringObjectException &item) {
+        return item.opt_key == "filament_shrinkage_compensation_z";
+    });
+    if (compensation_only) {
+        REQUIRE(warning != warnings.end());
+        CHECK(warning->is_warning);
+        CHECK(warning->string.find(expected) != std::string::npos);
+    } else {
+        CHECK(warning == warnings.end());
+    }
 }
 
 TEST_CASE("The build height check counts the raft", "[Print][validate][Regression]")
@@ -3865,6 +3932,43 @@ TEST_CASE("Filament shrinkage compensation scales the sliced object", "[Print][R
     CHECK_THAT(unscale<double>(extents.size().x()), Catch::Matchers::WithinAbs(20. * 100. / xy, 0.01));
     CHECK_THAT(unscale<double>(extents.size().y()), Catch::Matchers::WithinAbs(20. * 100. / xy, 0.01));
     CHECK_THAT(object.layers().back()->print_z, Catch::Matchers::WithinAbs(20. * 100. / z, layer_height));
+}
+
+TEST_CASE("Invalid shrinkage stays editable but cannot allocate layers or export", "[Print][ShrinkageHeight][Regression]")
+{
+    const std::string key = GENERATE(std::string("filament_shrink"), std::string("filament_shrinkage_compensation_z"));
+    const double value = GENERATE(-1., 0., 0.22, 49.99, 150.01,
+        std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN());
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"layer_height", 0.2}, {"initial_layer_print_height", 0.2},
+        {"layer_change_gcode", "G92 E0\n"}, {"printable_height", 270.}});
+    config.option<ConfigOptionPercents>(key)->values = {value};
+    Print print;
+    Model model;
+    REQUIRE_NOTHROW(init_print({cube(28.4)}, print, model, config));
+    REQUIRE(print.objects().size() == 1);
+    CHECK(print.shrinkage_compensation().isApprox(Vec3d::Ones()));
+    CHECK(print.objects().front()->layers().empty());
+    const auto error = print.validate();
+    CHECK(error.opt_key == key);
+    CHECK_FALSE(error.is_warning);
+    CHECK(error.string.find("remaining size after cooling") != std::string::npos);
+    CHECK_THROWS_AS(print.process(), SlicingError);
+    ScopedTemporaryFile output(".gcode");
+    CHECK_THROWS_AS(print.export_gcode(output.string(), nullptr, nullptr), SlicingError);
+    const double saved_value = print.config().option<ConfigOptionPercents>(key)->values.front();
+    if (std::isnan(value))
+        CHECK(std::isnan(saved_value));
+    else
+        CHECK(saved_value == value);
+
+    // Correcting the field must replace the temporary identity geometry;
+    // apply() never changes the saved invalid value on the user's behalf.
+    config.option<ConfigOptionPercents>(key)->values = {99.78};
+    print.apply(model, config);
+    CHECK(print.validate().string.empty());
+    const int axis = key == "filament_shrink" ? 0 : 2;
+    CHECK_THAT(print.shrinkage_compensation()[axis], Catch::Matchers::WithinAbs(100. / 99.78, 1e-12));
 }
 
 TEST_CASE("Filament shrinkage compensation follows the filaments the object prints with", "[Print][Regression]")
@@ -4298,12 +4402,24 @@ TEST_CASE("The belt build height check uses the compensated height", "[Print][be
     Print print;
     Model model;
     init_print({ make_cube(20., 20., height) }, print, model, config);
-    const std::string error = print.validate().string;
+    std::vector<StringObjectException> warnings;
+    const std::string error = print.validate(&warnings).string;
     INFO(error);
-    if (expected.empty())
+    const bool compensation_only = z == 95. && height == 97.;
+    if (expected.empty() || compensation_only)
         CHECK(error.empty());
     else
         CHECK(error.find(expected) != std::string::npos);
+    const auto warning = std::find_if(warnings.begin(), warnings.end(), [](const StringObjectException &item) {
+        return item.opt_key == "filament_shrinkage_compensation_z";
+    });
+    if (compensation_only) {
+        REQUIRE(warning != warnings.end());
+        CHECK(warning->is_warning);
+        CHECK(warning->string.find(expected) != std::string::npos);
+    } else {
+        CHECK(warning == warnings.end());
+    }
 }
 
 // A 20 mm cube on the bed with a height range override.

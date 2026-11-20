@@ -11,6 +11,10 @@
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Layer.hpp"
+#include "libslic3r/PerimeterGenerator.hpp"
+#include "libslic3r/SurfaceCollection.hpp"
+#include "libslic3r/Surface.hpp"
+#include "libslic3r/Flow.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Model.hpp"
@@ -39,6 +43,81 @@
 
 using namespace Slic3r;
 using namespace Slic3r::Test;
+
+TEST_CASE("Curved clearance preserves native walls and limits only local compensation", "[Perimeters][NonplanarClearance]")
+{
+    const std::string wall_generator = GENERATE(std::string("classic"), std::string("arachne"));
+    const bool precise = GENERATE(false, true);
+    CAPTURE(wall_generator, precise);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({
+        {"wall_generator", wall_generator}, {"precise_outer_wall", precise},
+        {"wall_sequence", "inner wall/outer wall"}, {"wall_loops", 2},
+        {"layer_height", 0.2}, {"initial_layer_print_height", 0.2},
+        {"outer_wall_line_width", 0.45}, {"inner_wall_line_width", 0.45},
+        {"localized_shrinkage_strategy", "dimensional_compensation"},
+        {"hull_line_perimeter_expansion", 0.02}, {"detect_overhang_wall", false},
+        {"only_one_wall_top", false}, {"sparse_infill_density", "15%"},
+    });
+    Print print;
+    Model model;
+    init_print({cube(20.)}, print, model, config);
+    PrintObject &object = *const_cast<PrintObject *>(print.objects().front());
+    object.slice();
+    LayerRegion *region = object.layers().at(1)->get_region(0);
+    LayerRegionPtrs regions{region};
+    const ExPolygon square(Polygon({Point::new_scale(0., 0.), Point::new_scale(20., 0.),
+        Point::new_scale(20., 20.), Point::new_scale(0., 20.)}));
+    const ExPolygons clearance{ExPolygon(Polygon({Point::new_scale(-1., -1.), Point::new_scale(1., -1.),
+        Point::new_scale(1., 21.), Point::new_scale(-1., 21.)}))};
+    auto generate = [&](bool compensated, const ExPolygons &mask) {
+        SurfaceCollection source;
+        source.append(ExPolygons{square}, stInternal);
+        source.surfaces.front().hull_line_transition = compensated;
+        ExtrusionEntityCollection walls, gaps;
+        SurfaceCollection fill;
+        ExPolygons overlap;
+        PerimeterGenerator generator(&source, &regions, 0.2, 0.3, region->flow(frPerimeter),
+            &region->region().config(), &region->layer()->object()->config(), &print.config(),
+            false, 0., &walls, &gaps, &fill, &overlap);
+        generator.layer_id = 1;
+        generator.ext_perimeter_flow = region->flow(frExternalPerimeter);
+        generator.solid_infill_flow = region->flow(frSolidInfill);
+        generator.nonplanar_clearance_boundary = mask;
+        if (wall_generator == "classic") generator.process_classic();
+        else generator.process_arachne();
+        const ExtrusionEntityCollection flat = walls.flatten();
+        REQUIRE_FALSE(flat.empty());
+        Polygons coverage;
+        for (const ExtrusionEntity *entity : flat.entities) {
+            const auto *loop = dynamic_cast<const ExtrusionLoop *>(entity);
+            REQUIRE(loop != nullptr);
+            REQUIRE_FALSE(loop->paths.empty());
+            CHECK(loop->first_point() == loop->last_point());
+            for (const ExtrusionPath &path : loop->paths)
+                if (path.role() == erExternalPerimeter)
+                    append(coverage, offset(path.polyline.to_polyline(), scale_(path.width / 2.), jtRound, etOpenRound));
+        }
+        REQUIRE_FALSE(coverage.empty());
+        return union_ex(coverage);
+    };
+    const ExPolygons native = generate(false, {});
+    const ExPolygons expanded = generate(true, {});
+    const ExPolygons guarded = generate(true, clearance);
+    // Compare the straight middle of each edge, away from the intentional
+    // compensation transition at the ends. A 2um envelope bounds integer
+    // polygon and variable-width conversion rounding, not the 20um expansion.
+    auto edge = [](double x) { return ExPolygons{ExPolygon(Polygon({
+        Point::new_scale(x - 1., 2.), Point::new_scale(x + 1., 2.),
+        Point::new_scale(x + 1., 18.), Point::new_scale(x - 1., 18.)}))}; };
+    const ExPolygons near = edge(0.), far = edge(20.);
+    CHECK(diff_ex(intersection_ex(guarded, near), offset_ex(native, scale_(0.002))).empty());
+    CHECK(diff_ex(intersection_ex(native, near), offset_ex(guarded, scale_(0.002))).empty());
+    CHECK(diff_ex(intersection_ex(guarded, far), offset_ex(expanded, scale_(0.002))).empty());
+    CHECK(diff_ex(intersection_ex(expanded, far), offset_ex(guarded, scale_(0.002))).empty());
+    CHECK_FALSE(diff_ex(intersection_ex(expanded, near), offset_ex(native, scale_(0.01))).empty());
+    CHECK_THAT(region->region().config().hull_line_perimeter_expansion.value, Catch::Matchers::WithinAbs(0.02, 1e-9));
+}
 
 TEST_CASE("Extra overhang wall overlap adds inward courses without moving outer walls", "[Perimeters][OverhangOverlap]")
 {

@@ -10,8 +10,156 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <utility>
 
 using namespace Slic3r;
+
+TEST_CASE("Tall prints share exact immutable dispatch state within the capture budget", "[ToolMapping]")
+{
+    PlaceholderParser parser;
+    parser.set("initial_tool", 2);
+    for (int i = 0; i < 20; ++i) parser.set("runtime_value_" + std::to_string(i), 0.);
+    DynamicConfig outputs;
+    outputs.set_key_value("e_retracted", new ConfigOptionFloats{0., 0., 0.});
+    PlaceholderParser::ContextData context;
+    context.global_config = std::make_unique<DynamicConfig>();
+    const std::string script = ";" + std::string(500, 'x') + "\nT{initial_tool}\n";
+    GCodeDispatchData data;
+    for (int layer = 0; layer < 3300; ++layer) {
+        parser.set("layer_num", layer);
+        if (layer == 1)
+            for (int i = 0; i < 20; ++i) parser.set("runtime_value_" + std::to_string(i), 1.);
+        for (int call = 0; call < 2; ++call) {
+            auto snapshot = GCodeTemplateSnapshot::capture("layer_gcode", script, 2, parser, nullptr, outputs, context,
+                data.templates.empty() ? nullptr : data.templates.front().environment,
+                data.templates.empty() ? nullptr : data.templates.front().text,
+                data.templates.empty() ? nullptr : data.templates.back().rng_after,
+                data.templates.empty() ? nullptr : &data.templates.back());
+            snapshot.finish(parser.process(script, 2, nullptr, &outputs, &context), outputs, context);
+            data.memory_bytes += snapshot.retained_memory_bytes(data.templates.empty());
+            data.templates.push_back(std::move(snapshot));
+        }
+    }
+    REQUIRE(data.templates.size() == 6600);
+    CHECK(data.memory_bytes < 16 * 1024 * 1024);
+    CHECK(data.templates.front().text == data.templates.back().text);
+    CHECK(data.templates.front().rng_before == data.templates.back().rng_after);
+    CHECK(data.templates.front().outputs_before == data.templates.back().outputs_after);
+    CHECK(data.templates.front().globals_before == data.templates.back().globals_after);
+    // Overlapping source/destination slots are a simultaneous mapping, not
+    // successive replacements: Tool 3 -> 1 must not then become Tool 2.
+    CHECK(replay_tool_mapped_template(data.templates.back(), DynamicPrintConfig{}, {1, 2, 0}) ==
+          ";" + std::string(500, 'x') + "\nT0\n");
+}
+
+TEST_CASE("Dispatch parser checkpoints retain removed and reintroduced exact values", "[ToolMapping]")
+{
+    PlaceholderParser parser;
+    DynamicConfig outputs;
+    PlaceholderParser::ContextData context;
+    context.global_config = std::make_unique<DynamicConfig>();
+    std::vector<GCodeTemplateSnapshot> snapshots;
+    bool checkpoint_seen = false;
+    for (int i = 0; i < 100; ++i) {
+        parser.set("counter", i);
+        if (i % 2 == 0) parser.set("optional_value", 1. + i * 1e-12);
+        else parser.config_writable().erase("optional_value");
+        const std::string script = i % 2 == 0 ? "{if optional_value > 1}M106 S1{else}M106 S0{endif}\n" : "; absent\n";
+        auto snapshot = GCodeTemplateSnapshot::capture("layer_gcode", script, 0, parser, nullptr, outputs, context,
+            snapshots.empty() ? nullptr : snapshots.front().environment, {}, {},
+            snapshots.empty() ? nullptr : &snapshots.back());
+        snapshot.finish(parser.process(script, 0, nullptr, &outputs, &context), outputs, context);
+        REQUIRE(snapshot.parser_state->depth < 32);
+        checkpoint_seen |= i > 0 && snapshot.parser_state->depth == 0;
+        CHECK(replay_tool_mapped_template(snapshot, DynamicPrintConfig{}, {0}) ==
+              (i % 2 != 0 ? "; absent\n" : i == 0 ? "M106 S0\n" : "M106 S1\n"));
+        snapshots.push_back(std::move(snapshot));
+    }
+    CHECK(checkpoint_seen);
+}
+
+TEST_CASE("Tool replay rejects even tiny changes to surrounding extrusion state", "[ToolMapping]")
+{
+    PlaceholderParser parser;
+    parser.set("initial_tool", 0);
+    DynamicConfig outputs;
+    outputs.set_key_value("e_retracted", new ConfigOptionFloats{0., 0.});
+    PlaceholderParser::ContextData context;
+    context.global_config = std::make_unique<DynamicConfig>();
+    const std::string script = "{e_retracted[initial_tool] = 1 + initial_tool * 0.000000000001}\n";
+    auto snapshot = GCodeTemplateSnapshot::capture("machine_start_gcode", script, 0, parser, nullptr, outputs, context);
+    snapshot.finish(parser.process(script, 0, nullptr, &outputs, &context), outputs, context);
+    CHECK_THROWS_AS(replay_tool_mapped_template(snapshot, DynamicPrintConfig{}, {1, 0}), std::runtime_error);
+}
+
+TEST_CASE("Dispatch sharing preserves changed random states and script sources", "[ToolMapping]")
+{
+    PlaceholderParser parser;
+    DynamicConfig outputs;
+    PlaceholderParser::ContextData context;
+    context.global_config = std::make_unique<DynamicConfig>();
+    const std::string script = ";{random(0,100000)}\n";
+    auto first = GCodeTemplateSnapshot::capture("layer_gcode", script, 0, parser, nullptr, outputs, context);
+    first.finish(parser.process(script, 0, nullptr, &outputs, &context), outputs, context);
+    CHECK(first.rng_before != first.rng_after);
+    CHECK(replay_tool_mapped_template(first, DynamicPrintConfig{}, {1}) == first.rendered);
+    auto second = GCodeTemplateSnapshot::capture("layer_gcode", script + "; changed\n", 0, parser, nullptr,
+        outputs, context, first.environment, first.text, first.rng_after);
+    CHECK(second.text != first.text);
+    CHECK(second.rng_before == first.rng_after);
+    second.finish(parser.process(*second.text, 0, nullptr, &outputs, &context), outputs, context);
+    CHECK(replay_tool_mapped_template(second, DynamicPrintConfig{}, {1}) == second.rendered);
+    // A different caller RNG cannot accidentally inherit the reusable state.
+    context.rng();
+    auto third = GCodeTemplateSnapshot::capture("layer_gcode", script, 0, parser, nullptr,
+        outputs, context, first.environment, first.text, first.rng_before);
+    CHECK(third.rng_before != first.rng_before);
+    CHECK(*third.rng_before == context.rng);
+}
+
+TEST_CASE("Dispatch shares unchanged output states without aliasing changed values", "[ToolMapping]")
+{
+    PlaceholderParser parser;
+    DynamicConfig outputs;
+    outputs.set_key_value("e_retracted", new ConfigOptionFloats{0., 0.});
+    PlaceholderParser::ContextData context;
+    context.global_config = std::make_unique<DynamicConfig>();
+    const std::string script = "{e_retracted[0] = 0.7}\n";
+    auto first = GCodeTemplateSnapshot::capture("filament_start_gcode", script, 0, parser, nullptr, outputs, context);
+    first.finish(parser.process(script, 0, nullptr, &outputs, &context), outputs, context);
+    CHECK(first.outputs_before != first.outputs_after);
+    CHECK(first.outputs_before->option<ConfigOptionFloats>("e_retracted")->get_at(0) == 0.);
+    CHECK(first.outputs_after->option<ConfigOptionFloats>("e_retracted")->get_at(0) == 0.7);
+    auto second = GCodeTemplateSnapshot::capture("filament_start_gcode", script, 0, parser, nullptr, outputs, context,
+        first.environment, first.text, first.rng_after, &first);
+    second.finish(parser.process(script, 0, nullptr, &outputs, &context), outputs, context);
+    CHECK(second.outputs_before == first.outputs_after);
+    CHECK(second.outputs_after == second.outputs_before);
+    CHECK(replay_tool_mapped_template(first, DynamicPrintConfig{}, {0, 1}) == first.rendered);
+    CHECK(replay_tool_mapped_template(second, DynamicPrintConfig{}, {0, 1}) == second.rendered);
+}
+
+TEST_CASE("Dispatch never merges near-equal floating states across a script threshold", "[ToolMapping]")
+{
+    PlaceholderParser parser;
+    DynamicConfig outputs;
+    outputs.set_key_value("e_retracted", new ConfigOptionFloats{1.});
+    PlaceholderParser::ContextData context;
+    context.global_config = std::make_unique<DynamicConfig>();
+    context.global_config->set_key_value("threshold_value", new ConfigOptionFloat(1.));
+    const std::string script = "{if threshold_value > 1}M106 S1{else}M106 S0{endif}\n";
+    auto first = GCodeTemplateSnapshot::capture("layer_gcode", script, 0, parser, nullptr, outputs, context);
+    first.finish(parser.process(script, 0, nullptr, &outputs, &context), outputs, context);
+    outputs.set_key_value("e_retracted", new ConfigOptionFloats{1. + 1e-12});
+    context.global_config->set_key_value("threshold_value", new ConfigOptionFloat(1. + 1e-12));
+    auto second = GCodeTemplateSnapshot::capture("layer_gcode", script, 0, parser, nullptr, outputs, context,
+        first.environment, first.text, first.rng_after, &first);
+    second.finish(parser.process(script, 0, nullptr, &outputs, &context), outputs, context);
+    CHECK(second.outputs_before != first.outputs_after);
+    CHECK(second.globals_before != first.globals_after);
+    CHECK(replay_tool_mapped_template(first, DynamicPrintConfig{}, {0}) == "M106 S0\n");
+    CHECK(replay_tool_mapped_template(second, DynamicPrintConfig{}, {0}) == "M106 S1\n");
+}
 
 TEST_CASE("Identity dispatch reuse requires the entire effective configuration to match", "[ToolMapping]")
 {

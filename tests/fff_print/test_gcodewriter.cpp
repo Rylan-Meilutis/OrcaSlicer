@@ -3,6 +3,7 @@
 #include <iterator>
 #include "libslic3r/PlaceholderParser.hpp"
 #include <catch2/catch_all.hpp>
+#include <Eigen/Geometry>
 
 #include <algorithm>
 #include <cstddef>
@@ -58,6 +59,84 @@
 
 using namespace Slic3r;
 using namespace Slic3r::Test;
+
+TEST_CASE("Virtual slice frames emit Cartesian XYZ and preserve the physical position when changed", "[GCodeWriter][NonplanarVirtual]")
+{
+    GCodeWriter writer;
+    PrintConfig config;
+    writer.apply_print_config(config);
+    writer.set_position(Vec3d(10., 20., 30.));
+    Transform3d frame = Transform3d::Identity();
+    frame.translate(Vec3d(0., 0., 10.));
+    frame.rotate(Eigen::AngleAxisd(0.3, Vec3d::UnitY()));
+    writer.set_slice_frame(frame);
+    REQUIRE(writer.has_slice_frame());
+    auto physical = writer.quantized_clearance_position(writer.get_position());
+    REQUIRE(physical.has_value());
+    CHECK_THAT((*physical - Vec3d(10., 20., 30.)).norm(), Catch::Matchers::WithinAbs(0., 0.002));
+    const Vec3d target(15., 12., 4.);
+    const auto command = writer.travel_to_xy(target.head<2>());
+    CHECK(command.find("X") != std::string::npos);
+    CHECK(command.find("Y") != std::string::npos);
+    CHECK(command.find("Z") != std::string::npos);
+    CHECK(command.find("A") == std::string::npos);
+    CHECK(command.find("B") == std::string::npos);
+    CHECK(command.find("C") == std::string::npos);
+    const Vec3d checked_target(20., 25., 35.);
+    writer.travel_to_clearance_position(checked_target, "");
+    physical = writer.quantized_clearance_position(writer.get_position());
+    REQUIRE(physical.has_value());
+    CHECK_THAT((*physical - checked_target).norm(), Catch::Matchers::WithinAbs(0., 0.002));
+    writer.set_slice_frame(Transform3d::Identity());
+    CHECK_FALSE(writer.has_slice_frame());
+    CHECK_THAT((writer.get_position() - checked_target).norm(), Catch::Matchers::WithinAbs(0., 1e-9));
+}
+
+TEST_CASE("Nonplanar physical travel respects concave printable areas", "[GCodeWriter][NonplanarVirtual]")
+{
+    GCodeWriter writer;
+    PrintConfig config;
+    config.printable_area.values = {{0., 0.}, {30., 0.}, {30., 10.}, {10., 10.}, {10., 30.}, {0., 30.}};
+    writer.apply_print_config(config);
+    CHECK(writer.clearance_segment_fits_printable_area(Vec3d(5., 5., 2.), Vec3d(5., 25., 5.)));
+    CHECK_FALSE(writer.clearance_segment_fits_printable_area(Vec3d(5., 25., 2.), Vec3d(25., 5., 5.)));
+    CHECK_FALSE(writer.clearance_segment_fits_printable_area(Vec3d(5., 5., 2.), Vec3d(-1., 5., 2.)));
+}
+
+TEST_CASE("Virtual motion applies instance nozzle and plate offsets exactly once", "[GCodeWriter][NonplanarVirtual]")
+{
+    GCodeWriter writer;
+    PrintConfig config;
+    writer.apply_print_config(config);
+    writer.set_xy_offset(10., 20.);
+    const Vec3d pivot(99., 82., 0.15); // Instance (100,80), nozzle offset (1,-2).
+    Transform3d inverse = Transform3d::Identity();
+    inverse.rotate(Eigen::AngleAxisd(0.2, Vec3d::UnitY()));
+    inverse.translate(Vec3d(0., 0., 5.));
+    writer.set_slice_frame(Eigen::Translation3d(pivot) * inverse * Eigen::Translation3d(-pivot));
+    const Vec3d local(2., 3., 4.);
+    writer.set_position(local + pivot);
+    const std::string gcode = writer.extrude_to_xy((local + pivot).head<2>(), 0., "", true);
+    const Vec3d expected = Vec3d(inverse * local) + pivot - Vec3d(10., 20., 0.);
+    GCodeReader reader;
+    reader.parse_buffer(gcode, [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+        CHECK_THAT(line.new_X(state), Catch::Matchers::WithinAbs(expected.x(), 0.002));
+        CHECK_THAT(line.new_Y(state), Catch::Matchers::WithinAbs(expected.y(), 0.002));
+        CHECK_THAT(line.new_Z(state), Catch::Matchers::WithinAbs(expected.z(), 0.002));
+    });
+}
+
+TEST_CASE("An identity slice frame preserves ordinary travel output", "[GCodeWriter][NonplanarVirtual]")
+{
+    GCodeWriter ordinary, framed;
+    PrintConfig config;
+    ordinary.apply_print_config(config);
+    framed.apply_print_config(config);
+    framed.set_slice_frame(Transform3d::Identity());
+    CHECK(ordinary.travel_to_xyz(Vec3d(10., 20., 5.), "", true) ==
+          framed.travel_to_xyz(Vec3d(10., 20., 5.), "", true));
+    CHECK(ordinary.travel_to_xy(Vec2d(20., 30.)) == framed.travel_to_xy(Vec2d(20., 30.)));
+}
 
 TEST_CASE("Extrusion previews retain rounding carry without changing emitted G-code", "[GCodeWriter]")
 {

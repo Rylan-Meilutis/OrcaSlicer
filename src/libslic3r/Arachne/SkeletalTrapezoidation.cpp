@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "libslic3r/Point.hpp"
+#include "libslic3r/Exception.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Arachne/BeadingStrategy/BeadingStrategy.hpp"
@@ -1543,12 +1544,17 @@ void SkeletalTrapezoidation::generateSegments()
 
 SkeletalTrapezoidation::edge_t* SkeletalTrapezoidation::getQuadMaxRedgeTo(edge_t* quad_start_edge)
 {
+    if (!quad_start_edge || quad_start_edge->prev || !quad_start_edge->from)
+        throw InvalidArgument("Arachne junction cell has no valid boundary start");
     assert(quad_start_edge->prev == nullptr);
     assert(quad_start_edge->from->data.distance_to_boundary == 0);
     coord_t max_R = -1;
     edge_t* ret = nullptr;
+    size_t visited = 0;
     for (edge_t* edge = quad_start_edge; edge; edge = edge->next)
     {
+        if (++visited > graph.edges.size() || !edge->from || !edge->to)
+            throw InvalidArgument("Arachne junction cell has an invalid edge chain");
         coord_t r = edge->to->data.distance_to_boundary;
         if (r > max_R)
         {
@@ -1557,12 +1563,14 @@ SkeletalTrapezoidation::edge_t* SkeletalTrapezoidation::getQuadMaxRedgeTo(edge_t
         }
     }
 
+    if (!ret)
+        throw InvalidArgument("Arachne junction cell has no radial maximum");
     if (!ret->next && ret->to->data.distance_to_boundary - scaled<coord_t>(0.005) < ret->from->data.distance_to_boundary)
     {
         ret = ret->prev;
     }
-    assert(ret);
-    assert(ret->next);
+    if (!ret || !ret->next)
+        throw InvalidArgument("Arachne junction cell has no descending edge");
     return ret;
 }
 
@@ -1967,15 +1975,22 @@ void SkeletalTrapezoidation::connectJunctions(ptr_vector_t<LineJunctions>& edge_
         bool new_domain_start = true;
         do
         {
+            if (!quad_start || !unprocessed_quad_starts.count(quad_start))
+                throw InvalidArgument("Arachne junction domain has an invalid boundary cycle");
             edge_t* quad_end = quad_start;
+            size_t visited = 0;
             while (quad_end->next)
             {
+                if (++visited > graph.edges.size() || quad_end->next->prev != quad_end)
+                    throw InvalidArgument("Arachne junction cell has an invalid edge chain");
                 quad_end = quad_end->next;
             }
 
             edge_t* edge_to_peak = getQuadMaxRedgeTo(quad_start);
             // walk down on both sides and connect junctions
             edge_t* edge_from_peak = edge_to_peak->next; assert(edge_from_peak);
+            if (!edge_from_peak->twin)
+                throw InvalidArgument("Arachne junction cell has an unpaired descending edge");
 
             unprocessed_quad_starts.erase(quad_start);
 
@@ -1995,7 +2010,14 @@ void SkeletalTrapezoidation::connectJunctions(ptr_vector_t<LineJunctions>& edge_
             LineJunctions to_junctions = *edge_from_peak->twin->data.getExtrusionJunctions();
             if (edge_to_peak->prev)
             {
-                LineJunctions from_prev_junctions = *edge_to_peak->prev->data.getExtrusionJunctions();
+                // Boundary subdivisions must already own their generated
+                // junctions. An absent/expired weak pointer is not an empty
+                // wall: reject this candidate instead of losing extrusion or
+                // dereferencing missing storage in Release builds.
+                const auto previous = edge_to_peak->prev->data.getExtrusionJunctions();
+                if (!previous)
+                    throw InvalidArgument("Arachne junction cell has missing incoming junctions");
+                LineJunctions from_prev_junctions = *previous;
                 while (!from_junctions.empty() && !from_prev_junctions.empty() && from_junctions.back().perimeter_index <= from_prev_junctions.front().perimeter_index)
                 {
                     from_junctions.pop_back();
@@ -2010,7 +2032,12 @@ void SkeletalTrapezoidation::connectJunctions(ptr_vector_t<LineJunctions>& edge_
             }
             if (edge_from_peak->next)
             {
-                LineJunctions to_next_junctions = *edge_from_peak->next->twin->data.getExtrusionJunctions();
+                if (!edge_from_peak->next->twin)
+                    throw InvalidArgument("Arachne junction cell has an unpaired outgoing edge");
+                const auto next = edge_from_peak->next->twin->data.getExtrusionJunctions();
+                if (!next)
+                    throw InvalidArgument("Arachne junction cell has missing outgoing junctions");
+                LineJunctions to_next_junctions = *next;
                 while (!to_junctions.empty() && !to_next_junctions.empty() && to_junctions.back().perimeter_index <= to_next_junctions.front().perimeter_index)
                 {
                     to_junctions.pop_back();

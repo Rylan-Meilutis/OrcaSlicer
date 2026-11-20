@@ -385,6 +385,8 @@ private:
     void render_cut_plane_grabbers();
     void render_cut_line();
     void perform_cut(const Selection&selection);
+    void add_slicing_plane(const Selection& selection);
+    void remove_slicing_planes(const Selection& selection);
     void set_center_pos(const Vec3d&center_pos, bool update_tbb = false);
     void update_bb();
     void init_picking_models();

@@ -1703,6 +1703,8 @@ void PerimeterGenerator::process_classic()
     const bool only_one_wall_first_layer = this->config->only_one_wall_first_layer && has_bottom_shell_layers(*this->config);
     for (size_t order_idx = 0; order_idx < surface_order.size(); order_idx++) {
         const Surface &surface = all_surfaces[surface_order[order_idx]];
+        const bool preserve_boundary = !nonplanar_clearance_boundary.empty() &&
+            !intersection_ex(surface.expolygon, nonplanar_clearance_boundary).empty();
         const LocalizedShrinkageStrategy shrinkage_strategy =
             this->config->localized_shrinkage_strategy.value;
         const double shrinkage_expansion = surface.hull_line_transition ?
@@ -1739,10 +1741,16 @@ void PerimeterGenerator::process_classic()
         if (loop_number > 0 && only_one_wall_top && this->upper_slices == nullptr)
             loop_number = 0;
 
+        const Polygons source_outline = preserve_boundary ? to_polygons(surface.expolygon) :
+            surface.expolygon.simplify_p(surface_simplify_resolution);
         ExPolygons last = shrinkage_expansion > 0. ?
-            offset_ex(surface.expolygon.simplify_p(surface_simplify_resolution),
-                      scale_(shrinkage_expansion)) :
-            union_ex(surface.expolygon.simplify_p(surface_simplify_resolution));
+            offset_ex(source_outline, scale_(shrinkage_expansion)) : union_ex(source_outline);
+        if (shrinkage_expansion > 0. && !nonplanar_clearance_boundary.empty()) {
+            // A committed curved-shell cut owns this clearance. Preserve the
+            // complete native domain, but do not grow compensation into it.
+            // Operate before wall generation so no closed extrusion is clipped.
+            last = union_ex(union_ex(source_outline), diff_ex(last, nonplanar_clearance_boundary));
+        }
         ExPolygons gaps;
         ExPolygons top_fills;
         ExPolygons fill_clip;
@@ -2174,7 +2182,7 @@ void PerimeterGenerator::process_classic()
             ThickPolylines polylines;
             for (ExPolygon& ex : gaps_ex) {
                 //BBS: Use DP simplify to avoid duplicated points and accelerate medial-axis calculation as well.
-                ex.douglas_peucker(surface_simplify_resolution);
+                if (!preserve_boundary) ex.douglas_peucker(surface_simplify_resolution);
                 ex.medial_axis(min, max, &polylines);
             }
 
@@ -2909,6 +2917,8 @@ void PerimeterGenerator::process_arachne()
     tbb::parallel_for(tbb::blocked_range<size_t>(0, all_surfaces.size()), [&](const tbb::blocked_range<size_t> &range) {
       for (size_t surface_idx = range.begin(); surface_idx < range.end(); ++surface_idx) {
         const Surface        &surface = all_surfaces[surface_idx];
+        const bool preserve_boundary = !nonplanar_clearance_boundary.empty() &&
+            !intersection_ex(surface.expolygon, nonplanar_clearance_boundary).empty();
         ArachneSurfaceResult &result  = results[surface_idx];
             const LocalizedShrinkageStrategy shrinkage_strategy =
                 this->config->localized_shrinkage_strategy.value;
@@ -2955,12 +2965,24 @@ void PerimeterGenerator::process_arachne()
             auto apply_precise_outer_wall = config->precise_outer_wall && wall_sequence == WallSequence::InnerOuter;
             // Orca: properly adjust offset for the outer wall if precise_outer_wall is enabled.
             const double hull_line_expansion = scale_(shrinkage_expansion_mm);
-            ExPolygons last = offset_ex(surface.expolygon.simplify_p(surface_simplify_resolution),
+            const Polygons source_outline = preserve_boundary ? to_polygons(surface.expolygon) :
+                surface.expolygon.simplify_p(surface_simplify_resolution);
+            ExPolygons last = offset_ex(source_outline,
                            (apply_precise_outer_wall ? -float(ext_perimeter_width - ext_perimeter_spacing)
                                                      : -float(ext_perimeter_width / 2. - ext_perimeter_spacing / 2.)) +
                            hull_line_expansion);
+            if (hull_line_expansion > 0. && !nonplanar_clearance_boundary.empty()) {
+                // Use the same physical-width/spacing correction as an
+                // uncompensated wall, including precise-outer-wall mode.
+                const float native_inset = apply_precise_outer_wall ?
+                    -float(ext_perimeter_width - ext_perimeter_spacing) :
+                    -float(ext_perimeter_width / 2. - ext_perimeter_spacing / 2.);
+                last = union_ex(offset_ex(source_outline, native_inset),
+                    diff_ex(last, nonplanar_clearance_boundary));
+            }
 
             Arachne::WallToolPathsParams input_params = Arachne::make_paths_params(this->layer_id, *object_config, *print_config);
+            input_params.preserve_clearance_boundary = preserve_boundary;
             // Set params is_top_or_bottom_layer for adjusting short-wall removal sensitivity.
             input_params.is_top_or_bottom_layer = (is_bottom_layer || is_topmost_layer) ? true : false;
 

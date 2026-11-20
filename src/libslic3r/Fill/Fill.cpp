@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "libslic3r/Fill/FillProgress.hpp"
+#include "libslic3r/CutPlaneSegmentation.hpp"
 #include <functional>
 #include <assert.h>
 #include <regex>
@@ -2128,7 +2129,8 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
             }
             // Orca: Elephant foot compensation for solid layers above bottommost by infill density manipulation.
             float elefant_density = f->print_object_config->elefant_foot_layers_density.get_abs_value(1.0);
-            if (!is_approx(elefant_density, 1.0f) && surface_fill.surface.is_solid_infill()) {
+            if ((!this->object()->cut_segment() || this->object()->cut_segment()->is_root()) &&
+                !is_approx(elefant_density, 1.0f) && surface_fill.surface.is_solid_infill()) {
                 size_t elefant_layers = f->print_object_config->elefant_foot_compensation_layers.value;
                 if (f->layer_id > 0 && f->layer_id <= elefant_layers)
                     params.density = 1.0f - (1.0f - elefant_density) * (elefant_layers - (f->layer_id - 1)) / elefant_layers; // Reverse calculation - The higher layer number means the higher density. Counting starts from the second layer.

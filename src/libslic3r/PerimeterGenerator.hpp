@@ -118,6 +118,9 @@ public:
     std::vector<std::pair<FuzzySkinConfig, ExPolygons>> regions_by_fuzzify;
     // Area resting on the layer below, where fuzzy skin is allowed. Unset means no restriction.
     std::optional<ExPolygons>                       fuzzy_supported_area;
+    // Derived curved-shell clearance boundary, already buffered for nearby
+    // beads. Empty keeps the ordinary perimeter pipeline unchanged.
+    ExPolygons                                     nonplanar_clearance_boundary;
     
     PerimeterGenerator(
         // Input:

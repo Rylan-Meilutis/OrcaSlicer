@@ -49,6 +49,47 @@
 #include <utility>
 #include <catch2/matchers/catch_matchers_vector.hpp>
 
+TEST_CASE("Dissimilar support contact controls remain available in Simple mode", "[Config][SupportMaterial]")
+{
+    for (const char *key : {"slow_down_layer_above_dissimilar_support_interface",
+                           "dissimilar_support_interface_speed", "dissimilar_support_interface_speed_layers"}) {
+        CAPTURE(key);
+        const auto *def = Slic3r::print_config_def.get(key);
+        REQUIRE(def != nullptr);
+        CHECK(def->mode == Slic3r::comSimple);
+        CHECK(Slic3r::PrintObjectConfig().has(key));
+        const auto &keys = Slic3r::Preset::print_options();
+        CHECK(std::find(keys.begin(), keys.end(), key) != keys.end());
+    }
+}
+
+TEST_CASE("Nonplanar mode switches are discoverable in Simple mode", "[Config][Nonplanar]")
+{
+    for (const char *key : {"nonplanar_layers", "enable_nonplanar"}) {
+        CAPTURE(key);
+        const auto *def = Slic3r::print_config_def.get(key);
+        REQUIRE(def != nullptr);
+        CHECK(def->mode == Slic3r::comSimple);
+        CHECK_FALSE(Slic3r::DynamicPrintConfig::full_print_config().opt_bool(key));
+    }
+}
+
+TEST_CASE("Arc support shelves are opt in and retain object override settings", "[Config][TreeSupportArcShelf]")
+{
+    auto config = Slic3r::DynamicPrintConfig::full_print_config();
+    CHECK_FALSE(config.opt_bool("support_tree_arc_shelves"));
+    CHECK(config.opt_float("support_tree_arc_shelf_max_span") > 0.);
+    for (const char *key : {"support_tree_arc_shelves", "support_tree_arc_shelf_max_span"}) {
+        CAPTURE(key);
+        CHECK(Slic3r::PrintObjectConfig().has(key));
+        const auto &keys = Slic3r::Preset::print_options();
+        CHECK(std::find(keys.begin(), keys.end(), key) != keys.end());
+        Slic3r::DynamicPrintConfig restored;
+        restored.set_deserialize_strict(key, config.option(key)->serialize());
+        CHECK(*restored.option(key) == *config.option(key));
+    }
+}
+
 TEST_CASE("Whole-part material edits clear uniform feature bindings without changing other settings", "[FilamentAssignment]")
 {
     Slic3r::ModelConfig config;

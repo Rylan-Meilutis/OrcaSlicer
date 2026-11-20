@@ -3,6 +3,7 @@
 
 #include "Config.hpp"
 #include "Model.hpp"
+#include "CutPlaneSegmentation.hpp"
 #include "Polygon.hpp"
 #include "Fill/FillBase.hpp"
 #include "Polyline.hpp"
@@ -380,6 +381,11 @@ public:
     // trafo_centered() with the belt pre-slice transforms applied: the frame the layers were sliced in (Layer::slice_z).
     // Equal to trafo_centered() unless a belt rotation or pre-slice remap is active.
     Transform3d                  trafo_sliced() const;
+    Transform3d                  object_to_slice() const { return trafo_sliced(); }
+    const CutSegmentDescriptor* cut_segment() const { return m_cut_segment ? &*m_cut_segment : nullptr; }
+    // Slice coordinates to the unshifted machine frame. Instance XY offsets are
+    // applied afterwards, just as they are for conventional print objects.
+    Transform3d slice_to_machine() const { return m_cut_segment ? m_cut_frame.slice_to_machine : Transform3d::Identity(); }
     const PrintInstances&        instances() const      { return m_instances; }
     // Orca: Bounding box of each connected body, indexed by Layer::lslices_separated_component_ids.
     const std::vector<BoundingBox>& separated_body_bboxes() const { return m_separated_body_bboxes; }
@@ -561,7 +567,8 @@ public:
     // to be called from Print only.
     friend class Print;
 
-	PrintObject(Print* print, ModelObject* model_object, const Transform3d& trafo, PrintInstances&& instances);
+    PrintObject(Print* print, ModelObject* model_object, const Transform3d& trafo, PrintInstances&& instances,
+                std::optional<CutSegmentDescriptor> segment = std::nullopt);
 	~PrintObject();
 
     void                    config_apply(const ConfigBase &other, bool ignore_nonexistent = false) { m_config.apply(other, ignore_nonexistent); }
@@ -673,6 +680,8 @@ private:
     PrintObjectConfig                       m_config;
     // Translation in Z + Rotation + Scaling / Mirroring.
     Transform3d                             m_trafo = Transform3d::Identity();
+    std::optional<CutSegmentDescriptor>      m_cut_segment;
+    CutSegmentFrame                         m_cut_frame;
     // Slic3r::Point objects in scaled G-code coordinates
     std::vector<PrintInstance>              m_instances;
     // The mesh is being centered before thrown to Clipper, so that the Clipper's fixed coordinates require less bits.

@@ -496,17 +496,20 @@ const std::vector<VariableWidthLines> &WallToolPaths::generate()
 
     const coord_t smallest_segment = m_params.wall_maximum_resolution;
     const coord_t allowed_distance = m_params.wall_maximum_deviation;
-    const coord_t epsilon_offset = (allowed_distance / 2) - 1;
+    const coord_t epsilon_offset = m_params.preserve_clearance_boundary ? 1 : (allowed_distance / 2) - 1;
     const double  transitioning_angle = Geometry::deg2rad(m_params.wall_transition_angle);
     const coord_t discretization_step_size = scaled<coord_t>(0.8);
 
     // Simplify outline for boost::voronoi consumption. Absolutely no self intersections or near-self intersections allowed:
     // TODO: Open question: Does this indeed fix all (or all-but-one-in-a-million) cases for manifold but otherwise possibly complex polygons?
-    Polygons prepared_outline = offset(offset(offset(outline, -epsilon_offset), epsilon_offset * 2), -epsilon_offset);
-    simplify(prepared_outline, smallest_segment, allowed_distance);
+    Polygons prepared_outline = m_params.preserve_clearance_boundary ? outline :
+        offset(offset(offset(outline, -epsilon_offset), epsilon_offset * 2), -epsilon_offset);
+    if (!m_params.preserve_clearance_boundary)
+        simplify(prepared_outline, smallest_segment, allowed_distance);
     fixSelfIntersections(epsilon_offset, prepared_outline);
     removeDegenerateVerts(prepared_outline);
-    removeColinearEdges(prepared_outline, 0.005);
+    if (!m_params.preserve_clearance_boundary)
+        removeColinearEdges(prepared_outline, 0.005);
     // Removing collinear edges may introduce self intersections, so we need to fix them again
     fixSelfIntersections(epsilon_offset, prepared_outline);
     removeDegenerateVerts(prepared_outline);
@@ -568,7 +571,8 @@ const std::vector<VariableWidthLines> &WallToolPaths::generate()
 
     separateOutInnerContour();
 
-    simplifyToolPaths(toolpaths, m_params);
+    if (!m_params.preserve_clearance_boundary)
+        simplifyToolPaths(toolpaths, m_params);
 
     removeEmptyToolPaths(toolpaths);
     assert(std::is_sorted(toolpaths.cbegin(), toolpaths.cend(),

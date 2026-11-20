@@ -120,8 +120,16 @@ properties, feature roles, purge tables and sequences are equivalent. Unknown
 configuration differences require regeneration.
 
 The generator captures custom-template inputs, runtime overrides, output state,
-globals and random-generator state. Immutable parser settings are shared between
-snapshots; retained data is capped at 16 MiB and 2048 expansions. Marked template
+globals and random-generator state. Immutable parser settings, identical script
+sources, unchanged random-generator states and identical output/global states
+are shared within and between adjacent snapshots. State
+sharing uses exact equality, and replay still verifies each expansion's complete
+before/after state. Retained data is capped at 64 MiB, including the fixed size of
+every snapshot; expansion count is bounded by that budget rather than a layer
+count cutoff. Parser inputs use immutable deltas with at most 32 links; checkpoints
+store only differences from the shared static environment. Removed keys and
+bit-exact floating values are retained, so branching near a numeric threshold is
+unchanged by compaction. Marked template
 spans and a fingerprint of the final generated file establish provenance. Dispatch
 requires a fresh slice from this generator to obtain that in-memory certificate;
 an older exported G-code file alone cannot establish script provenance. Dispatch

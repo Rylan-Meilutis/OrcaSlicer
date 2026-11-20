@@ -3547,6 +3547,32 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(40));
 
+    def = this->add("enable_nonplanar", coBool);
+    def->label = L("Enable tilted segments");
+    def->category = L("Quality");
+    def->tooltip = L("Allow cut-plane segments on a fixed-nozzle, three-axis printer. Requires a nozzle-centred toolhead and gantry collision model. Rotary-axis commands are not generated.");
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_virtual_max_angle", coFloat);
+    def->label = L("Maximum non-planar angle");
+    def->category = L("Quality");
+    def->tooltip = L("Additional printer limit on curved surface slopes and tilted layers, measured from the build plate. Zero adds no printer angle limit. Curved surface settings and toolhead and gantry clearance checks still apply.");
+    def->sidetext = u8"°";
+    def->min = 0;
+    def->max = 89;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("nonplanar_virtual_max_z", coFloat);
+    def->label = L("Maximum non-planar print height");
+    def->category = L("Quality");
+    def->tooltip = L("Additional nozzle height limit above the bed for non-planar printing, including travel moves. Zero uses the printer's build height. This cannot increase the printer's build height.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
     def = this->add("nonplanar_toolhead_clearance_angle", coFloat);
     def->label = L("Non-planar toolhead clearance angle");
     def->tooltip = L("Outward angle from vertical of the rotationally symmetric clearance cone used for non-planar collision checks when no detailed gantry geometry is available. The cone begins at the nozzle tip.");
@@ -6242,6 +6268,107 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0.05));
 
+    // Unlayered curved-shell controls retain their serialized names for project interchange.
+    // The legacy NonplanarSurface controls below remain independently gated.
+    def = this->add("nonplanar_layers", coBool);
+    def->label = L("Curved top layers");
+    def->category = L("Quality");
+    def->tooltip = L("Follow gently sloped top surfaces with curved layers on a fixed-nozzle, three-axis printer. Uses the printer's toolhead and gantry collision model. Surfaces that cannot be generated with clearance remain planar.");
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_max_angle", coFloat);
+    def->label = L("Maximum curved surface angle");
+    def->category = L("Quality");
+    def->tooltip = L("Automatic evaluates candidate surfaces up to 30 degrees and checks their generated paths against the configured toolhead, gantry and deposited material. Only surfaces that pass these clearance checks are used. A numeric value imposes a tighter candidate limit, measured from horizontal. Existing saved numeric limits are retained.");
+    def->gui_type = ConfigOptionDef::GUIType::f_enum_open;
+    def->enum_values.push_back("0");
+    def->enum_labels.push_back(L("Automatic (toolhead model)"));
+    def->sidetext = u8"°";
+    def->min = 0;
+    def->max = 30;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("nonplanar_max_height", coFloat);
+    def->label = L("Maximum curved surface depth");
+    def->category = L("Quality");
+    def->tooltip = L("Maximum distance below the current layer reached while printing a curved patch. This is an additional limit, not a substitute for toolhead and gantry clearance checks.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 50;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(5));
+
+    def = this->add("nonplanar_layer_count", coInt);
+    def->label = L("Curved top layer count");
+    def->category = L("Quality");
+    def->tooltip = L("Number of curved layers in the top shell. Zero automatically fits the curved layers within the maximum curved surface depth, retaining underlying planar solid layers to preserve the required top shell thickness.");
+    def->min = 0;
+    def->max = 20;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(0));
+
+    def = this->add("nonplanar_hold_back", coBool);
+    def->label = L("Print raised features after curved tops");
+    def->category = L("Quality");
+    def->tooltip = L("This imported setting is not supported yet. Disable it to generate curved top layers without delaying raised features.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_top_surface_direction_enable", coBool);
+    def->label = L("Set curved top direction");
+    def->category = L("Quality");
+    def->tooltip = L("Use a separate line direction for curved top surfaces instead of the solid infill direction.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_top_surface_direction", coFloat);
+    def->label = L("Curved top direction");
+    def->category = L("Quality");
+    def->tooltip = L("Line direction of the curved top surface. Layers beneath it alternate by 90 degrees.");
+    def->sidetext = u8"°";
+    def->min = 0;
+    def->max = 360;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("nonplanar_top_surface_flow_ratio_enable", coBool);
+    def->label = L("Set curved top flow ratio");
+    def->category = L("Quality");
+    def->tooltip = L("Use a separate flow ratio for curved top surfaces instead of the top surface flow ratio.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_top_surface_flow_ratio", coFloat);
+    def->label = L("Curved top flow ratio");
+    def->category = L("Quality");
+    def->tooltip = L("Flow ratio applied to the curved top surface.");
+    def->min = 0.01;
+    def->max = 2;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(1));
+
+    def = this->add("layer_rotation_b", coFloat);
+    def->label = L("Segment build tilt");
+    def->category = L("Quality");
+    def->tooltip = L("Tilt of this part's build direction from vertical. Requires tilted segments in the printer settings. The nozzle remains upright.");
+    def->sidetext = u8"°";
+    def->min = -89;
+    def->max = 89;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("layer_rotation_c", coFloat);
+    def->label = L("Segment build azimuth");
+    def->category = L("Quality");
+    def->tooltip = L("Direction of the segment's tilt around the vertical axis, measured from positive X.");
+    def->sidetext = u8"°";
+    def->min = -360;
+    def->max = 360;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
     def = this->add("nonplanar_top_surface", coBool);
     def->label    = L("Non-planar top surfaces");
     def->category = L("Quality");
@@ -8613,7 +8740,7 @@ void PrintConfigDef::init_fff_params()
                      "Also slows support or interface paths deposited directly onto a different support material. "
                      "Only vertically overlapping support courses qualify; same-height material boundaries and same-material contacts are unchanged. "
                      "Slowing these paths may improve placement but does not guarantee adhesion between incompatible materials.");
-    def->mode = comAdvanced;
+    def->mode = comSimple;
     def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("dissimilar_support_interface_speed", coFloatOrPercent);
@@ -8625,7 +8752,7 @@ void PrintConfigDef::init_fff_params()
     def->min = 1;
     def->max = 1000;
     def->max_literal = 1000;
-    def->mode = comAdvanced;
+    def->mode = comSimple;
     def->set_default_value(new ConfigOptionFloatOrPercent(50., true));
 
     def = this->add("dissimilar_material_contact_speed", coFloat);
@@ -8693,7 +8820,7 @@ void PrintConfigDef::init_fff_params()
     def->sidetext = L("layers");
     def->min = 0;
     def->max = 100;
-    def->mode = comAdvanced;
+    def->mode = comSimple;
     def->set_default_value(new ConfigOptionInt(0));
 
     def = this->add("support_interface_spacing", coFloat);
@@ -8826,6 +8953,23 @@ void PrintConfigDef::init_fff_params()
 
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<SupportMaterialStyle>(smsDefault));
+
+    def = this->add("support_tree_arc_shelves", coBool);
+    def->label = L("Arc-grown support shelves");
+    def->category = L("Support");
+    def->tooltip = L("Experimental: replace eligible tree-support starts above the model with sacrificial arc-grown shelves anchored to existing support. Requires Slim, Strong or Hybrid trees, matching support and interface filaments and line widths, and a positive bottom contact gap. Model contact gaps remain unchanged. Unsupported or obstructed shelves retain ordinary supports. Not available for belt printers.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("support_tree_arc_shelf_max_span", coFloat);
+    def->label = L("Maximum support shelf span");
+    def->category = L("Support");
+    def->tooltip = L("Maximum unsupported horizontal reach of an arc-grown support shelf. Longer spans may sag or curl; this limit does not guarantee printability for a particular material or cooling setup.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 20;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(5.));
 
     def = this->add("independent_support_layer_height", coBool);
     def->label = L("Independent support layer height");

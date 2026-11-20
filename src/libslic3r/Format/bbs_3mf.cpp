@@ -24,6 +24,7 @@
 #include "libslic3r/Config.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/TextureDisplacement.hpp"
+#include "libslic3r/CutPlaneSegmentation.hpp"
 #include "libslic3r_version.h"
 
 #include "bbs_3mf.hpp"
@@ -353,6 +354,7 @@ static constexpr const char* OFFSET_ATTR = "offset";
 static constexpr const char* PRINTABLE_ATTR = "printable";
 static constexpr const char* AUTO_DROP_ATTR = "auto_drop";
 static constexpr const char* IMPORTED_PARTS_HIDDEN_KEY = "orca:imported_parts_hidden";
+static constexpr const char* CUT_PLANES_KEY = "orca:cut_planes";
 static constexpr const char* INSTANCESCOUNT_ATTR = "instances_count";
 static constexpr const char* CUSTOM_SUPPORTS_ATTR = "paint_supports";
 static constexpr const char* TYPED_SUPPORTS_ATTR = "paint_supports_typed";
@@ -2296,6 +2298,12 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                     // This is model presentation state, never a print configuration option.
                     else if (metadata.key == IMPORTED_PARTS_HIDDEN_KEY)
                         imported_parts_hidden = metadata.value == "1";
+                    else if (metadata.key == CUT_PLANES_KEY) {
+                        if (!deserialize_cut_planes(metadata.value, model_object->cut_planes)) {
+                            add_error("Invalid non-planar cut-plane metadata");
+                            return false;
+                        }
+                    }
                     //BBS: add module name
                     else if (metadata.key == "module")
                         model_object->module_name = metadata.value;
@@ -8421,6 +8429,9 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
                     stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"module\" " << VALUE_ATTR << "=\"" << xml_escape(obj->module_name) << "\"/>\n";
 
                 // stores object's config data
+                if (!obj->cut_planes.empty() || obj->cut_planes.enabled)
+                    stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << CUT_PLANES_KEY
+                           << "\" " << VALUE_ATTR << "=\"" << xml_escape(serialize_cut_planes(obj->cut_planes)) << "\"/>\n";
                 if (obj->imported_parts_hidden)
                     stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << IMPORTED_PARTS_HIDDEN_KEY
                            << "\" " << VALUE_ATTR << "=\"1\"/>\n";

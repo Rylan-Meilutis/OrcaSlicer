@@ -371,6 +371,61 @@ enum class ModelVolumeType : int {
     PAINTED_MODIFIER,
 };
 
+// Adapted from Unlayered3D/Unlayered-Slicer, commit
+// 0eb63cfa46c84bd01143cb78c9557384b6a6dff7 (AGPL-3.0).
+struct CutPlane
+{
+    Vec3d point  { Vec3d::Zero() };   // a point on the plane (object-local coordinates)
+    Vec3d normal { Vec3d::UnitZ() };  // unit normal (object-local); print direction of the far side
+
+    // Optional override of the build direction of the segment on this plane's far side. When unset
+    // (has_build_normal == false) the segment builds along `normal`, tracking later plane edits; a
+    // set override is independent of the plane orientation until reset. Object-local, like `normal`.
+    Vec3d build_normal     { Vec3d::Zero() };
+    bool  has_build_normal { false };
+    // Per-plane toggle: a disabled plane is ignored by segmentation without being discarded.
+    bool  enabled          { true };
+
+    Vec3d effective_build_normal() const { return has_build_normal ? build_normal : normal; }
+
+    bool operator==(const CutPlane &rhs) const {
+        return point == rhs.point && normal == rhs.normal
+            && build_normal == rhs.build_normal && has_build_normal == rhs.has_build_normal
+            && enabled == rhs.enabled;
+    }
+    bool operator!=(const CutPlane &rhs) const { return !(*this == rhs); }
+
+    template<class Archive> void serialize(Archive &ar) { ar(point, normal, build_normal, has_build_normal, enabled); }
+};
+
+// The non-destructive set of cut planes attached to a ModelObject. By default the peel/print
+// order of the derived sections is automatic — each piece merges into the chunk of the plane it
+// sits on (the seat rule), regardless of list order. When `user_ordered` is explicitly authored,
+// the LIST ORDER alone decides: the first plane in the list peels last, so it
+// prints last and claims any contested far-of-both wedge. `enabled` lets the user toggle the whole
+// declarative-multiplanar behavior off for an object without discarding the authored planes.
+struct CutPlaneStack
+{
+    bool                  enabled      { false };
+    bool                  user_ordered { false };
+    std::vector<CutPlane> planes;
+
+    bool empty()  const { return planes.empty(); }
+    bool active() const {
+        if (!enabled) return false;
+        for (const CutPlane &plane : planes)
+            if (plane.enabled) return true;
+        return false;
+    }
+
+    bool operator==(const CutPlaneStack &rhs) const {
+        return enabled == rhs.enabled && user_ordered == rhs.user_ordered && planes == rhs.planes;
+    }
+    bool operator!=(const CutPlaneStack &rhs) const { return !(*this == rhs); }
+
+    template<class Archive> void serialize(Archive &ar) { ar(enabled, user_ordered, planes); }
+};
+
 // Free functions for checking ModelVolumeType without a ModelVolume object.
 inline bool is_precise_seam(ModelVolumeType t)       { return t >= ModelVolumeType::PRECISE_SEAM_CENTER && t <= ModelVolumeType::PRECISE_SEAM_NEUTRAL; }
 inline bool is_precise_seam_strong(ModelVolumeType t) { return t >= ModelVolumeType::PRECISE_SEAM_CENTER && t <= ModelVolumeType::PRECISE_SEAM_RIGHT; }
@@ -397,6 +452,8 @@ public:
     ModelConfigObject 		config;
     // Variation of a layer thickness for spans of Z coordinates + optional parameter overrides.
     t_layer_config_ranges   layer_config_ranges;
+    // Non-destructive, object-local partition for fixed-nozzle tilted layers.
+    CutPlaneStack           cut_planes;
     // Profile of increasing z to a layer height, to be linearly interpolated when calculating the layers.
     // The pairs of <z, layer_height> are packed into a 1D array.
     LayerHeightProfile      layer_height_profile;
@@ -733,7 +790,7 @@ private:
             m_bounding_box_approx, m_bounding_box_approx_valid, 
             m_bounding_box_exact, m_bounding_box_exact_valid, m_min_max_z_valid,
             m_raw_bounding_box, m_raw_bounding_box_valid, m_raw_mesh_bounding_box, m_raw_mesh_bounding_box_valid,
-            cut_connectors, cut_id);
+            cut_connectors, cut_id, cut_planes);
     }
     template<class Archive> void load(Archive& ar) {
         ar(cereal::base_class<ObjectBase>(this));
@@ -746,7 +803,7 @@ private:
             m_bounding_box_approx, m_bounding_box_approx_valid, 
             m_bounding_box_exact, m_bounding_box_exact_valid, m_min_max_z_valid,
             m_raw_bounding_box, m_raw_bounding_box_valid, m_raw_mesh_bounding_box, m_raw_mesh_bounding_box_valid,
-            cut_connectors, cut_id);
+            cut_connectors, cut_id, cut_planes);
         std::vector<ObjectID> volume_ids2;
         std::transform(volumes.begin(), volumes.end(), std::back_inserter(volume_ids2), std::mem_fn(&ObjectBase::id));
         if (volume_ids != volume_ids2)

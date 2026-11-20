@@ -905,6 +905,19 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
         top_surface_z_mode = TopSurfaceZMode::Disabled;
     }
 
+    const bool curved_layers = config->opt_bool("nonplanar_layers");
+    for (const char *key : {"nonplanar_max_angle", "nonplanar_max_height", "nonplanar_layer_count",
+                           "nonplanar_hold_back", "nonplanar_top_surface_direction_enable",
+                           "nonplanar_top_surface_flow_ratio_enable"})
+        toggle_line(key, curved_layers, -1, _L("Enable curved top layers to show this setting."));
+    toggle_line("nonplanar_top_surface_direction", curved_layers && config->opt_bool("nonplanar_top_surface_direction_enable"),
+                -1, _L("Enable curved top layers and a separate top direction to show this setting."));
+    toggle_line("nonplanar_top_surface_flow_ratio", curved_layers && config->opt_bool("nonplanar_top_surface_flow_ratio_enable"),
+                -1, _L("Enable curved top layers and a separate top flow ratio to show this setting."));
+    // An imported enabled value must remain switchable off.
+    toggle_field("nonplanar_hold_back", config->opt_bool("nonplanar_hold_back"), -1,
+                 _L("Raised-feature holdback is not yet supported by the gantry-checked curved-top engine."));
+
     const bool have_staggered_perimeters = have_perimeters && use_brick_perimeters &&
         !config->opt_bool("spiral_mode");
     toggle_field("perimeter_layering", have_perimeters && !config->opt_bool("spiral_mode"));
@@ -1178,6 +1191,12 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     const wxString support_reason = is_belt_printer ? enable_support_reason :
                                                     _L("Enable support or add raft layers to edit this setting.");
 
+    toggle_field("slow_down_layer_above_dissimilar_support_interface", have_support_material, -1, support_reason);
+    const bool slow_support_contacts = have_support_material && config->opt_bool("slow_down_layer_above_dissimilar_support_interface");
+    for (const char *key : {"dissimilar_support_interface_speed", "dissimilar_support_interface_speed_layers"})
+        toggle_field(key, slow_support_contacts, -1,
+                     !have_support_material ? support_reason : _L("Enable Slow dissimilar support contacts to edit this setting."));
+
     SupportType support_type = config->opt_enum<SupportType>("support_type");
     bool have_support_interface = config->opt_int("support_interface_top_layers") > 0 || config->opt_int("support_interface_bottom_layers") > 0;
     bool have_support_soluble = have_support_material && config->opt_float("support_top_z_distance") == 0;
@@ -1198,6 +1217,10 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     bool support_is_tree = config->opt_bool("enable_support") && is_tree(support_type);
     bool support_is_organic = support_is_tree && (support_style == smsTreeOrganic || support_style == smsDefault);
     bool support_is_normal_tree = support_is_tree && !support_is_organic;
+    toggle_field("support_tree_arc_shelves", support_is_normal_tree, -1,
+                 _L("Enable tree supports with the Slim, Strong or Hybrid style to use arc-grown shelves."));
+    toggle_field("support_tree_arc_shelf_max_span", support_is_normal_tree && config->opt_bool("support_tree_arc_shelves"), -1,
+                 _L("Enable arc-grown support shelves to edit their maximum span."));
 
     // hide settings that are not used by tree supports
     toggle_line("support_threshold_overlap", !support_is_tree, -1, _L("Threshold overlap is unavailable for tree supports.")); // ORCA: tree supports do not use Threshold Overlap

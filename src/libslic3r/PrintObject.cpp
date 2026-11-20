@@ -10,6 +10,8 @@
 #include "Polygon.hpp"
 #include "Polyline.hpp"
 #include "Print.hpp"
+#include "CutPlaneSegmentation.hpp"
+#include <stdexcept>
 #include "BeltTransform.hpp"
 
 #include "BoundingBox.hpp"
@@ -38,6 +40,8 @@
 #include "Fill/Fill.hpp"
 #include "Fill/FillLightning.hpp"
 #include "NonplanarSurface.hpp"
+#include "NonplanarTop.hpp"
+#include "NonplanarTopSlice.hpp"
 #include "Format/STL.hpp"
 #include "Fill/AdaptiveInfillField.hpp"
 #include "format.hpp"
@@ -139,9 +143,11 @@ using namespace std::literals;
 namespace Slic3r {
 
 // Constructor is called from the main thread, therefore all Model / ModelObject / ModelIntance data are valid.
-PrintObject::PrintObject(Print* print, ModelObject* model_object, const Transform3d& trafo, PrintInstances&& instances) :
+PrintObject::PrintObject(Print* print, ModelObject* model_object, const Transform3d& trafo, PrintInstances&& instances,
+                         std::optional<CutSegmentDescriptor> segment) :
     PrintObjectBaseWithState(print, model_object),
     m_trafo(trafo),
+    m_cut_segment(std::move(segment)),
     // BBS
     m_tree_support_preview_cache(nullptr)
 {
@@ -168,6 +174,24 @@ PrintObject::PrintObject(Print* print, ModelObject* model_object, const Transfor
     // Size of the transformed mesh. This bounding may not be snug in XY plane, but it is snug in Z.
     m_size = (bbox.size() * (1. / SCALING_FACTOR)).cast<coord_t>();
     m_max_z = scaled(model_object->instance_bounding_box(0).max(2));
+
+    if (m_cut_segment) {
+        const auto frame = make_cut_segment_frame(*m_cut_segment, trafo);
+        if (!frame)
+            throw std::invalid_argument("Invalid fixed-nozzle cut segment frame");
+        m_cut_frame = *frame;
+        // Keep the slice origin explicit. Applying the conventional centering
+        // offset after a tilted inverse transform would displace machine Z.
+        m_center_offset = Point(0, 0);
+        BoundingBoxf3 slice_box;
+        for (const ModelVolume *volume : model_object->volumes)
+            if (volume->is_model_part() && segment_includes_volume(cut_segment(), *volume))
+                for (const Vec3f &vertex : volume->mesh().its.vertices)
+                    slice_box.merge(m_cut_frame.object_to_slice * (volume->get_matrix() * vertex.cast<double>()));
+        if (slice_box.defined)
+            m_size = (slice_box.size() / SCALING_FACTOR).cast<coord_t>();
+        m_size.z() = scaled(std::max(0., m_cut_segment->build_z_max - m_cut_segment->slice_z_base()));
+    }
 
     this->set_instances(std::move(instances));
 }
@@ -756,6 +780,7 @@ void PrintObject::prepare_infill()
     // the $layerm->fill_surfaces by clipping $layerm->fill_surfaces
     // by the cummulative area of the previous $layerm->fill_surfaces.
     this->detect_surfaces_type();
+    nonplanar_top_retype_surfaces(*this);
     m_print->throw_if_canceled();
 
     // Decide what surfaces are to be filled.
@@ -898,6 +923,7 @@ void PrintObject::prepare_infill()
     // the following step needs to be done before combination because it may need
     // to remove only half of the combined infill
     this->bridge_over_infill();
+    nonplanar_top_shell_authority(*this);
     m_print->throw_if_canceled();
 
     // combine fill surfaces to honor the "infill every N layers" option
@@ -1010,6 +1036,7 @@ bool PrintObject::precise_z_height() const
 
 bool PrintObject::need_z_contouring() const
 {
+    if (nonplanar_top_requested(*this)) return true;
     size_t num_regions = this->num_printing_regions();
     for (size_t region_id = 0; region_id < num_regions; region_id++) {
         const PrintRegionConfig &config = this->printing_region(region_id).config();
@@ -1055,6 +1082,18 @@ void PrintObject::contour_z()
     mesh.transform(trans.get_matrix());
 
     sla::IndexedMesh imesh(mesh);
+    if (nonplanar_top_requested(*this)) {
+        make_nonplanar_top(*this, imesh, {});
+        imesh.ground_level_offset(-z);
+        // Curved shells and their foundation are excluded by ContourZ's
+        // ownership guard. Retained surfaces elsewhere keep the user's mode.
+        for (size_t layer_idx = 1; layer_idx < m_layers.size(); ++layer_idx) {
+            m_print->throw_if_canceled();
+            m_layers[layer_idx]->make_contour_z(imesh);
+        }
+        this->set_done(posContouring);
+        return;
+    }
     imesh.ground_level_offset(-z);
 
     // Facet connectivity and area are model properties, not layer properties.
@@ -1797,6 +1836,7 @@ AdaptiveInfillFields PrintObject::prepare_adaptive_infill_fields() const
 
 void PrintObject::clear_layers()
 {
+    clear_nonplanar_top_cache(*this);
     if (!m_shared_object) {
         for (Layer *l : m_layers)
             delete l;
@@ -1953,6 +1993,11 @@ bool PrintObject::invalidate_state_by_config_options(
 
     std::vector<PrintObjectStep> steps;
     bool invalidated = false;
+    // Curved shells and their planar replacement footprints are authored during
+    // slicing, including wall/fill flow and pattern choices. Never reuse their
+    // cache after a setting changes downstream perimeter or infill generation.
+    if (nonplanar_top_requested(*this))
+        steps.emplace_back(posSlice);
     for (const t_config_option_key &opt_key : opt_keys) {
         if ((m_config.rooting || m_config.rooting_xy) && (opt_key == "wall_loops" || opt_key == "top_shell_layers" ||
             opt_key == "bottom_shell_layers" || opt_key == "outer_wall_filament_id" ||
@@ -2152,6 +2197,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "tree_support_branch_diameter_organic"
             || opt_key == "tree_support_branch_diameter_angle"
             || opt_key == "tree_support_branch_angle"
+            || opt_key == "support_tree_arc_shelves"
+            || opt_key == "support_tree_arc_shelf_max_span"
             || opt_key == "tree_support_branch_angle_organic"
             || opt_key == "tree_support_angle_slow"
             || opt_key == "tree_support_wall_count") {
@@ -2292,6 +2339,12 @@ bool PrintObject::invalidate_state_by_config_options(
             // the optional surface-following projection.
             steps.emplace_back(posPerimeters);
             steps.emplace_back(posContouring);
+        } else if (opt_key == "nonplanar_layers" || opt_key == "nonplanar_max_angle" ||
+                   opt_key == "nonplanar_max_height" || opt_key == "nonplanar_layer_count" ||
+                   opt_key == "nonplanar_hold_back" || opt_key == "nonplanar_top_surface_direction_enable" ||
+                   opt_key == "nonplanar_top_surface_direction" || opt_key == "nonplanar_top_surface_flow_ratio_enable" ||
+                   opt_key == "nonplanar_top_surface_flow_ratio") {
+            steps.emplace_back(posSlice);
         } else if (opt_key == "nonplanar_top_surface"
                    || opt_key == "nonplanar_selection_min_z"
                    || opt_key == "nonplanar_selection_max_z"
@@ -2403,6 +2456,9 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "support_flow_ratio"
             || opt_key == "support_interface_flow_ratio"
             || opt_key == "support_interface_top_temperature"
+            || opt_key == "slow_down_layer_above_dissimilar_support_interface"
+            || opt_key == "dissimilar_support_interface_speed"
+            || opt_key == "dissimilar_support_interface_speed_layers"
             || opt_key == "dissimilar_material_contact_speed"
             || opt_key == "shrinkage_slowdown"
             || opt_key == "shrinkage_slowdown_speed"
@@ -5055,6 +5111,8 @@ void PrintObject::update_slicing_parameters()
           BeltTransformPipeline::BeltFloorParams belt_floor;
           const auto &pcfg = this->print()->config();
           const Vec3d shrinkage_compensation = this->print()->shrinkage_compensation();
+          if (m_cut_segment)
+              object_height = std::max(0., m_cut_segment->build_z_max - m_cut_segment->slice_z_base()) / shrinkage_compensation.z();
           if (pcfg.belt_printer.value) {
               // The box of the mesh in the frame it is sliced in: XY centred and Z as
               // placed on the bed (trafo_centered()).  raw_bounding_box() has the
@@ -5075,6 +5133,10 @@ void PrintObject::update_slicing_parameters()
           }
           m_slicing_params = SlicingParameters::create_from_config(pcfg, m_config, object_height,
                                                                    this->object_extruders(), shrinkage_compensation);
+          if (m_cut_segment && !m_cut_segment->is_root()) {
+              m_slicing_params.first_print_layer_height = m_slicing_params.layer_height;
+              m_slicing_params.first_object_layer_height = m_slicing_params.layer_height;
+          }
           // Populate belt floor parameters into slicing params for support clipping.
           m_slicing_params.belt_floor_shear_factor = belt_floor.shear_factor;
           m_slicing_params.belt_floor_from_axis    = belt_floor.from_axis;

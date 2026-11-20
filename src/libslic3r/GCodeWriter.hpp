@@ -174,6 +174,12 @@ public:
     // Actual serialized XYZ, expressed back in the untranslated logical frame.
     // No inverse is assumed for belt/custom/remapped machine kinematics.
     std::optional<Vec3d> quantized_clearance_position(const Vec3d &position) const;
+    // Virtual tilted slicing keeps planner state in slice coordinates, while
+    // every emitted move is Cartesian in the physical printer frame.
+    void set_slice_frame(const Transform3d &frame);
+    bool has_slice_frame() const { return m_has_slice_frame; }
+    bool clearance_segment_fits_printable_area(const Vec3d &start, const Vec3d &end) const;
+    std::string travel_to_clearance_position(const Vec3d &position, const std::string &comment);
 
     // Install the machine frame mapping.  Any axis remap / build volume already
     // configured is carried over, so install order does not matter.
@@ -242,6 +248,8 @@ protected:
     // Never null: a CartesianKinematics at the identity remap reproduces the
     // historical behaviour exactly.
     std::unique_ptr<MachineKinematics> m_kinematics;
+    Transform3d m_slice_frame = Transform3d::Identity();
+    bool m_has_slice_frame = false;
 
     // Last configured remap / build volume, replayed onto a newly installed
     // kinematics so set_kinematics() and the setters are order-independent.

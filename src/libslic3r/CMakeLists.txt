@@ -119,10 +119,17 @@ set(lisbslic3r_sources
     ContourZ.cpp
     NonplanarSurface.cpp
     NonplanarSurface.hpp
+    NonplanarTop.cpp
+    NonplanarPathScheduling.cpp
+    NonplanarPathScheduling.hpp
+    NonplanarTop.hpp
+    NonplanarTopSlice.hpp
     CustomGCode.cpp
     CustomGCode.hpp
     CutUtils.cpp
     CutUtils.hpp
+    CutPlaneSegmentation.cpp
+    CutPlaneSegmentation.hpp
     EdgeGrid.cpp
     EdgeGrid.hpp
     ElephantFootCompensation.cpp
@@ -568,6 +575,8 @@ set(lisbslic3r_sources
     QuadricEdgeCollapse.hpp
     SequentialGantryGeometry.cpp
     SequentialGantryGeometry.hpp
+    NonplanarGantryGeometry.cpp
+    NonplanarGantryGeometry.hpp
     Semver.cpp
     ShortEdgeCollapse.cpp
     ShortEdgeCollapse.hpp
@@ -636,6 +645,8 @@ set(lisbslic3r_sources
     Support/TreeSupportCommon.hpp
     Support/TreeSupport.cpp
     Support/TreeSupport.hpp
+    Support/TreeSupportArcShelf.cpp
+    Support/TreeSupportArcShelf.hpp
     SurfaceCollection.cpp
     SurfaceCollection.hpp
     Surface.cpp

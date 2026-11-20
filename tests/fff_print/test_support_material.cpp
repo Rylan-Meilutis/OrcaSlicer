@@ -690,6 +690,8 @@ std::map<double, double> first_model_feedrate_by_layer(const std::string &gcode)
 TEST_CASE("Model speed recovers after a dissimilar top support interface",
           "[SupportMaterial][GCode]")
 {
+    const bool percentage_speed = GENERATE(false, true);
+    CAPTURE(percentage_speed);
     constexpr double slowed_speed = 12.;
     DynamicPrintConfig config = multifilament_config(2, {
         {"enable_support", true},
@@ -711,6 +713,8 @@ TEST_CASE("Model speed recovers after a dissimilar top support interface",
         {"filament_max_volumetric_speed", "100,100"},
     });
 
+    if (percentage_speed)
+        config.set_deserialize_strict("dissimilar_support_interface_speed", "20%");
     Print print;
     init_and_process_print({TestMesh::overhang}, print, config);
     const PrintObject &object = *print.objects().front();

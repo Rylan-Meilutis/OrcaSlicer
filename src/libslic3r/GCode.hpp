@@ -5,6 +5,7 @@
 #include "Polygon.hpp"
 #include "Config.hpp"
 #include "Print.hpp"
+#include "CutPlaneSegmentation.hpp"
 #include "libslic3r.h"
 #include "GCodeWriter.hpp"
 #include "GCode/BeltKinematics.hpp"
@@ -263,6 +264,14 @@ public:
     virtual ~GCode() = default;
 
 public:
+    // Validate expanded non-planar layer hooks: stationary controls and E resets,
+    // never motion, opaque macros or XYZ state changes.
+    static bool nonplanar_script_is_motionless(const std::string &script);
+    struct NonplanarScriptMove { Vec3d position; bool depositing; };
+    // Nullopt means that explicit motion cannot be reconstructed safely.
+    // Opaque tool selection is rejected even when it returns to the same pose.
+    static std::optional<std::vector<NonplanarScriptMove>> nonplanar_script_moves(
+        const std::string &script, const Vec3d &start, double initial_e, bool relative_e);
     // throws std::runtime_exception on error,
     // throws CanceledException through print->throw_if_canceled().
     void            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
@@ -462,7 +471,7 @@ protected:
     // represent a G2/G3 arc. Belt printers get this through BeltKinematics
     // rather than through an override of their own.
     virtual bool should_disable_arc_fitting() const
-        { return ! m_writer.kinematics().supports_arc_moves(); }
+        { return m_writer.has_slice_frame() || ! m_writer.kinematics().supports_arc_moves(); }
 
     void            _do_export(Print &print, GCodeOutputStream &file, ThumbnailsGeneratorCallback thumbnail_cb);
 
@@ -965,6 +974,8 @@ protected:
     struct ToolchangePositionState
     {
         Vec2d emitted_xy{Vec2d::Zero()};
+        double emitted_z{0.};
+        double emitted_e{0.};
     };
 
     // Capture and restore the actual command-space position around a physical
@@ -972,7 +983,8 @@ protected:
     // while the machine position itself does not change when Tx is emitted.
     std::optional<ToolchangePositionState> capture_toolchange_position();
     void synchronize_toolchange_position(const ToolchangePositionState &before,
-                                         const std::string             &emitted_gcode);
+                                         const std::string             &emitted_gcode,
+                                         bool                           tower_deposition = false);
 
     std::unique_ptr<CoolingBuffer>      m_cooling_buffer;
     std::unique_ptr<SpiralVase>         m_spiral_vase;
@@ -1032,6 +1044,12 @@ protected:
     bool                                    m_nonplanar_transition_planning{false};
     bool                                    m_toolhead_clearance_record_this_layer{false};
     bool                                    m_nonplanar_clearance_active_this_layer{false};
+    std::optional<std::pair<Vec3d, double>>   m_nonplanar_validated_endpoint;
+    struct PendingNonplanarDeparture {
+        std::array<Vec3d, 2> segment;
+        double contact_height;
+    };
+    std::optional<PendingNonplanarDeparture> m_nonplanar_pending_departure;
 
     // Processor
     GCodeProcessor m_processor;
@@ -1114,7 +1132,10 @@ protected:
     void _print_first_layer_extruder_temperatures(GCodeOutputStream &file, Print &print, const std::string &gcode, unsigned int first_printing_extruder_id, bool wait);
     // On the first printing layer. This flag triggers first layer speeds.
     //BBS
-    bool    on_first_layer() const { return m_layer != nullptr && m_layer->id() == 0 && abs(m_layer->bottom_z()) < EPSILON; }
+    bool    on_first_layer() const {
+        return m_layer != nullptr && m_layer->id() == 0 && abs(m_layer->bottom_z()) < EPSILON &&
+            (!m_layer->object()->cut_segment() || m_layer->object()->cut_segment()->is_root());
+    }
     // Per-point first-layer test.  On a belt printer the result depends on the
     // supplied slicing-frame point (its height above the belt); otherwise we
     // delegate to the legacy per-layer test.  This is the entry point used by
@@ -1172,6 +1193,8 @@ protected:
     int layer_id() const {
         if (m_layer == nullptr)
             return -1;
+        if (m_layer->object()->cut_segment())
+            return m_layer_index;
         return m_layer->id();
     }
     // To control print speed of 1st object layer over raft interface.

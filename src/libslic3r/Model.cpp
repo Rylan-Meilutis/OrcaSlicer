@@ -1355,6 +1355,7 @@ ModelObject& ModelObject::assign_copy(const ModelObject &rhs)
     this->sla_drain_holes             = rhs.sla_drain_holes;
     this->brim_points                 = rhs.brim_points;
     this->layer_config_ranges         = rhs.layer_config_ranges;
+    this->cut_planes                  = rhs.cut_planes;
     this->layer_height_profile        = rhs.layer_height_profile;
     this->printable                   = rhs.printable;
     this->auto_drop                   = rhs.auto_drop;
@@ -1397,6 +1398,7 @@ ModelObject& ModelObject::assign_copy(ModelObject &&rhs)
     this->sla_drain_holes             = std::move(rhs.sla_drain_holes);
     this->brim_points                 = std::move(rhs.brim_points);
     this->layer_config_ranges         = std::move(rhs.layer_config_ranges);
+    this->cut_planes                  = std::move(rhs.cut_planes);
     this->layer_height_profile        = std::move(rhs.layer_height_profile);
     this->printable                   = std::move(rhs.printable);
     this->auto_drop                   = rhs.auto_drop;
@@ -2113,6 +2115,8 @@ void ModelObject::translate(double x, double y, double z)
     for (ModelVolume *v : this->volumes) {
         v->translate(x, y, z);
     }
+    for (CutPlane &plane : cut_planes.planes)
+        plane.point += Vec3d(x, y, z);
 
     if (m_bounding_box_approx_valid)
         m_bounding_box_approx.translate(x, y, z);
@@ -2167,6 +2171,8 @@ void ModelObject::scale_mesh_after_creation(const float scale)
         v->scale_geometry_after_creation(scale);
         v->set_offset(Vec3d(scale, scale, scale).cwiseProduct(v->get_offset()));
     }
+    for (CutPlane &plane : cut_planes.planes)
+        plane.point *= scale;
     this->invalidate_bounding_box();
 }
 

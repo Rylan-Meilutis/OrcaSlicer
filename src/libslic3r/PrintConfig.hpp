@@ -1531,6 +1531,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,              tree_support_tip_diameter))
     ((ConfigOptionFloat,              tree_support_branch_diameter))
     ((ConfigOptionFloat,              tree_support_branch_angle))
+    ((ConfigOptionBool,               support_tree_arc_shelves))
+    ((ConfigOptionFloat,              support_tree_arc_shelf_max_span))
     ((ConfigOptionFloat,              tree_support_branch_diameter_angle))
     ((ConfigOptionFloat,              tree_support_angle_slow))
     ((ConfigOptionInt,                tree_support_wall_count))
@@ -1858,6 +1860,17 @@ PRINT_CONFIG_CLASS_DEFINE(
 
     // True non-planar top surfaces. This is intentionally independent of
     // Z contouring: it does not alter the object's slicing planes.
+    ((ConfigOptionBool,  nonplanar_layers))
+    ((ConfigOptionFloat, nonplanar_max_angle))
+    ((ConfigOptionFloat, nonplanar_max_height))
+    ((ConfigOptionInt,   nonplanar_layer_count))
+    ((ConfigOptionBool,  nonplanar_hold_back))
+    ((ConfigOptionBool,  nonplanar_top_surface_direction_enable))
+    ((ConfigOptionFloat, nonplanar_top_surface_direction))
+    ((ConfigOptionBool,  nonplanar_top_surface_flow_ratio_enable))
+    ((ConfigOptionFloat, nonplanar_top_surface_flow_ratio))
+    ((ConfigOptionFloat, layer_rotation_b))
+    ((ConfigOptionFloat, layer_rotation_c))
     ((ConfigOptionBool,  nonplanar_top_surface))
     ((ConfigOptionFloat, nonplanar_top_surface_max_angle))
     ((ConfigOptionInt,   nonplanar_top_surface_layers))
@@ -2285,6 +2298,9 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionFloat,              extruder_clearance_height_to_rod))//BBs
     ((ConfigOptionFloat,              extruder_clearance_height_to_lid))//BBS
     ((ConfigOptionFloat,              extruder_clearance_radius))
+    ((ConfigOptionBool,               enable_nonplanar))
+    ((ConfigOptionFloat,              nonplanar_virtual_max_angle))
+    ((ConfigOptionFloat,              nonplanar_virtual_max_z))
     ((ConfigOptionFloat,              nonplanar_toolhead_clearance_angle))
     ((ConfigOptionString,             sequential_print_gantry_geometry))
     ((ConfigOptionString,             sequential_print_gantry_model))

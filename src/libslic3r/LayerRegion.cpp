@@ -1,4 +1,5 @@
 #include "Flow.hpp"
+#include "CutPlaneSegmentation.hpp"
 #include "Config.hpp"
 #include "ExPolygon.hpp"
 #include "ExtrusionEntity.hpp"
@@ -15,6 +16,7 @@
 #include "Polyline.hpp"
 #include "Print.hpp"
 #include "PrintConfig.hpp"
+#include "NonplanarTopSlice.hpp"
 #include "Surface.hpp"
 #include "BoundingBox.hpp"
 #include "SVG.hpp"
@@ -25,6 +27,7 @@
 #include <cmath>
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <initializer_list>
 #include <algorithm>
 #include <cstdint>
@@ -766,7 +769,9 @@ Flow LayerRegion::flow(FlowRole role) const
 
 Flow LayerRegion::flow(FlowRole role, double layer_height) const
 {
-    return m_region->flow(*m_layer->object(), role, layer_height, m_layer->id() == 0);
+    const auto *segment = m_layer->object()->cut_segment();
+    return m_region->flow(*m_layer->object(), role, layer_height,
+                          m_layer->id() == 0 && (!segment || segment->is_root()));
 }
 
 Flow LayerRegion::bridging_flow(FlowRole role, bool thick_bridge) const
@@ -861,6 +866,9 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         //BBS
         fill_no_overlap
     );
+    if (const auto cut = nonplanar_top_layer_cut(*this->layer()); cut && !cut->empty())
+        g.nonplanar_clearance_boundary = offset_ex(*cut,
+            float(scale_(std::max(this->flow(frPerimeter).width(), this->flow(frExternalPerimeter).width()))));
     
     if (this->layer()->upper_layer != NULL)
         g.upper_slices = &this->layer()->upper_layer->lslices;
@@ -870,6 +878,8 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
         g.upper_slices_same_region = &this->layer()->upper_layer->get_region(region_id)->slices;
 
     g.layer_id              = (int)this->layer()->id();
+    if (const auto *segment = this->layer()->object()->cut_segment(); segment && !segment->is_root())
+        ++g.layer_id; // The first course of a child is not a bed-adhering first layer.
     g.ext_perimeter_flow    = this->flow(frExternalPerimeter);
     // Arc-overhang bottom surfaces replace unsupported wall segments. Keep any
     // remaining bridge perimeter anchors at ordinary perimeter flow: applying
@@ -1898,21 +1908,38 @@ void LayerRegion::export_region_fill_surfaces_to_svg_debug(const char *name) con
 
 void LayerRegion::simplify_entity_collection(ExtrusionEntityCollection* entity_collection)
 {
-    for (size_t i = 0; i < entity_collection->entities.size(); i++) {
-        if (ExtrusionEntityCollection* collection = dynamic_cast<ExtrusionEntityCollection*>(entity_collection->entities[i]))
-            this->simplify_entity_collection(collection);
-        else if (ExtrusionPath* path = dynamic_cast<ExtrusionPath*>(entity_collection->entities[i]))
-            this->simplify_path(path);
-        else if (ExtrusionMultiPath* multipath = dynamic_cast<ExtrusionMultiPath*>(entity_collection->entities[i]))
-            this->simplify_multi_path(multipath);
-        else if (ExtrusionLoop* loop = dynamic_cast<ExtrusionLoop*>(entity_collection->entities[i]))
-            this->simplify_loop(loop);
+    std::vector<ExtrusionPath *> paths;
+    std::function<void(ExtrusionEntity *)> collect = [&](ExtrusionEntity *entity) {
+        if (auto *collection = dynamic_cast<ExtrusionEntityCollection *>(entity))
+            for (auto *child : collection->entities) collect(child);
+        else if (auto *path = dynamic_cast<ExtrusionPath *>(entity))
+            paths.push_back(path);
+        else if (auto *multipath = dynamic_cast<ExtrusionMultiPath *>(entity))
+            for (auto &path : multipath->paths) paths.push_back(&path);
+        else if (auto *loop = dynamic_cast<ExtrusionLoop *>(entity))
+            for (auto &path : loop->paths) paths.push_back(&path);
         else
             throw Slic3r::InvalidArgument("Invalid extrusion entity supplied to simplify_entity_collection()");
+    };
+    collect(entity_collection);
+    ExPolygons boundary;
+    if (const auto cut = nonplanar_top_layer_cut(*layer()); cut && !cut->empty()) {
+        float maximum_width = 0.f;
+        const auto &config = layer()->object()->print()->config();
+        double deviation = config.resolution.value;
+        for (const auto *path : paths) {
+            maximum_width = std::max(maximum_width, path->width);
+            if (!config.spiral_mode && config.enable_arc_fitting.value != ArcFittingMode::Disabled &&
+                path->role() == erInternalInfill)
+                deviation = std::max(deviation, SPARSE_INFILL_RESOLUTION);
+        }
+        const double radius = 0.5 * maximum_width + deviation;
+        boundary = offset_ex(*cut, float(scale_(radius)));
     }
+    for (auto *path : paths) simplify_path(path, boundary);
 }
 
-void LayerRegion::simplify_path(ExtrusionPath* path)
+void LayerRegion::simplify_path(ExtrusionPath* path, const ExPolygons &clearance_boundary)
 {
     const auto &print_config = this->layer()->object()->print()->config();
     const ArcFittingMode arc_fitting = print_config.enable_arc_fitting.value;
@@ -1926,6 +1953,13 @@ void LayerRegion::simplify_path(ExtrusionPath* path)
     if (is_arc_fill(path->role())) {
         return;
     }
+    // The wall generator preserved these native boundaries for an accepted
+    // curved shell. A later chord or fitted arc must not grow material back
+    // into its clearance corridor. Compute the buffered mask once per input
+    // collection, not once per tiny Arachne path.
+    if (!clearance_boundary.empty() &&
+        !intersection_pl(Polylines{path->polyline.to_polyline()}, clearance_boundary).empty())
+        return;
 
     if (!print_config.spiral_mode &&
         (arc_fitting == ArcFittingMode::Enabled || (arc_fitting == ArcFittingMode::SparseInfill && is_sparse_infill))) {
@@ -1933,18 +1967,6 @@ void LayerRegion::simplify_path(ExtrusionPath* path)
     } else {
         path->simplify(scaled_resolution);
     }
-}
-
-void LayerRegion::simplify_multi_path(ExtrusionMultiPath* multipath)
-{
-    for (ExtrusionPath &path : multipath->paths)
-        this->simplify_path(&path);
-}
-
-void LayerRegion::simplify_loop(ExtrusionLoop* loop)
-{
-    for (ExtrusionPath &path : loop->paths)
-        this->simplify_path(&path);
 }
 
 }

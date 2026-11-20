@@ -37,12 +37,44 @@
 #include "libslic3r/BrickCourseRamps.hpp"
 #include "libslic3r/GCodeWriter.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/PrintBase.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/libslic3r.h"
 #include "test_utils.hpp"
 
 using namespace Slic3r;
 using namespace Slic3r::Test;
+
+TEST_CASE("Shrinkage-only height overflow warns without blocking validation", "[Flow][ShrinkageHeight][Regression]")
+{
+    const double model_height = GENERATE(9., 10., 11.);
+    const double compensation = GENERATE(90., 100.);
+    Print print;
+    Model model;
+    init_print({cube(model_height)}, print, model, {
+        {"layer_height", 0.2}, {"initial_layer_print_height", 0.2},
+        {"printable_height", 10.}, {"filament_shrinkage_compensation_z", compensation},
+        {"layer_change_gcode", "G92 E0"}
+    });
+    std::vector<StringObjectException> warnings;
+    const auto error = print.validate(&warnings);
+    INFO(error.string);
+    if (model_height > 10.) {
+        CHECK_FALSE(error.string.empty());
+    } else {
+        CHECK(error.string.empty());
+    }
+    const auto warning = std::find_if(warnings.begin(), warnings.end(), [](const auto &item) {
+        return item.opt_key == "filament_shrinkage_compensation_z";
+    });
+    if (model_height == 10. && compensation == 90.) {
+        REQUIRE(warning != warnings.end());
+        CHECK(warning->is_warning);
+        CHECK(warning->object == print.objects().front()->model_object());
+    } else {
+        CHECK(warning == warnings.end());
+    }
+}
 
 TEST_CASE("Brick ramps span short tessellation edges and plan both endpoints together", "[Flow][BrickCourseRamps]")
 {
@@ -474,14 +506,15 @@ TEST_CASE("Brick transition beads do not activate non-planar travel clearance",
     CHECK(gcode.find("non-planar traverse") == std::string::npos);
 }
 
-TEST_CASE("Non-planar export accepts in-height paths and rejects paths above the printer ceiling",
+TEST_CASE("Legacy non-planar export preserves vertical-only bounds without new planning modes",
           "[Flow][NonplanarSurface][GCode][Regression]")
 {
     const bool exceeds_height = GENERATE(false, true);
     Print print;
     Slic3r::Test::init_and_process_print({cube(2.)}, print, {
         {"layer_height", 0.2}, {"initial_layer_print_height", 0.2},
-        {"wall_loops", 2}, {"printable_height", 10.}
+        {"wall_loops", 2}, {"printable_height", 10.},
+        {"enable_nonplanar", false}, {"nonplanar_layers", false}
     });
     bool marked = false;
     const auto mark_path = [&](ExtrusionEntity &entity, const auto &self) -> void {
@@ -511,6 +544,8 @@ TEST_CASE("Non-planar export accepts in-height paths and rejects paths above the
         REQUIRE_THROWS_WITH(print.export_gcode(output.string(), nullptr, nullptr),
             Catch::Matchers::ContainsSubstring("vertical build limits"));
     } else {
+        // The helper's origin-centered fixture includes negative XY. New
+        // machine-frame XY checks must not affect this legacy surface path.
         REQUIRE_NOTHROW(print.export_gcode(output.string(), nullptr, nullptr));
     }
 }

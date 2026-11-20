@@ -839,7 +839,7 @@ std::string CoolingBuffer::apply_layer_cooldown(
         &ironing_fan_control, &ironing_fan_speed,
         &arc_overhang_fan_control, &arc_overhang_fan_speed
     ](bool immediately_apply) {
-        arc_overhang_fan_control = m_config.arc_overhang_enabled.value;
+        arc_overhang_fan_control = m_config.arc_overhang_enabled.value || m_config.support_tree_arc_shelves.value;
 #define EXTRUDER_CONFIG(OPT) m_config.OPT.get_at(m_current_extruder)
         arc_overhang_fan_speed = EXTRUDER_CONFIG(arc_overhang_cooling);
         // The per-variant options take the extruder variant the filament prints with on this layer
