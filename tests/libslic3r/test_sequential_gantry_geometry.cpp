@@ -65,6 +65,48 @@ TEST_CASE("Swept toolhead bands preserve anisotropic clearance extents", "[Seque
     CHECK(swept.contains(Point::new_scale(11., 50.)));
 }
 
+TEST_CASE("Concave toolhead bands retain open recesses during collision checks", "[SequentialGantryGeometry][Regression]")
+{
+    SequentialGantryGeometry gantry;
+    gantry.slices.push_back({1., false, {Polygon::new_scale({
+        {-3., -3.}, {3., -3.}, {3., -1.}, {-1., -1.}, {-1., 3.}, {-3., 3.}})}});
+    const int bead_kind = GENERATE(0, 1, 2);
+    const auto material = [bead_kind](double x, double y) {
+        return bead_kind == 0 ? obstacle(2., x - 0.1, y - 0.1, x + 0.1, y + 0.1) :
+            make_printed_toolpath_obstacle({Vec3d(x, y - 0.1, 2.),
+                Vec3d(x, y + 0.1, bead_kind == 2 ? 2.1 : 2.)}, 0.2);
+    };
+    const std::vector<PrintedToolpathObstacle> recess{material(1., 1.)};
+    CHECK_FALSE(check_toolhead_clearance(Vec3d(0., 0., 0.), Vec3d(0., 0., 0.), gantry, recess));
+    CHECK_FALSE(check_toolhead_clearance(Vec3d(0., 0., 0.), Vec3d(0.5, 0., 0.), gantry, recess));
+    // Endpoints are clear but the vertical arm crosses the obstacle en route.
+    CHECK_FALSE(check_toolhead_clearance(Vec3d(6., 0., 0.), Vec3d(6., 0., 0.), gantry, recess));
+    CHECK(check_toolhead_clearance(Vec3d(0., 0., 0.), Vec3d(6., 0., 0.), gantry, recess));
+    CHECK(check_toolhead_clearance(Vec3d(0., 0., 0.), Vec3d(0., 0., 0.), gantry,
+        std::vector<PrintedToolpathObstacle>{material(-2., 1.)}));
+}
+
+TEST_CASE("Toolhead mesh hole contours remain open only while the whole sweep clears them", "[SequentialGantryGeometry][Regression]")
+{
+    SequentialGantryGeometry gantry;
+    Polygon hole = rectangle(-2., -2., 2., 2.);
+    hole.reverse();
+    gantry.slices.push_back({1., false, {rectangle(-3., -3., 3., 3.), hole}});
+    const int bead_kind = GENERATE(0, 1, 2);
+    const auto material = [bead_kind](double x) {
+        return bead_kind == 0 ? obstacle(2., x - 0.1, -0.1, x + 0.1, 0.1) :
+            make_printed_toolpath_obstacle({Vec3d(x, -0.1, 2.),
+                Vec3d(x, 0.1, bead_kind == 2 ? 2.1 : 2.)}, 0.2);
+    };
+    const std::vector<PrintedToolpathObstacle> in_hole{material(0.)};
+    CHECK_FALSE(check_toolhead_clearance(Vec3d(0., 0., 0.), Vec3d(0., 0., 0.), gantry, in_hole));
+    CHECK_FALSE(check_toolhead_clearance(Vec3d(0., 0., 0.), Vec3d(1., 0., 0.), gantry, in_hole));
+    CHECK_FALSE(check_toolhead_clearance(Vec3d(6., 0., 0.), Vec3d(6., 0., 0.), gantry, in_hole));
+    CHECK(check_toolhead_clearance(Vec3d(0., 0., 0.), Vec3d(6., 0., 0.), gantry, in_hole));
+    CHECK(check_toolhead_clearance(Vec3d(0., 0., 0.), Vec3d(0., 0., 0.), gantry,
+        std::vector<PrintedToolpathObstacle>{material(2.5)}));
+}
+
 TEST_CASE("Reachable band prefixes preserve exact collision ordering and fallback semantics", "[SequentialGantryGeometry]")
 {
     SequentialGantryGeometry ordered = square_toolhead(0., 0.5);

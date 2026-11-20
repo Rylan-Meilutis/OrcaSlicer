@@ -45,7 +45,8 @@ struct SequentialGantryGeometry
 Polygon sequential_clearance_hull(const Polygon &footprint, const Vec2d &half_extent);
 
 // Conservative sweep of a nozzle-centred toolhead band along an XY move.
-// Uses the same convex endpoint hull as the exact toolhead collision checks.
+// Returns a convex endpoint hull; concave inputs are conservatively filled.
+// Collision checks separately retain concave bands and mesh hole contours.
 Polygon swept_toolhead_polygon(const Polygon &shape, const Point &from, const Point &to);
 
 // Converts a nozzle-centred STL into conservative horizontal collision bands.

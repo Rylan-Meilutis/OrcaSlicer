@@ -358,6 +358,7 @@ struct NpCached
     std::unordered_map<const ExtrusionPath *, size_t> path_domains;
     std::vector<const Layer *> layers;
     std::vector<ExPolygons>    cut; // per layer: what the slice-level clip took away (the shells' band)
+    std::vector<std::map<size_t, Polygons>> transition_corridors;
     ExPolygons                 cover; // what the top curved layers cover (their beads, closed)
     std::vector<ExPolygons>    held_under; // per layer: where it stands on a held island printed with a shell (not the clipped layer below)
     std::vector<ExPolygons>    held_above; // per layer: held islands on the layer above (printed later), so not a real top here
@@ -2851,6 +2852,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         });
         stats.clipped_layers = nclipped;
     }
+    out.transition_corridors = std::move(transition_corridors);
 
     // Held islands: after the shell of their top, one more child collection per layer (the G-code writes every child as its own
     // layer), flat at the layer's own print_z, on the island's layer below: walls and solid lines.
@@ -3073,6 +3075,62 @@ public:
     }
     ~NativeClearanceLayer() override = default;
 };
+
+// A native bead can reach into the tool corridor from a centerline outside it.
+// Extend only the staircase correction by the measured native bead radius;
+// the true model section and all foreign material regions remain untouched.
+static void correct_native_transition_reach(PrintObject &object, NpCached &cached,
+                                            const indexed_triangle_set &mesh)
+{
+    for (size_t li = 0; li < cached.transition_corridors.size(); ++li) {
+        if (cached.transition_corridors[li].empty()) continue;
+        if (object.print()->canceled()) throw CanceledException();
+        Layer &layer = *object.layers()[li];
+        NativeClearanceLayer native(layer, cached.cut.at(li));
+        native.make_perimeters();
+        MeshSlicingParamsEx params;
+        params.closing_radius = object.config().slice_closing_radius.value;
+        const auto sections = slice_mesh_ex(mesh,
+            {float(layer.print_z - object.slicing_parameters().object_print_z_min - 1e-4)}, params);
+        const ExPolygons section = sections.empty() ? ExPolygons() : sections.front();
+        bool changed = false;
+        for (const auto &[ri, corridor] : cached.transition_corridors[li]) {
+            if (object.print()->canceled()) throw CanceledException();
+            if (ri >= native.regions().size()) continue;
+            std::vector<const ExtrusionPath *> paths;
+            collect_paths(&native.regions()[ri]->perimeters, paths);
+            collect_paths(&native.regions()[ri]->thin_fills, paths);
+            double radius = 0.;
+            for (const ExtrusionPath *path : paths)
+                if (std::isfinite(path->width)) radius = std::max(radius, 0.5 * path->width);
+            if (radius <= 0.) continue;
+            const ExPolygons seam = offset_ex(union_ex(corridor), float(scale_(radius)), jtRound);
+            Surfaces kept;
+            for (const Surface &surface : layer.regions()[ri]->slices.surfaces) {
+                const ExPolygons removed = diff_ex(intersection_ex(surface.expolygon, seam), section);
+                if (removed.empty()) {
+                    kept.push_back(surface);
+                    continue;
+                }
+                append(cached.cut[li], removed);
+                for (ExPolygon &polygon : diff_ex(surface.expolygon, removed))
+                    kept.emplace_back(surface, std::move(polygon));
+                changed = true;
+            }
+            layer.regions()[ri]->slices.surfaces = std::move(kept);
+        }
+        if (!changed) continue;
+        cached.cut[li] = union_ex(cached.cut[li]);
+        Polygons retained;
+        for (const LayerRegion *region : layer.regions())
+            append(retained, to_polygons(region->slices.surfaces));
+        layer.lslices = union_ex(retained);
+        layer.lslices_bboxes.clear();
+        for (const ExPolygon &polygon : layer.lslices)
+            layer.lslices_bboxes.push_back(get_extents(polygon));
+    }
+    cached.transition_corridors.clear();
+}
 
 static bool shell_clearance_valid(const PrintObject &object, const NpCached &cached,
                                   const SequentialGantryGeometry &gantry, const indexed_triangle_set &mesh,
@@ -3603,13 +3661,21 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
         }
         clearance_failure = "a curved shell exceeds the configured machine height";
         failure = NonplanarTopFailure::Clearance;
-        repair_self_colliding_courses(object, *cached, gantry);
+        bool transition_valid = true;
+        try {
+            correct_native_transition_reach(object, *cached, tmesh.its);
+        } catch (const InvalidArgument &error) {
+            failure = NonplanarTopFailure::Geometry;
+            clearance_failure = "native perimeter generation could not validate the curved transition: " + std::string(error.what());
+            transition_valid = false;
+        }
+        if (transition_valid) repair_self_colliding_courses(object, *cached, gantry);
         std::vector<CurvedDomain> failed_domains;
         std::vector<CurvedDomain> failed_owners;
         const bool refine_locally = attempt < 2 && !promoted_local_exclusions;
         // Refine only the obstructed corridors first. If these create new
         // boundary conflicts, bounded whole-domain rejection remains available.
-        if (!shell_clearance_valid(object, *cached, gantry, tmesh.its, clearance_failure, first_detailed_collision, failed_domains,
+        if (!transition_valid || !shell_clearance_valid(object, *cached, gantry, tmesh.its, clearance_failure, first_detailed_collision, failed_domains,
                                    failed_owners, failure, refine_locally)) {
             if (!first_detailed_collision.empty() && clearance_failure != first_detailed_collision)
                 clearance_failure += "; first detailed collision: " + first_detailed_collision;

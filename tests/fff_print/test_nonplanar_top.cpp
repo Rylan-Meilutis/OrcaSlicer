@@ -131,6 +131,10 @@ TEST_CASE("A saved curved project retains collision-checked shell footprints", "
         config.set_deserialize_strict("nonplanar_max_angle", angle);
         WARN("In-memory curved angle experiment: " << angle << " degrees; saved project unchanged");
     }
+    if (const char *mode = std::getenv("ORCA_NONPLANAR_PROJECT_WALL_MODE")) {
+        config.set_deserialize_strict("perimeter_layering", mode);
+        WARN("In-memory wall-layering experiment: " << mode << "; saved project unchanged");
+    }
     Print print;
     print.set_status_silent();
     print.apply(model, config);
@@ -725,6 +729,47 @@ TEST_CASE("Curved boundary correction retains a neighboring layer aligned flat c
     const auto replacement = diff_ex(expected_cap, actual.back()->lslices);
     const auto top_owned = nonplanar_top_footprint(*curved.get_object(0));
     REQUIRE(top_owned != nullptr);
+    curved.process();
+    // Lower curved courses may have different XY ownership from the top.
+    // Keep unrelated modeled cap material unchanged at every height; exact
+    // same-height replacement of the visible cap is checked separately below.
+    Polygons all_course_beads;
+    double course_spacing = 0.;
+    for (const Layer *owner : curved.get_object(0)->layers())
+        for (const LayerRegion *region : owner->regions()) {
+            std::function<void(const ExtrusionEntity *)> visit = [&](const ExtrusionEntity *entity) {
+                if (const auto *path = dynamic_cast<const ExtrusionPath *>(entity)) {
+                    if (!path->nonplanar_shell) return;
+                    append(all_course_beads, offset(Polylines{path->polyline.to_polyline()},
+                        float(scale_(0.5 * path->width)), jtRound, DefaultLineMiterLimit, etOpenRound));
+                    course_spacing = std::max(course_spacing,
+                        double(region->flow(frTopSolidInfill, path->height).spacing()));
+                } else if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(entity))
+                    for (const ExtrusionEntity *child : collection->entities) visit(child);
+                else if (const auto *multipath = dynamic_cast<const ExtrusionMultiPath *>(entity))
+                    for (const auto &child : multipath->paths) visit(&child);
+                else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(entity))
+                    for (const auto &child : loop->paths) visit(&child);
+            };
+            visit(&region->fills);
+        }
+    const ExPolygons owned = closing_ex(all_course_beads, float(scale_(0.5 * course_spacing)));
+    // This 23 x 12 mm fixture uses the minimum 0.25 mm height-field pitch.
+    // Lower foundations may extend their replacement mask by half a cell;
+    // the visible cap is separately checked against same-height beads below.
+    constexpr double foundation_padding = 0.5 * 0.25;
+    const ExPolygons unowned_cap = diff_ex(mask,
+        offset_ex(owned, float(scale_(foundation_padding)) + 2.f, jtRound));
+    REQUIRE_FALSE(unowned_cap.empty());
+    for (size_t li = 0; li < actual.size(); ++li) {
+        CAPTURE(li);
+        const ExPolygons expected_material = intersection_ex(expected[li]->lslices, unowned_cap);
+        const ExPolygons missing = diff_ex(expected_material, actual[li]->lslices);
+        double missing_area = 0.;
+        for (const ExPolygon &polygon : missing) missing_area += polygon.area();
+        INFO("Unowned cap loss mm2 " << missing_area * SCALING_FACTOR * SCALING_FACTOR);
+        CHECK(missing.empty());
+    }
     const auto area_mm2 = [](const ExPolygons &polygons) {
         double area = 0.;
         for (const ExPolygon &polygon : polygons) area += polygon.area();
@@ -738,7 +783,6 @@ TEST_CASE("Curved boundary correction retains a neighboring layer aligned flat c
     // The connected flat cap may legitimately join the curved roof's top
     // course. Verify actual replacement beads at its original height, not
     // merely a projected footprint belonging to a lower curved course.
-    curved.process();
     Polygons cap_beads;
     // NonplanarTop's kCollinearTol permits a simplified segment to differ
     // from its sampled surface by 0.005mm. Test that documented geometric

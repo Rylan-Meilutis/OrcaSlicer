@@ -62,7 +62,7 @@ fs::path resolve_geometry_path(const std::string &serialized)
     return path;
 }
 
-void normalize_geometry(SequentialGantryGeometry &geometry)
+void normalize_geometry(SequentialGantryGeometry &geometry, bool preserve_holes = false)
 {
     for (SequentialGantrySlice &slice : geometry.slices) {
         slice.polygons.erase(std::remove_if(slice.polygons.begin(), slice.polygons.end(),
@@ -70,7 +70,7 @@ void normalize_geometry(SequentialGantryGeometry &geometry)
                 return polygon.points.size() < 3 || std::abs(polygon.area()) <= 1.;
             }), slice.polygons.end());
         for (Polygon &polygon : slice.polygons)
-            if (polygon.area() < 0.)
+            if (!preserve_holes && polygon.area() < 0.)
                 polygon.reverse();
     }
     geometry.slices.erase(std::remove_if(geometry.slices.begin(), geometry.slices.end(),
@@ -326,7 +326,7 @@ SequentialGantryGeometry process_sequential_gantry_model(
         const double slice_height = band == 0 ? std::min(0.1, 0.1 * band_height) : lower;
         geometry.slices.push_back({slice_height, false, std::move(polygons)});
     }
-    normalize_geometry(geometry);
+    normalize_geometry(geometry, true);
     // The collision transforms assume the nozzle axis is XY origin. Reject a
     // misplaced model instead of silently producing plausible-looking but
     // unsafe toolpaths. The lowest slab must surround that axis because its
@@ -485,6 +485,32 @@ Polygon swept_polygon(const Polygon &shape, const Point &from, const Point &to)
     return Geometry::convex_hull(std::move(points));
 }
 
+Polygons swept_band(const Polygons &shapes, const Point &from, const Point &to)
+{
+    // Sweeping a filled region is the union of its endpoint regions and the
+    // swept boundary edges. Unlike an endpoint convex hull, this preserves
+    // concavities and holes which remain open throughout the move. Keep signed
+    // endpoint contours together; hole boundaries sweep occupied strips too.
+    Polygons pieces;
+    for (const Polygon &shape : shapes) {
+        Polygon first = shape;
+        first.translate(from);
+        pieces.push_back(std::move(first));
+        if (from == to)
+            continue;
+        Polygon last = shape;
+        last.translate(to);
+        pieces.push_back(std::move(last));
+        for (const Line &edge : shape.lines()) {
+            Polygon strip = Geometry::convex_hull(Points{
+                edge.a + from, edge.b + from, edge.a + to, edge.b + to});
+            if (strip.points.size() >= 3 && std::abs(strip.area()) > 0.)
+                pieces.push_back(std::move(strip));
+        }
+    }
+    return union_(pieces);
+}
+
 bool overlaps_obstacle(Polygon swept, const PrintedToolpathObstacle &obstacle,
                        double xy_clearance)
 {
@@ -506,7 +532,7 @@ bool overlaps_obstacle(Polygon swept, const PrintedToolpathObstacle &obstacle,
 
 bool swept_polygon_overlaps_centerline(const Polygon &swept,
                                        const PrintedToolpathObstacle &obstacle,
-                                       double xy_clearance)
+                                       double xy_clearance, bool check_containment = true)
 {
     if (obstacle.centerline.points.size() < 2 || obstacle.line_width <= 0.)
         return false;
@@ -521,7 +547,7 @@ bool swept_polygon_overlaps_centerline(const Polygon &swept,
         const BoundingBox printed_bbox(Points{printed.a, printed.b});
         if (!swept_bbox.overlap(printed_bbox))
             continue;
-        if (swept.contains(printed.a) || swept.contains(printed.b))
+        if (check_containment && (swept.contains(printed.a) || swept.contains(printed.b)))
             return true;
         for (const Line &edge : boundary) {
             Point intersection_point;
@@ -616,11 +642,16 @@ bool sloped_bead_overlaps_slice(const Vec3d &start, const Vec3d &end,
         // not change the vertical contact tolerance or the physical geometry.
         const double reach = scale_(0.5 * obstacle.line_width + xy_clearance) + 2.;
         const double reach_squared = reach * reach;
+        if (std::any_of(envelope.points.begin(), envelope.points.end(), [&](const Point &p) {
+                int winding = 0;
+                for (const Polygon &shape : slice.polygons)
+                    if (shape.contains(p)) winding += shape.area() < 0. ? -1 : 1;
+                return winding != 0;
+            }))
+            return true;
         for (const Polygon &shape : slice.polygons) {
-            if (std::any_of(envelope.points.begin(), envelope.points.end(),
-                    [&](const Point &p) { return shape.contains(p); }) ||
-                (envelope.points.size() >= 3 && std::any_of(shape.points.begin(), shape.points.end(),
-                    [&](const Point &p) { return envelope.contains(p); })))
+            if (envelope.points.size() >= 3 && std::any_of(shape.points.begin(), shape.points.end(),
+                    [&](const Point &p) { return envelope.contains(p); }))
                 return true;
             for (size_t i = 0; i < envelope.points.size(); ++i) {
                 const Line relative_edge(envelope.points[i], envelope.points[(i + 1) % envelope.points.size()]);
@@ -663,6 +694,9 @@ ToolheadCollision check_toolhead_clearance_impl(
             previous_height = slice.height;
         }
         const double minimum_z = std::min(start.z(), end.z());
+        // Most nozzle bands are convex. Classify lazily, once per reached band
+        // rather than once per printed obstacle, and retain their cheap sweep.
+        std::vector<int> convex_bands(gantry.slices.size(), -1);
         for (size_t obstacle_idx = 0; obstacle_idx < obstacles.size(); ++obstacle_idx) {
             const PrintedToolpathObstacle &obstacle = obstacle_at(obstacles, obstacle_idx);
             if (obstacle.empty())
@@ -713,6 +747,34 @@ ToolheadCollision check_toolhead_clearance_impl(
                     continue;
                 const Point from_xy = segment_point(start, end, std::max(0., from));
                 const Point to_xy   = segment_point(start, end, std::min(1., to));
+                if (convex_bands[slice_idx] < 0)
+                    convex_bands[slice_idx] = std::all_of(slice.polygons.begin(), slice.polygons.end(),
+                        [](const Polygon &polygon) { return polygon.area() > 0. && polygon_is_convex(polygon); });
+                if (!convex_bands[slice_idx]) {
+                    if (std::none_of(slice.polygons.begin(), slice.polygons.end(), [&](const Polygon &polygon) {
+                            return swept_bbox_overlaps(polygon, from_xy, to_xy, obstacle, xy_clearance);
+                        }))
+                        continue;
+                    Polygons envelope = swept_band(slice.polygons, from_xy, to_xy);
+                    if (obstacle.centerline.points.size() >= 2 && obstacle.line_width > 0.) {
+                        // Retain the analytic round-bead distance test, rather
+                        // than replacing its capsule with a tessellated offset.
+                        // Containment must consider holes as part of the band;
+                        // distance to any contour boundary remains occupied.
+                        if (std::any_of(obstacle.centerline.points.begin(), obstacle.centerline.points.end(),
+                                [&](const Point &point) { return contains(envelope, point); }) ||
+                            std::any_of(envelope.begin(), envelope.end(), [&](const Polygon &polygon) {
+                                return swept_polygon_overlaps_centerline(polygon, obstacle, xy_clearance, false);
+                            }))
+                            return {ToolheadCollisionType::GantryGeometry, obstacle_idx, slice_idx};
+                        continue;
+                    }
+                    if (xy_clearance > 0.)
+                        envelope = offset(envelope, float(scale_(xy_clearance)), jtRound);
+                    if (!intersection_clipped(envelope, obstacle.footprint()).empty())
+                        return {ToolheadCollisionType::GantryGeometry, obstacle_idx, slice_idx};
+                    continue;
+                }
                 for (const Polygon &polygon : slice.polygons)
                     if (swept_bbox_overlaps(polygon, from_xy, to_xy, obstacle,
                                             xy_clearance)) {
