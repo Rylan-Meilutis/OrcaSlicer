@@ -957,6 +957,11 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
     sort_remove_duplicates(firstLayerExtruders);
     const_cast<PrintObject&>(object).object_first_layer_wall_extruders = firstLayerExtruders;
 
+    // A chosen brim filament prints the plate brim on the object's first layer.
+    if (object.selected_brim_filament() > 0 && object.has_brim() && !object.print()->config().belt_printer.value &&
+        !object.layers().empty())
+        this->tools_for_layer(object.layers().front()->print_z).extruders.push_back(object.selected_brim_filament());
+
     // Collect the support extruders.
     for (auto support_layer : object.support_layers()) {
         LayerTools   &layer_tools   = this->tools_for_layer(support_layer->print_z);
@@ -1005,11 +1010,6 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
             layer_tools.wiping_extrusions().is_support_overriddable_and_mark(role, object);
         }
     }
-
-    if (!object.print()->config().belt_printer && object.print()->config().brim_filament.value > 0 &&
-        object.print()->has_brim() && !object.layers().empty())
-        this->tools_for_layer(object.layers().front()->print_z).extruders.push_back(
-            static_cast<unsigned int>(object.print()->config().brim_filament.value));
 
     // Belt brim apron bands own their layers outright: they print below the
     // object's first layer, so no object or support layer claims an extruder there

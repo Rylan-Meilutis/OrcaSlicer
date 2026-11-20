@@ -33,6 +33,8 @@
 #include <utility>
 #include <wx/dataview.h>
 #include <wx/menu.h>
+#include <wx/menuitem.h>
+#include <wx/window.h>
 #include <wx/string.h>
 #include <wx/event.h>
 #include <cstddef>
@@ -49,6 +51,7 @@
 #include "libslic3r/Point.hpp"
 #include <cstdlib>
 #include <boost/log/trivial.hpp>
+#include <boost/format.hpp>
 #include "slic3r/GUI/Tab.hpp"
 #include "ParamsPanel.hpp"
 #include "MsgDialog.hpp"
@@ -123,7 +126,8 @@ std::map<std::string, std::vector<SimpleSettingData>>  SettingsFactory::OBJECT_C
                     {"support_object_xy_distance", "",30}, {"bridge_no_support", "",31},{"max_bridge_length", "",32},{"support_critical_regions_only", "",33},{"support_remove_small_overhang","",34},
                     {"support_object_first_layer_gap","",35}
                     }},
-    { L("Speed"), {{"support_speed", "",12}, {"support_interface_speed", "",13}
+    { L("Speed"), {{"support_speed", "",12}, {"support_interface_speed", "",13},
+                   {"support_volumetric_flow", "",12}, {"support_interface_volumetric_flow", "",13}
                   }}
 };
 
@@ -161,6 +165,7 @@ std::map<std::string, std::vector<SimpleSettingData>> SettingsFactory::PART_CATE
        {"sparse_infill_density", "", 1},
        {"fill_multiline", "", 1},
        {"sparse_infill_pattern", "", 1},
+       {"sparse_infill_strategy", "", 1},
        {"adaptive_infill_mode", "", 1},
        {"adaptive_infill_interior_density", "", 1},
        {"adaptive_infill_gradient", "", 1},
@@ -194,18 +199,26 @@ std::map<std::string, std::vector<SimpleSettingData>> SettingsFactory::PART_CATE
        {"minimum_sparse_infill_area", "", 1}}},
      {L("Speed"),
       {{"outer_wall_speed", "", 1},
+       {"outer_wall_volumetric_flow", "", 1},
        {"inner_wall_speed", "", 2},
+       {"inner_wall_volumetric_flow", "", 2},
        {"sparse_infill_speed", "", 3},
+       {"sparse_infill_volumetric_flow", "", 3},
        {"top_surface_speed", "", 4},
+       {"top_surface_volumetric_flow", "", 4},
        {"internal_solid_infill_speed", "", 5},
+       {"internal_solid_infill_volumetric_flow", "", 5},
        {"enable_overhang_speed", "", 6},
        {"overhang_1_4_speed", "", 7},
        {"overhang_2_4_speed", "", 8},
        {"overhang_3_4_speed", "", 9},
        {"overhang_4_4_speed", "", 10},
        {"bridge_speed", "", 11},
+       {"bridge_volumetric_flow", "", 11},
        {"gap_infill_speed", "", 12},
-       {"internal_bridge_speed", "", 13}}}};
+       {"gap_infill_volumetric_flow", "", 12},
+       {"internal_bridge_speed", "", 13},
+       {"internal_bridge_volumetric_flow", "", 13}}}};
 
 std::vector<std::string> SettingsFactory::get_options(const bool is_part)
 {
@@ -428,6 +441,18 @@ static ObjectDataViewModel* list_model()
 static const Selection& get_selection()
 {
     return plater()->get_current_canvas3D(true)->get_selection();
+}
+
+// Most context menus are built once, so the item's label gets the shortcut's current key each
+// time its menu opens, which keeps it right after the user rebinds the shortcut.
+static void show_shortcut_key(wxWindow* parent, wxMenuItem* item, Shortcut shortcut)
+{
+    // Handlers bound later run first; Skip() lets append_menu_item()'s enable handler run too.
+    parent->Bind(wxEVT_UPDATE_UI, [label = item->GetItemLabel(), shortcut](wxUpdateUIEvent& evt) {
+        const std::string accel = wxGetApp().shortcuts().accelerator(shortcut);
+        evt.SetText(accel.empty() ? label : label + "\t" + from_u8(accel));
+        evt.Skip();
+    }, item->GetId());
 }
 
 //				  category ->		vector 			 ( option	;  label )
@@ -1128,9 +1153,10 @@ void MenuFactory::append_menu_item_export_drc(wxMenu* menu, bool is_mulity_menu)
 
 void MenuFactory::append_menu_item_reload_from_disk(wxMenu* menu)
 {
-    append_menu_item(menu, wxID_ANY, _L("Reload from disk"), _L("Reload the selected parts from disk"),
+    wxMenuItem* item = append_menu_item(menu, wxID_ANY, _L("Reload from disk"), _L("Reload the selected parts from disk"),
         [](wxCommandEvent&) { plater()->reload_from_disk(); }, "", menu,
         []() { return plater()->can_reload_from_disk(); }, m_parent);
+    show_shortcut_key(m_parent, item, Shortcut::ReloadFromDisk);
 }
 
 void MenuFactory::append_menu_item_replace_with_stl(wxMenu *menu)
@@ -2432,14 +2458,14 @@ wxMenu* MenuFactory::assemble_part_menu()
 
 void MenuFactory::append_menu_item_clone(wxMenu* menu)
 {
-    const std::string accel = wxGetApp().shortcuts().accelerator(Shortcut::CloneSelected);
-    append_menu_item(menu, wxID_ANY, _L("Clone") + (accel.empty() ? wxString() : "\t" + from_u8(accel)), "",
+    wxMenuItem* item = append_menu_item(menu, wxID_ANY, _L("Clone"), "",
         [](wxCommandEvent&) {
             plater()->clone_selection();
         }, "", nullptr,
         []() {
             return true;
         }, m_parent);
+    show_shortcut_key(m_parent, item, Shortcut::CloneSelected);
 }
 
 void MenuFactory::append_menu_item_simplify(wxMenu* menu)

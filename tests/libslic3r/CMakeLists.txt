@@ -49,8 +49,9 @@ add_executable(${_TEST_NAME}_tests
     test_thermal_homogenization.cpp
     test_tool_mapping.cpp
     test_cooling_assistant.cpp
-    test_buildvolume.cpp
+    # Mouse ear detection is pure contour geometry; the slicing pipeline stays in fff_print.
     test_brim.cpp
+    test_buildvolume.cpp
     test_calib.cpp
     test_octoprint_spool_cache.cpp
     test_indx_profile.cpp
@@ -99,6 +100,7 @@ add_executable(${_TEST_NAME}_tests
     test_fill_plane_path.cpp
     test_adaptive_infill_field.cpp
     test_geometry.cpp
+    test_measure.cpp
     test_kdtree.cpp
     test_lightning.cpp
     test_imex_arrange.cpp

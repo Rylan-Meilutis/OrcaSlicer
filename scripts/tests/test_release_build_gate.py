@@ -22,6 +22,27 @@ class ReleaseDestinationTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "bash and jq required")
 class ReleaseBuildGateTest(unittest.TestCase):
+    def test_publisher_authorization_uses_original_requestor(self):
+        source = WORKFLOW.read_text()
+        step = source.split("      - name: Restrict to the release publishers\n", 1)[1]
+        step = step.split("\n      - name:", 1)[0]
+        self.assertIn("github.event.workflow_run.actor.login", step)
+        script = step.split("        run: |\n", 1)[1]
+        script = "\n".join(line[10:] for line in script.splitlines())
+        for publishers, requestor, accepted in (
+            ("alice,bob", "bob", True),
+            ("alice, bob", "alice", True),
+            ("alice", "ali", False),
+            ("alice", "mallory", False),
+            ("", "alice", False),
+        ):
+            with self.subTest(publishers=publishers, requestor=requestor):
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env=dict(os.environ, PUBLISHERS=publishers, REQUESTOR=requestor),
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+
     def check_gate(self, *, accepted=False, annotated=False, tag_sha="abc",
                    wait=False, pending=False, **overrides):
         source = WORKFLOW.read_text()

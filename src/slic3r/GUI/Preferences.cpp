@@ -7,6 +7,7 @@
 #include <wx/listbase.h>
 #include <wx/msgdlg.h>
 #include <wx/toplevel.h>
+#include "slic3r/plugin/host/PluginPages.hpp"
 #include "CloudProvider.hpp"
 #include "ColorPickerDialog.hpp"
 #include "OptionsGroup.hpp"
