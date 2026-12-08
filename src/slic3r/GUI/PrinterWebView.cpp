@@ -349,13 +349,13 @@ void PrinterWebView::SendAPIKey()
                                        m_apikey);
     m_browser->RemoveAllUserScripts();
     
-    // RemoveAllUserScripts causes WebView to forget about our script message handler, 
-    // so re-add it here.
-    m_browser->RemoveScriptMessageHandler("wx");
-    // Marked so that CreateWebView()'s deferred add, if it is still queued, skips the duplicate.
-    WebView::MarkScriptMessageHandlerAdded(m_browser);
-    if (!m_browser->AddScriptMessageHandler("wx"))
-        wxLogError("Could not add script message handler");
+    // Clearing scripts removes the alias, not the native handler installed by
+    // CreateWebView. Registering it again also duplicates GTK signal connections.
+#ifdef __WIN32__
+    m_browser->AddUserScript("window.wx = window.chrome.webview;");
+#else
+    m_browser->AddUserScript("window.wx = window.webkit.messageHandlers.wx;");
+#endif
 
 #ifdef __linux__
     // Re-inject the vue-resize/WebKitGTK workaround that RemoveAllUserScripts just cleared.
