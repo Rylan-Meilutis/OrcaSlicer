@@ -165,7 +165,7 @@ jobs:
       - name: Download release artifacts from build run
         if: env.TAG != ''
         run: |
-          # Windows_V* (not Windows_*) keeps the MSIX Store artifact out: it goes to Partner Center, not GitHub releases.
+          # Only the standalone Windows installers belong in the GitHub release.
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir artifacts \
             -p 'OrcaSlicer_Windows_V*' \
             -p 'OrcaSlicer_Mac_universal_*' \

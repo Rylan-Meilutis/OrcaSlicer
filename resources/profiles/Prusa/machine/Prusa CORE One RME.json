@@ -7,6 +7,6 @@
 	"family": "Prusa",
 	"hotend_model": "",
 	"machine_tech": "FFF",
-	"model_id": "Prusa_CORE_One_RME",
+	"model_id": "prusa-prusa-core-one-rme",
 	"nozzle_diameter": "0.4"
 }

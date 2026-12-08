@@ -78,9 +78,11 @@ add_executable(${_TEST_NAME}_tests
     test_gcodereader.cpp
     test_local_extrusion_groups.cpp
     test_toolordering_nozzle_group.cpp
+    test_parallel_for_first_error.cpp
     test_parallel_resolve.cpp
     test_preset_bundle_loading.cpp
     test_preset_collection.cpp
+    test_printer_asset_ref.cpp
     test_preset_setting_id.cpp
     test_preset_diff.cpp
     test_sequential_gantry_geometry.cpp
@@ -90,11 +92,14 @@ add_executable(${_TEST_NAME}_tests
     test_cut_plane_segmentation.cpp
     test_support_paint.cpp
     test_tree_support_arc_shelf.cpp
+    test_profile_library.cpp
     test_publish_settings.cpp
     test_vendor_cache.cpp
     test_preset_options.cpp
     test_edge_grid.cpp
     test_elephant_foot_compensation.cpp
+    test_emboss.cpp
+    test_expolygon.cpp
     test_exclusion_volumes.cpp
     test_fill_corner_smoothing.cpp
     test_filament_mixer.cpp

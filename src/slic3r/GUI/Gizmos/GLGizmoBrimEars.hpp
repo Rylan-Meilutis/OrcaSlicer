@@ -33,6 +33,11 @@ namespace GUI {
 
 enum class SLAGizmoEventType : unsigned char;
 
+// The radius an ear can have, in mm: the panel's slider and field keep to it, and so does a command that sets ears
+// (Ops::set_brim_ears()).
+inline constexpr float BRIM_EAR_RADIUS_MIN = 0.1f;
+inline constexpr float BRIM_EAR_RADIUS_MAX = 100.f;
+
 class GLGizmoBrimEars : public GLGizmoBase
 {
 private:
@@ -100,6 +105,13 @@ public:
     void delete_selected_points();
     bool has_selected_points() const;
     void update_model_object();
+    // For a caller that wrote the object's ears while the gizmo was closed (Ops::set_brim_ears()): the gizmo reloads its
+    // ears only when it opens on another object than the one it last opened on, so without this its next opening on the
+    // same object would show, and write back, the ears it held when it last closed. Also clears the ear selection, so
+    // that the reloaded ears, all unselected, and the selection a click reads agree.
+    void reload_on_next_opening();
+    // The radius a new ear takes: eight first-layer line widths of the edited process, within the radius limits.
+    float get_brim_default_radius() const;
     //ClippingPlane get_sla_clipping_plane() const;
 
     bool is_selection_rectangle_dragging() const override { return m_selection_rectangle.is_dragging(); }
@@ -207,7 +219,6 @@ protected:
     void reset_all_pick();
     bool add_point_to_cache(Vec3f pos, float head_radius, bool selected, Vec3f normal);
     bool paint_point_at(const Vec2d &mouse_position);
-    float get_brim_default_radius() const;
     ExPolygon make_polygon(BrimPoint point, const Geometry::Transformation &trsf);
     void find_single();
     bool unproject_on_bed(const Vec2d &mouse_position, Vec3f &object_position) const;

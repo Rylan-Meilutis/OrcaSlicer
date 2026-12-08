@@ -65,8 +65,7 @@ enum GCodeFlavor : unsigned char {
     gcfNoExtrusion
 };
 
-// How a filament is used across the model. Part of the multi-nozzle grouping data; not yet
-// read by the shipping slicer — the nozzle-centric FilamentGroup engine consumes it.
+// How a filament is used across the model.
 enum FilamentUsageType {
     SupportOnly,
     ModelOnly,
@@ -1190,6 +1189,11 @@ void set_variant_override(ConfigOptionVectorBase &target, const ConfigOptionVect
 // single value, gives every variant of a filament that filament's value; other lengths are left alone.
 void normalize_filament_values_to_variants(DynamicPrintConfig &config);
 
+// Orca: names the filament_extruder_variant column of each filament when filament_self_index numbers one
+// column per filament. A project saved before filament variants has no variant list of its own, so every
+// filament after the first has no column and resolves to filament 1's in get_config_index_base.
+void ensure_filament_variant_columns(DynamicPrintConfig &config, size_t filament_count);
+
 extern std::set<std::string> filament_dev_options;
 
 // Orca: a filament_dev_options option holds several values per filament, and how many is up to the
@@ -1380,10 +1384,16 @@ protected: \
     }
 
 #define PRINT_CONFIG_CLASS_DEFINE(CLASS_NAME, PARAMETER_DEFINITION_SEQ) \
+    PRINT_CONFIG_CLASS_DEFINE_TWO_SEQUENCES(CLASS_NAME, PARAMETER_DEFINITION_SEQ, BOOST_PP_EMPTY())
+
+// Boost.Preprocessor limits each sequence to 256 elements. Splitting long option lists
+// preserves declaration and visitor order without changing the config class hierarchy.
+#define PRINT_CONFIG_CLASS_DEFINE_TWO_SEQUENCES(CLASS_NAME, PARAMETER_DEFINITION_SEQ, EXTRA_SEQ) \
 class CLASS_NAME : public StaticPrintConfig { \
     STATIC_PRINT_CONFIG_CACHE(CLASS_NAME) \
 public: \
     BOOST_PP_SEQ_FOR_EACH(PRINT_CONFIG_CLASS_ELEMENT_DEFINITION, _, PARAMETER_DEFINITION_SEQ) \
+    BOOST_PP_SEQ_FOR_EACH(PRINT_CONFIG_CLASS_ELEMENT_DEFINITION, _, EXTRA_SEQ) \
     template<typename F> void for_each_option_pair(const CLASS_NAME &rhs, F &&f) const { visit_option_pairs(*this, rhs, f); } \
     /* Defined in PrintConfig.cpp. */ \
     bool apply_to(ConfigBase &target) const override; \
@@ -1393,6 +1403,7 @@ private: \
     template<typename Self, typename F> static void visit_option_pairs(Self &self, const CLASS_NAME &rhs, F &&f) \
     { \
         BOOST_PP_SEQ_FOR_EACH(PRINT_CONFIG_CLASS_ELEMENT_VISIT_SELF, _, PARAMETER_DEFINITION_SEQ) \
+        BOOST_PP_SEQ_FOR_EACH(PRINT_CONFIG_CLASS_ELEMENT_VISIT_SELF, _, EXTRA_SEQ) \
     } \
 };
 
@@ -1643,7 +1654,7 @@ PRINT_CONFIG_CLASS_DEFINE(
 )
 
 // This object is mapped to Perl as Slic3r::Config::PrintRegion.
-PRINT_CONFIG_CLASS_DEFINE(
+PRINT_CONFIG_CLASS_DEFINE_TWO_SEQUENCES(
     PrintRegionConfig,
 
     ((ConfigOptionBool, manual_support))
@@ -1652,6 +1663,11 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionInt,                  bottom_shell_layers))
     ((ConfigOptionFloat,                bottom_shell_thickness))
     ((ConfigOptionInt,                  bottom_color_penetration_layers))
+    ((ConfigOptionBool,                 range_spiral_mode))
+    ((ConfigOptionBool,                 range_spiral_mode_smooth))
+    ((ConfigOptionFloatOrPercent,       range_spiral_max_xy_smoothing))
+    ((ConfigOptionFloat,                range_spiral_starting_flow_ratio))
+    ((ConfigOptionFloat,                range_spiral_finishing_flow_ratio))
     ((ConfigOptionFloat,                bridge_angle))
     ((ConfigOptionFloat,                internal_bridge_angle)) // ORCA: Internal bridge angle override
     ((ConfigOptionBool,                 relative_bridge_angle)) // ORCA: Relative bridge angle flag
@@ -1880,7 +1896,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionInt,                  arc_overhang_overhang_speed_layers))
     ((ConfigOptionInt,                  arc_overhang_bridge_speed_layers))
     ((ConfigOptionFloat,                arc_overhang_bridge_distance))
-    ((ConfigOptionFloat,                arc_overhang_min_overhang_distance))
+    ((ConfigOptionFloat,                arc_overhang_min_overhang_distance)),
 
     // Orca: seam slopes
     ((ConfigOptionEnum<SeamScarfType>,  seam_slope_type))
@@ -2736,6 +2752,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE0(
 #undef PRINT_CONFIG_CLASS_ELEMENT_VISIT_SELF
 #undef PRINT_CONFIG_CLASS_COMMON_BODY
 #undef PRINT_CONFIG_CLASS_DEFINE
+#undef PRINT_CONFIG_CLASS_DEFINE_TWO_SEQUENCES
 #undef PRINT_CONFIG_CLASS_DERIVED_CLASS_LIST
 #undef PRINT_CONFIG_CLASS_DERIVED_CLASS_LIST_ITEM
 #undef PRINT_CONFIG_CLASS_DERIVED_DEFINE
@@ -3113,6 +3130,35 @@ void restore_project_filament_roles(DynamicPrintConfig &config);
 void resolve_project_filament_bindings(DynamicPrintConfig &config, int default_slot = 1);
 void remap_project_filament_bindings(DynamicPrintConfig &config, int deleted_slot, int replacement_slot = 0);
 double nozzle_diameter_for_filament(const PrintConfig& config, int filament_id, bool is_bbl_printer);
+// Height-range modifier: layer Z inside [min, max), matching slice_volume band selection.
+inline bool layer_z_in_height_range(double z, const std::pair<coordf_t, coordf_t> &layer_height_range)
+{
+    return z >= layer_height_range.first - EPSILON && z < layer_height_range.second - EPSILON;
+}
+
+// Height-range modifier: true when DynamicPrintConfig enables per-band spiral vase.
+inline bool dynamic_config_range_spiral_mode(const DynamicPrintConfig *cfg)
+{
+    if (cfg == nullptr)
+        return false;
+    const ConfigOptionBool *opt = cfg->option<ConfigOptionBool>("range_spiral_mode");
+    return opt != nullptr && opt->value;
+}
+
+// physical_extruder_map has one entry per LOGICAL extruder -- the index space of
+// nozzle_diameter -- with each value a physical extruder index. It is NOT derivable from
+// printer_extruder_id, which is indexed by variant slot (one entry per extruder+variant pair):
+// an X1 Carbon has one nozzle and printer_extruder_id {1,1}, an H2D two nozzles and {1,1,2,2,2}.
+//
+// The setting belongs to every printer, not only IMEX ones: the single-element default is what
+// any multi-nozzle profile that never sets it (a Snapmaker U1, say) carries, so reading it raw by
+// logical extruder runs past its end. GUI and device-side readers go through this helper (or its
+// PresetBundle overload in PresetBundle.hpp); the non-IMEX G-code paths read the raw value on
+// purpose (see the is_imex gate in PrintApply.cpp).
+//
+// A profile has authored a map only when its length matches nozzle_count; otherwise the identity
+// is returned, the default upstream's printer sync starts from before it applies an authored map.
+ConfigOptionInts effective_physical_extruder_map(const ConfigOptionInts* explicit_pem, int nozzle_count);
 
 } // namespace Slic3r
 

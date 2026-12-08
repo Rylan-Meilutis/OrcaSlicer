@@ -6,6 +6,7 @@ add_executable(${_TEST_NAME}_tests
 	test_adaptive_pressure_advance.cpp
 	test_bridge.cpp
 	test_calib.cpp
+	test_conflict_checker.cpp
 	test_cooling.cpp
     test_pressure_equalizer.cpp
     test_adaptive_pa_processor.cpp

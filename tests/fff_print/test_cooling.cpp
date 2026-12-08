@@ -19,6 +19,7 @@
 #include <cstddef>
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Config.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Model.hpp"
@@ -357,6 +358,22 @@ TEST_CASE("Hull-line mitigation limits abrupt layer-time reductions", "[Cooling]
                Catch::Matchers::WithinAbs(35.f, EPSILON));
     CHECK_THAT(CoolingBuffer::hull_line_target_time(0.f, 20.f, 25.f),
                Catch::Matchers::WithinAbs(20.f, EPSILON));
+}
+
+// A raft prints support interface while the fan is held off, which ignores the interface fan.
+TEST_CASE("Cooling consumes the support interface fan markers while the fan is held off", "[Cooling][Regression]")
+{
+    const std::string gcode = slice({ cube(20) }, {
+        { "layer_height",                        0.2 },
+        { "enable_support",                      true },
+        { "raft_layers",                         3 },
+        { "support_material_interface_fan_speed", 50 },
+        { "cooling",                             true },
+        { "close_fan_the_first_x_layers",        5 },
+    });
+    REQUIRE(gcode.find(GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role) + ExtrusionEntity::role_to_string(erSupportMaterialInterface)) !=
+            std::string::npos);
+    CHECK(gcode.find(";_SUPP_INTERFACE_FAN") == std::string::npos);
 }
 
 TEST_CASE("Arc fitting remains active with overhang fan control", "[Cooling][Regression]")
