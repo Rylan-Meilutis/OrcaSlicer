@@ -1346,6 +1346,7 @@ static std::vector<std::string> s_Preset_print_options{
     "seam_start_on_inner_wall",
     "wall_sequence",
     "is_infill_first",
+    "first_layer_infill_first",
     "sparse_infill_density",
     "fill_multiline",
     "sparse_infill_strategy",

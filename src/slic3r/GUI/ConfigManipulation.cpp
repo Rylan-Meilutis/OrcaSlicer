@@ -960,6 +960,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
         toggle_field(el, have_perimeters, -1, wall_loops_reason);
     toggle_field("seam_start_on_inner_wall", config->opt_int("wall_loops") >= 2);
     toggle_field("wall_sequence", have_perimeters && !have_thicker_inner_walls);
+    toggle_line("first_layer_infill_first", config->opt_bool("is_infill_first"));
     for (auto el : { "inner_wall_speed", "outer_wall_speed", "small_perimeter_speed", "small_perimeter_threshold",
                      "inner_wall_volumetric_flow", "outer_wall_volumetric_flow" })
         toggle_field(el, have_perimeters, variant_index, wall_loops_reason);

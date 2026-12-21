@@ -10821,8 +10821,6 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
             const bool replace_unsupported_perimeters = std::any_of(
                 region.infills.begin(), region.infills.end(),
                 [](const ExtrusionEntity *entity) { return is_arc_fill(entity->role()); });
-            // BBS: for first layer, we always print wall firstly to get better bed adhesive force
-            // This behaviour is same with cura
             // Arc-only finishing passes must not pick up ordinary deferred
             // walls: those still wait for their supporting infill below.
             if (arc_anchor_mask != nullptr && unsupported_loops_only && !replace_unsupported_perimeters)
@@ -10830,8 +10828,8 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
             // Anchors precede arcs regardless of infill-first. The remaining
             // spans follow the configured order, just like ordinary walls.
             const bool arc_anchor_pass = replace_unsupported_perimeters && !unsupported_loops_only;
-            const bool should_print = arc_anchor_pass ? !is_infill_first :
-                (is_first_layer ? !is_infill_first : (m_config.is_infill_first == is_infill_first));
+            const bool walls_first = arc_anchor_pass || (is_first_layer && !m_config.first_layer_infill_first);
+            const bool should_print = walls_first ? !is_infill_first : (m_config.is_infill_first == is_infill_first);
             if (!should_print) continue;
             const std::size_t provenance_begin = gcode.size();
 
