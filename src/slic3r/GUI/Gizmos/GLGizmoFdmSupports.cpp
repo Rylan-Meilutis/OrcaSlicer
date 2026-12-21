@@ -932,12 +932,6 @@ void GLGizmoFdmSupports::update_from_model_object(bool first_update)
     m_volume_timestamps.clear();
 
     int volume_id = -1;
-    std::vector<ColorRGBA> ebt_colors;
-    ebt_colors.push_back(GLVolume::NEUTRAL_COLOR);
-    ebt_colors.push_back(TriangleSelectorGUI::enforcers_color);
-    ebt_colors.push_back(TriangleSelectorGUI::blockers_color);
-    ebt_colors.emplace_back(0.25f, 0.7f, 1.f, 1.f);
-    ebt_colors.emplace_back(1.f, 0.7f, 0.2f, 1.f);
     for (const ModelVolume* mv : mo->volumes) {
         if (! mv->is_model_part())
             continue;
@@ -946,7 +940,7 @@ void GLGizmoFdmSupports::update_from_model_object(bool first_update)
 
         // This mesh does not account for the possible Z up SLA offset.
         const TriangleMesh* mesh = &mv->mesh();
-        m_triangle_selectors.emplace_back(std::make_unique<TriangleSelectorPatch>(*mesh, ebt_colors));
+        m_triangle_selectors.emplace_back(std::make_unique<TriangleSelectorPatch>(*mesh));
         // Reset of TriangleSelector is done inside TriangleSelectorGUI's constructor, so we don't need it to perform it again in deserialize().
         m_triangle_selectors.back()->deserialize(mv->supported_facets.get_data(), false, EnforcerBlockerType::TREE_SUPPORT);
         m_triangle_selectors.back()->request_update_render_data();

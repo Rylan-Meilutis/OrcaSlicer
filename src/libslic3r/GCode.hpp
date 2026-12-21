@@ -245,6 +245,10 @@ struct LayerResult {
     static LayerResult make_nop_layer_result() { return {"", std::numeric_limits<size_t>::max(), false, false, true}; }
 };
 
+// The exclude-object label for one instance, with the characters Klipper cannot parse replaced.
+// GCode::instance_name() caches the result per instance.
+std::string get_instance_name(const PrintObject *object, size_t inst_id);
+
 class GCode {
 
 public:
@@ -704,7 +708,7 @@ protected:
     std::string     extrude_perimeters(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool is_first_layer, bool is_infill_first, bool unsupported_loops_only = false, const ExPolygons *arc_anchor_mask = nullptr);
     std::string     extrude_infill(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool ironing,
                                    ExtrusionRole role_filter = erMixed, bool exclude_bridge_or_arc_fill = false,
-                                   bool enabled_bridge_order_regions_only = false);
+                                   bool enabled_bridge_order_regions_only = false, bool waves = false);
     std::string     extrude_nonplanar_surface(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region,
                                               bool before_current_layer,
                                               std::optional<size_t> feature_course = std::nullopt);

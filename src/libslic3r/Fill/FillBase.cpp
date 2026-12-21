@@ -36,6 +36,7 @@
 #include "libslic3r/BoundingBox.hpp"
 #include "FillConcentric.hpp"
 #include "FillSpiralInset.hpp"
+#include "FillWave.hpp"
 #include "FillHoneycomb.hpp"
 #include "Fill3DHoneycomb.hpp"
 #include "FillGyroid.hpp"
@@ -200,14 +201,18 @@ Fill* Fill::new_from_type(const InfillPattern type)
     switch (type) {
     case ipConcentric:          return new FillConcentric();
     case ipArcOverhang:         return new FillArcOverhang();
+    case ipContourConcentric:   return new FillContourConcentric();
     case ipSpiralInset:    return new FillSpiralInset();
+    case ipWave:
+    case ipWaveZigZag:          return new FillWave();
     case ipHoneycomb:           return new FillHoneycomb();
     case ipLateralHoneycomb:         return new FillLateralHoneycomb();
     case ip3DHoneycomb:         return new Fill3DHoneycomb();
     case ipGyroid:              return new FillGyroid();
     case ipTpmsD:               return new FillTpmsD();//from creality print
     case ipTpmsFK:              return new FillTpmsFK();
-    case ipRectilinear:         return new FillRectilinear();
+    case ipRectilinear:
+    case ipOneWayRectilinear:   return new FillRectilinear();
     case ipAlignedRectilinear:  return new FillAlignedRectilinear();
     case ipCrossHatch:          return new FillCrossHatch();
     case ipMonotonic:           return new FillMonotonic();
@@ -312,6 +317,7 @@ void Fill::fill_surface_extrusion(const Surface* surface, const FillParams& para
         // pattern generator)
         double flow_mm3_per_mm = params.flow.mm3_per_mm();
         double flow_width = params.flow.width();
+        float  flow_height = params.flow.height();
         // Internal flow ignores small spacing adjustments. Arc pitch controls
         // contact, not diameter: converting it back through bridge spacing
         // subtracts BRIDGE_EXTRA_SPACING and reintroduces an air gap.
@@ -319,6 +325,7 @@ void Fill::fill_surface_extrusion(const Surface* surface, const FillParams& para
             Flow new_flow = params.flow.with_spacing(this->spacing);
             flow_mm3_per_mm = new_flow.mm3_per_mm();
             flow_width = new_flow.width();
+            flow_height = new_flow.height();
         }
         if (is_arc_fill(params.extrusion_role) && params.config != nullptr) {
             // Arc width and pitch remain tied to the printable perimeter width.
@@ -342,7 +349,7 @@ void Fill::fill_surface_extrusion(const Surface* surface, const FillParams& para
         // unsupported arch first. The same preservation applies to the flow
         // rate calibration's special toolpath order.
         const bool keep_fill_order =
-            params.fill_order != SurfaceFillOrder::Default ||
+            params.fill_order != SurfaceFillOrder::Default || params.global_fill ||
             is_arc_fill(params.extrusion_role);
         if (is_flow_calib || keep_fill_order) {
             eec->no_sort = true;
@@ -360,7 +367,7 @@ void Fill::fill_surface_extrusion(const Surface* surface, const FillParams& para
             extrusion_entities_append_paths(
                 eec->entities, std::move(polylines),
                 params.extrusion_role,
-                flow_mm3_per_mm, float(flow_width), params.flow.height());
+                flow_mm3_per_mm, float(flow_width), flow_height);
         }
         if (params.config != nullptr)
             for (size_t i = idx; i < eec->entities.size(); ++i)
@@ -825,10 +832,16 @@ static inline double take_ccw_limited(Polyline &pl, const Points &contour, const
 static void take(Polyline &pl1, const Polyline &pl2, const Points &contour, size_t idx_start, size_t idx_end, bool clockwise)
 {
 #ifndef NDEBUG
-	assert(idx_start != idx_end);
     assert(pl1.size() >= 2);
     assert(pl2.size() >= 2);
 #endif /* NDEBUG */
+
+    // Both ends snapped to one contour point (a gyroid crest on the border): join them instead of looping the contour.
+    if (idx_start == idx_end) {
+        assert(pl1.points.back() == contour[idx_start] && pl2.points.front() == contour[idx_start]);
+        pl1.points.insert(pl1.points.end(), pl2.points.begin() + 1, pl2.points.end());
+        return;
+    }
 
 	{
 		// Reserve memory at pl1 for the connecting contour and pl2.
