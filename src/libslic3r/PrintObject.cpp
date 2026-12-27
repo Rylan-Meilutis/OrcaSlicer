@@ -91,6 +91,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include <boost/format.hpp>
 #include <boost/log/trivial.hpp>
 #include <Eigen/Core>
 

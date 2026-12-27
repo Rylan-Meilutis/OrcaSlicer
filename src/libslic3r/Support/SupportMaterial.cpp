@@ -35,6 +35,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <boost/format.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/container/static_vector.hpp>
 

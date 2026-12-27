@@ -58,6 +58,7 @@
 #include <string>
 #include <string_view>
 
+#include <boost/format.hpp>
 #include <boost/log/trivial.hpp>
 
 #include <tbb/parallel_for.h>
