@@ -832,6 +832,21 @@ TEST_CASE("SpoolManager selected spool parser preserves tool slot indices", "[GC
     CHECK(slots[0].vendor == "Prusament");
     CHECK(slots[1].name.empty());
     CHECK(slots[2].name == "Safety PETG");
+    using SpoolManagerMetadata::review_tool;
+    using SpoolManagerMetadata::ToolMatch;
+    CHECK(review_tool(2, {2, 0}, " PETG ", &slots) == ToolMatch::Match);
+    CHECK(review_tool(0, {2, 0}, "pla", &slots) == ToolMatch::Match);
+    CHECK(review_tool(2, {2, 0}, "PLA", &slots) == ToolMatch::Mismatch);
+    CHECK(review_tool(1, {1, 0}, "PLA", &slots) == ToolMatch::Unloaded);
+    CHECK(review_tool(3, {3, 0}, "PLA", &slots) == ToolMatch::Unloaded);
+    CHECK(review_tool(-1, {-1, 0}, "PLA", &slots) == ToolMatch::Unassigned);
+    CHECK(review_tool(2, {2, 2}, "PETG", &slots) == ToolMatch::Duplicate);
+    CHECK(review_tool(2, {2, 2}, "PETG", nullptr) == ToolMatch::Duplicate);
+    CHECK(review_tool(2, {2, 0}, "PETG", nullptr) == ToolMatch::Manual);
+    slots[1].spool_id = "77";
+    CHECK(review_tool(1, {1, 0}, "PLA", &slots) == ToolMatch::UnknownMaterial);
+    slots.clear();
+    CHECK(review_tool(0, {0}, "PLA", &slots) == ToolMatch::Unloaded);
 }
 
 TEST_CASE("SpoolManager selected spool parser rejects an unassigned machine", "[GCodeWriter][SpoolManager]")

@@ -453,7 +453,8 @@ Outcome<int> add_filament_slot()
         return *refusal;
     const PresetBundle& bundle = *wxGetApp().preset_bundle;
     const std::size_t   before = bundle.filament_presets.size();
-    if (before >= MAXIMUM_EXTRUDER_NUMBER)
+    if (before >= MAXIMUM_EXTRUDER_NUMBER || bundle.num_physical_filaments() >= bundle.max_filament_colors() ||
+        (before >= size_t(EnforcerBlockerType::ExtruderMax) && bundle.num_mixed_filaments() > 0))
         return too_many_filaments();
     // A new physical slot goes after the physical ones; mixed filaments move up by one.
     const int slot = int(bundle.num_physical_filaments()) + 1;

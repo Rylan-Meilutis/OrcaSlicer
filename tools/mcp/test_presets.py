@@ -1805,10 +1805,18 @@ class PresetsTest:
                 times(0.48, 5))
         t.equal(f"{s} 2: the tower prints with slot 2", self.object_filaments(), [("SpeedTestStructure.drc", 2)])
 
-        path = self.slice(f"{s} 3", "tool2_max_volumetric.gcode")
-        with open(path, encoding="utf-8", errors="replace") as f:
-            tools = sorted({m.group(0) for line in f if (m := re.match(r"T\d+", line))})
-        t.equal(f"{s} 3: the tools the G-code picks", tools, ["T1"])
+        self.slice(f"{s} 3")
+
+        def model_slots():
+            summary = self.c.call("plate_slice_stats", plate=0)["summary"]
+            return [f["slot"] for f in summary["filaments"] if f["model_g"] > 0]
+
+        t.equal(f"{s} 3: the slice uses only the chosen filament", model_slots(), [2])
+        path = os.path.join(self.folder, "tool2_max_volumetric.gcode")
+        t.refused(f"{s} 3: physical tools must be mapped before export",
+                  lambda: self.c.call("project_export", format="gcode", path=path), code="tool_mapping_required")
+        t.equal(f"{s} 3: no unmapped file", os.path.exists(path), False)
+        t.equal(f"{s} 3: export refusal keeps the slice", model_slots(), [2])
 
         self.run("project_new", **DISCARD)
         self.set("printer", values=tool2_06)
@@ -1824,56 +1832,53 @@ class PresetsTest:
         t.equal(f"{s} 5: spiral mode discarded", self.value("process", "spiral_mode"), "0")
         self.named_selection_is(f"{s} 5: after discard", named("ToolChanger | TC Std | " + ", ".join(["TC PLA"] * 5)))
 
-        # The slots are independent of the tools, so this non-SEMM toolchanger adds and deletes them, and a slot
-        # before a later one asks before the later slots' tool numbers shift.
-        reply = self.run("filament_add")
-        t.equal(f"{s} 5: a slot added beyond the five tools",
-                {k: reply.get(k) for k in ("filament_slot", "filament_slots")},
-                {"filament_slot": 6, "filament_slots": 6})
-        self.named_selection_is(f"{s} 5: six slots", named("ToolChanger | TC Std | " + ", ".join(["TC PLA"] * 6)))
-        reply = self.run("filament_delete", filament_slot=6)
+        # RME supports logical slots up to the printer's physical capacity.
+        t.refused(f"{s} 5: full toolchanger", lambda: self.c.call("filament_add"), code="too_many_filaments")
+        self.named_selection_is(f"{s} 5: five slots", named("ToolChanger | TC Std | " + ", ".join(["TC PLA"] * 5)))
+        reply = self.run("filament_delete", filament_slot=5)
         t.equal(f"{s} 5: the last slot's delete", {k: reply.get(k) for k in ("filament_slot", "filament_slots")},
-                {"filament_slot": 6, "filament_slots": 5})
+                {"filament_slot": 5, "filament_slots": 4})
+        t.equal(f"{s} 5: four physical slots left", slots(self.c), "0,0,0,0")
         t.equal(f"{s} 5: no dialog opened", self.dialogs(), [])
 
         reply = self.run("filament_add")
-        t.equal(f"{s} 6: slot 6 added again", reply.get("filament_slot"), 6)
-        reply = self.c.call("filament_delete", filament_slot=5)
+        t.equal(f"{s} 6: slot 5 restored", reply.get("filament_slot"), 5)
+        reply = self.c.call("filament_delete", filament_slot=4)
         self.warning(f"{s} 6", reply, "shift the tool numbers")
         self.c.call("dialog_answer", button="Cancel")
         self.t.refused(f"{s} 6: the job", lambda: self.c.await_job(reply, timeout=60), code="delete_cancelled")
-        t.equal(f"{s} 6: the cancel leaves six slots", slots(self.c), "0,0,0,0,0,0")
+        t.equal(f"{s} 6: the cancel leaves five slots", slots(self.c), "0,0,0,0,0")
         t.equal(f"{s} 6: no dialog is left open", self.dialogs(), [])
 
-        reply = self.c.call("filament_delete", filament_slot=5, merge_into=6)
+        reply = self.c.call("filament_delete", filament_slot=4, merge_into=5)
         self.warning(f"{s} 7", reply, "shift the tool numbers")
         self.c.call("dialog_answer", button="Cancel")
         self.t.refused(f"{s} 7: the job", lambda: self.c.await_job(reply, timeout=60), code="delete_cancelled")
-        t.equal(f"{s} 7: the cancel leaves six slots", slots(self.c), "0,0,0,0,0,0")
+        t.equal(f"{s} 7: the cancel leaves five slots", slots(self.c), "0,0,0,0,0")
 
         self.refused(f"{s} 8: the merge answered no ahead",
-                     lambda: self.c.call("filament_delete", filament_slot=5, merge_into=6, confirm_shift=False),
+                     lambda: self.c.call("filament_delete", filament_slot=4, merge_into=5, confirm_shift=False),
                      code="shifts_tools")
         t.equal(f"{s} 8: no dialog opened", self.dialogs(), [])
-        reply = self.run("filament_delete", filament_slot=5, merge_into=6, confirm_shift=True)
+        reply = self.run("filament_delete", filament_slot=4, merge_into=5, confirm_shift=True)
         t.equal(f"{s} 8: the merge",
                 {k: reply.get(k) for k in ("filament_slot", "merged_into", "filament_slots")},
-                {"filament_slot": 5, "merged_into": 5, "filament_slots": 5})
+                {"filament_slot": 4, "merged_into": 4, "filament_slots": 4})
         t.equal(f"{s} 8: no dialog opened", self.dialogs(), [])
 
         # A merge that both breaks a mix and shifts the later tools asks the mix's question first: cancelling it
         # reports the merge, not the shift question that never opened.
         reply = self.run("filament_add_mixed", components=[1, 2], ratios=[50, 50])
-        t.equal(f"{s} 9: the mixed slot", reply.get("filament_slot"), 6)
-        t.equal(f"{s} 9: six slots, the last mixed", slots(self.c), "0,0,0,0,0,1")
-        reply = self.c.call("filament_delete", filament_slot=1, merge_into=6)
+        t.equal(f"{s} 9: the mixed slot", reply.get("filament_slot"), 5)
+        t.equal(f"{s} 9: five slots, the last mixed", slots(self.c), "0,0,0,0,1")
+        reply = self.c.call("filament_delete", filament_slot=1, merge_into=5)
         self.warning(f"{s} 9", reply, "uses this physical filament")
         self.c.call("dialog_answer", button="Cancel")
         self.t.refused(f"{s} 9: the job", lambda: self.c.await_job(reply, timeout=60), code="merge_cancelled")
-        t.equal(f"{s} 9: the cancel leaves six slots", slots(self.c), "0,0,0,0,0,1")
+        t.equal(f"{s} 9: the cancel leaves five slots", slots(self.c), "0,0,0,0,1")
         t.equal(f"{s} 9: no dialog is left open", self.dialogs(), [])
 
-        reply = self.c.call("filament_delete", filament_slot=1, merge_into=6)
+        reply = self.c.call("filament_delete", filament_slot=1, merge_into=5)
         self.warning(f"{s} 10", reply, "uses this physical filament")
         self.c.call("dialog_answer", button="OK")
         until(lambda: any("shift the tool numbers" in d.get("message", "")

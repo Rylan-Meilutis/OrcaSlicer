@@ -306,8 +306,8 @@ void register_filament_tools(CommandCatalog& catalog)
                                                 "Add a filament slot, as the + button above the filament list does. It takes the next "
                                                 "colour and the last slot's preset (change them with `filament_set_colour` and "
                                                 "`preset_select` `filament_slot`). It goes after the physical slots: mixed "
-                                                "filaments move up by one, and objects on them follow. The slots are independent "
-                                                "of the printer's extruders, so a toolchanger adds one too. Reply: "
+                                                "filaments move up by one, and objects on them follow. The printer's physical "
+                                                "filament limit applies, including on toolchangers. Reply: "
                                                 "`filament_slot` (the new slot) and `filament_slots` (how many the project "
                                                 "has).",
                                                 object_schema({}), json(), filament_add_command),

@@ -236,6 +236,17 @@ TEST_CASE("Independent tools retain a reduced material palette through deletion 
     bundle.set_num_filaments(tool_count + 1);
     CHECK(bundle.filament_presets.size() == size_t(tool_count));
     CHECK(bundle.get_printer_extruder_count() == tool_count);
+
+    REQUIRE(bundle.append_mixed_filament_slot("#AABBCC"));
+    const size_t mix = size_t(tool_count);
+    REQUIRE(bundle.filament_presets.size() == mix + 1);
+    REQUIRE(bundle.is_mixed_filament(mix));
+    bundle.project_config.option<ConfigOptionStrings>("filament_mixed_components")->values.at(mix) = "1,2";
+    bundle.set_num_filaments(tool_count + 2);
+    REQUIRE(bundle.filament_presets.size() == mix + 1);
+    CHECK(bundle.num_physical_filaments() == mix);
+    CHECK(bundle.is_mixed_filament(mix));
+    CHECK(bundle.project_config.option<ConfigOptionStrings>("filament_mixed_components")->values.at(mix) == "1,2");
 }
 
 TEST_CASE("Loading an independent printer capacity preserves the project palette", "[PresetBundle][ToolMapping]")

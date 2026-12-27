@@ -4743,9 +4743,22 @@ static std::string fixed_filament_slot_color(size_t index)
 
 void PresetBundle::set_num_filaments(unsigned int n, std::string new_color, const ReportedCapabilities *reported)
 {
-    const bool fixed_slots = has_fixed_filament_slots();
-    const size_t limit = max_filament_colors(reported);
-    n = unsigned(fixed_slots ? limit : std::clamp<size_t>(n, 1, limit));
+    // This API resizes the entire palette, including its virtual tail. A physical
+    // tool limit must not drop that tail when a preset is refreshed.
+    const size_t limit = std::min(MAXIMUM_EXTRUDER_NUMBER, max_filament_colors(reported) + num_mixed_filaments());
+    resize_filament_slots(unsigned(has_fixed_filament_slots() ? limit : std::clamp<size_t>(n, 1, limit)), new_color, false);
+}
+
+bool PresetBundle::append_mixed_filament_slot(const std::string &color)
+{
+    if (num_physical_filaments() < 2 || filament_presets.size() >= size_t(EnforcerBlockerType::ExtruderMax))
+        return false;
+    resize_filament_slots(unsigned(filament_presets.size() + 1), color, true);
+    return true;
+}
+
+void PresetBundle::resize_filament_slots(unsigned int n, const std::string &new_color, bool adding_mix)
+{
     unsigned old_filament_count = this->filament_presets.size();
     if (n > old_filament_count && old_filament_count != 0) {
         // Copy the last physical filament: mixed slots sit after the physical ones.
@@ -4785,13 +4798,15 @@ void PresetBundle::set_num_filaments(unsigned int n, std::string new_color, cons
         diameter_map->values.resize(n);
 
     resize_mixed_filament_metadata(project_config, old_slot_count, n);
+    if (adding_mix)
+        project_config.option<ConfigOptionBools>("filament_is_mixed")->values.back() = true;
 
     //BBS set new filament color to new_color
     if (old_slot_count < n) {
         for (size_t i = old_slot_count; i < n; i++) {
             if (!new_color.empty())
                 filament_color->values[i] = new_color;
-            else if (fixed_slots)
+            else if (has_fixed_filament_slots())
                 filament_color->values[i] = fixed_filament_slot_color(i);
             filament_multi_color->values[i] = filament_color->values[i];
             filament_color_type->values[i]  = "1";  // default color type

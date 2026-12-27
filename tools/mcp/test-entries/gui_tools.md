@@ -52,7 +52,7 @@ unsaved edit, `0.20mm Standard @MyKlipper` and one `Generic PLA @System` slot; t
 `OUT/plate_type.3mf` and changed since, its plate type `Cool Plate`, which the app also stores for the printer. The
 next `start()` discards the edit and the project, and the sidebar then stores the printer's default plate type, `High
 Temp Plate`, again. The auto-answer rules for "Uniform scale" and "per-object setting mode". The Generic Marlin Printer
-not installed, when an earlier test had installed it. The print button's mode, `Export G-code file`, which the app
+not installed, when an earlier test had installed it. The print button's mode, `Export G-code`, which the app
 keeps only while Remember last print action is on, and Compare presets' transfer checkbox on, which the app keeps
 until it closes. The recent projects and the last folder opened, naming the projects it saved in its own output
 folder. What the baseline lists the next `start()` resets, and no test reads the rest as it finds it, so the test
@@ -215,9 +215,9 @@ them without it.
 | 8 | `widget_list {target: "dialog"}` | the table's rows are `Cube` twice (the object, then its part) and `Generic-Cylinder` once |
 | 9 | `widget_click {target: {row: "Generic-Cylinder", within: "Object/Part Settings", column: "Wall loops"}}` | `selection()` parts `[[0, 1]]`: a cell's click selects its part, as the table tells the object list; the click's result has `column` `Wall loops`, read from its reply or, when it replies `blocked_by_dialog`, from its job once step 10 has closed the dialog |
 | 10 | `dialog_answer {dialog: {title: "Object/Part Settings"}, button: "close"}` | reply `closed` true; the step 7 job ends without an error; `dialogs()` `[]` |
-| 11 | `widget_click {target: {class: "SideButton", index: 3}}`, the print button's arrow | `widget_list {target: "popup"}` lists the popup and exactly its buttons `Print` and `Export G-code file`, in order |
+| 11 | `widget_click {target: {class: "SideButton", index: 3}}`, the print button's arrow | `widget_list {target: "popup"}` lists the popup and exactly its buttons `Print`, `Export G-code` and `Export geometry`, in order |
 | 12 | `widget_click {target: {class: "SideButton", label: "Print"}}` | reply `clicked` `Print`; `widget_list {target: "popup"}` lists no node; `SIDE` is `Slice plate`, none, `Print`, none: the print button shows the mode picked; `dialogs()` `[]` |
-| 13 | step 11 again, then `widget_click {target: {class: "SideButton", label: "Export G-code file"}}` | the popup as at 11, then no popup node; `SIDE` is `Slice plate`, none, `Export G-code file`, none: each pick changes the button from the other's label, whichever it showed at the start; `dialogs()` `[]` |
+| 13 | step 11 again, then `widget_click {target: {class: "SideButton", label: "Export G-code"}}` | the popup as at 11, then no popup node; `SIDE` is `Slice plate`, none, `Export G-code`, none: each pick changes the button from the other's label, whichever it showed at the start; `dialogs()` `[]` |
 | 14 | `app_state` | `dialogs` `[]`, `closed_menus` `[]` |
 
 **Scenario: Orca's own web dialogs**
@@ -326,9 +326,9 @@ stored state (see **To settle**). The start is checked: the project's `curr_bed_
   checkbox, which `widget_set_value` takes. The two presets' values come from the Custom vendor's profiles:
   `layer_height` 0.2 against 0.12, `bottom_shell_layers` 3 (`fdm_process_common`) against 5 (`0.12mm Fine @MyKlipper`).
 - The print button's popup (dialog rows, steps 11 to 13): a printer of another vendor than Bambu Lab, with
-  `use_printer_agents` off, offers `Print` and `Export G-code file`, and `Export plate sliced file` only when the
+  `use_printer_agents` off, offers `Print`, `Export G-code` and `Export geometry`, and `Export plate sliced file` only when the
   printer takes a G-code 3MF (`use_3mf`), which the Klipper printer does not (`MainFrame::available_print_actions`).
-  The test picks `Print` and then `Export G-code file`, so that each pick changes the label the other left, whatever
+  The test picks `Print` and then `Export G-code`, so that each pick changes the label the other left, whatever
   the button showed first; picking `Print` sends nothing, and the button is disabled until a slice.
 - The plate type is kept per printer (drop-down list, start): every pick, and every plate type the sidebar sets,
   is stored in the app config under the printer (`Plater::priv::on_select_bed_type`, which

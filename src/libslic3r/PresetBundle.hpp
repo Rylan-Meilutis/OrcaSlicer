@@ -458,6 +458,8 @@ public:
     // slots live. A caller adding physical filaments has to add num_mixed_filaments() on top and
     // then move the new slots ahead of the mixed tail, as Sidebar::add_custom_filament does.
     void            set_num_filaments(unsigned int n, std::string new_col = "", const ReportedCapabilities *reported = nullptr);
+    // A virtual mix occupies a paint slot but does not consume another physical tool.
+    bool            append_mixed_filament_slot(const std::string &color);
     size_t          max_filament_colors(const ReportedCapabilities *reported = nullptr) const;
     bool            has_fixed_filament_slots() const;
     bool            uses_logical_filament_slots() const;
@@ -793,6 +795,7 @@ public:
         const std::atomic<bool>* cancel = nullptr, std::vector<std::string>* failed = nullptr);
 
 private:
+    void resize_filament_slots(unsigned int n, const std::string &new_color, bool adding_mix);
     std::optional<MultiNozzleRackSlots> m_synced_multi_nozzle_rack;
 
     // Move the presets and vendor profiles of `others` into this bundle, in one pass

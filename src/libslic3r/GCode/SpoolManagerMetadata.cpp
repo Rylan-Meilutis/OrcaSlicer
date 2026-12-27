@@ -408,20 +408,39 @@ bool parse_spool_inventory(const std::string &response, std::vector<Filament> &i
     }
 }
 
+static std::string normalized(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    value.erase(std::remove_if(value.begin(), value.end(),
+                               [](unsigned char ch) { return std::isspace(ch) != 0; }),
+                value.end());
+    return value;
+}
+
+ToolMatch review_tool(int tool, const std::vector<int> &assignments, const std::string &material,
+                      const std::vector<Filament> *inventory)
+{
+    if (tool < 0)
+        return ToolMatch::Unassigned;
+    if (std::count(assignments.begin(), assignments.end(), tool) > 1)
+        return ToolMatch::Duplicate;
+    if (!inventory)
+        return ToolMatch::Manual;
+    if (size_t(tool) >= inventory->size() || !(*inventory)[tool].loaded())
+        return ToolMatch::Unloaded;
+    const std::string &loaded = (*inventory)[tool].material;
+    if (loaded.empty())
+        return ToolMatch::UnknownMaterial;
+    return normalized(material) == normalized(loaded) ? ToolMatch::Match : ToolMatch::Mismatch;
+}
+
 std::string mapped_profile_name(const Filament &filament,
                                 const std::vector<std::string> &spool_mappings,
                                 const std::vector<std::string> &material_mappings,
                                 const std::string &default_profile)
 {
-    const auto normalized = [](std::string value) {
-        std::transform(value.begin(), value.end(), value.begin(),
-                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-        value.erase(std::remove_if(value.begin(), value.end(),
-                                   [](unsigned char ch) { return std::isspace(ch) != 0; }),
-                    value.end());
-        return value;
-    };
-    const auto lookup = [&normalized](const std::vector<std::string> &mappings,
+    const auto lookup = [](const std::vector<std::string> &mappings,
                                       const std::vector<std::string> &keys) {
         for (const std::string &mapping : mappings) {
             const size_t separator = mapping.find('=');

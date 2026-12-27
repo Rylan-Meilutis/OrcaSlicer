@@ -554,7 +554,7 @@ How the server sees and drives the GUI is in mcp-server.md, GUI automation. What
 | `view_set` | `camera` | iso, top, bottom, front, rear, left, right, default, fit_bed, fit_objects, fit_selection, sketch_normal |
 | `view_set` | `canvas` | 3d, preview, assemble |
 | `view_set` | `projection` | perspective, orthographic, toggle |
-| `view_set` | `view_type` | the Preview legend's color schemes: summary, feature_type, color_print, speed, actual_speed, height, width, volumetric_flow_rate, actual_volumetric_flow_rate, layer_time_linear, layer_time_logarithmic, fan_speed, temperature, pressure_advance, acceleration, jerk, overhang (only for G-code with overhang metadata) |
+| `view_set` | `view_type` | the Preview legend's color schemes: summary, feature_type, color_print, speed, actual_speed, height, width, volumetric_flow_rate, actual_volumetric_flow_rate, layer_time_linear, layer_time_logarithmic, fan_speed, temperature, pressure_advance, acceleration, jerk, thermal_stress, overhang (only for G-code with overhang metadata). Switching schemes resets feature and filament filters; selecting the same scheme keeps them. |
 | `window_open` | `window` | preferences, plugins, action_replay, preset_bundle, keyboard_shortcuts, setup_wizard, network_test, troubleshoot, tip_of_the_day, about |
 | `window_set` | `state` | normal, maximized, minimized |
 | `recording_start` | `target` | main, canvas |

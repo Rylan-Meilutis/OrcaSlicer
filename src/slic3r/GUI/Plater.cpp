@@ -147,6 +147,7 @@
 #include <wx/dcbuffer.h>
 #include <wx/dcgraph.h>
 #include <wx/chartype.h>
+#include <wx/checkbox.h>
 #include <wx/busycursor.h>
 #include <wx/app.h>
 #include <wx/aui/floatpane.h>
@@ -186,7 +187,8 @@
 #include <wx/wrapsizer.h>
 #include <wx/srchctrl.h>
 #include <wx/listbox.h>
-#include <wx/checklst.h>
+#include <wx/control.h>
+#include <wx/defs.h>
 #ifdef _WIN32
 #include <wx/richtooltip.h>
 #include <wx/custombgwin.h>
@@ -313,6 +315,8 @@
 #include "ParamsDialog.hpp"
 #include "ImageDPIFrame.hpp"
 #include "Widgets/Label.hpp"
+#include "Widgets/LabeledCheckBox.hpp"
+#include "Widgets/ComboBox.hpp"
 #include "Widgets/RadioGroup.hpp"
 #include "Widgets/CheckBox.hpp"
 #include "Widgets/Button.hpp"
@@ -589,10 +593,204 @@ void request_plate_mitigations(Plater *plater)
     });
 }
 
+wxString spool_description(const SpoolManagerMetadata::Filament &spool)
+{
+    if (!spool.loaded())
+        return _L("Unloaded");
+    const wxString material = from_u8(spool.material);
+    wxString name = from_u8(spool.name);
+    if (name.empty() && !spool.spool_id.empty())
+        name = format_wxstr(_L("Spool %1%"), from_u8(spool.spool_id));
+    if (name.empty() || name == material)
+        return material;
+    if (material.empty())
+        return name;
+    // TRN: Material type and the name of the loaded spool.
+    return format_wxstr(_L("%1% · %2%"), material, name);
+}
+
+class SyncToolsDialog final : public DPIDialog
+{
+public:
+    SyncToolsDialog(wxWindow *parent, const PresetBundle &bundle, const std::vector<SpoolManagerMetadata::Filament> &slots,
+                    const std::vector<size_t> &loaded_tools, bool single_nozzle, bool sync_colors, bool sync_profiles)
+        : DPIDialog(parent, wxID_ANY, _L("Sync loaded materials"), wxDefaultPosition, wxDefaultSize,
+                    wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+          m_limit(bundle.max_filament_colors()), m_presets(bundle.filament_presets),
+          m_physical(bundle.physical_filament_config_indices())
+    {
+        auto *layout = new wxBoxSizer(wxVERTICAL);
+        auto *heading = new wxStaticText(this, wxID_ANY,
+            !sync_colors ? _L("Sync filament profiles only") :
+            !sync_profiles ? _L("Sync filament colors only") : _L("Sync filament profiles and colors"));
+        heading->SetFont(Label::Head_16);
+        layout->Add(heading, 0, wxTOP | wxLEFT | wxRIGHT, FromDIP(16));
+        auto *help = new wxStaticText(this, wxID_ANY,
+            _L("Checked materials fill the project palette in the order shown. Review the destination numbers before syncing."));
+        help->Wrap(68 * em_unit());
+        layout->Add(help, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
+
+        m_scroll = new wxScrolledWindow(this);
+        auto *grid = new wxFlexGridSizer(3, FromDIP(14), FromDIP(16));
+        grid->AddGrowableCol(1);
+        grid->AddGrowableCol(2);
+        m_all = new LabeledCheckBox(m_scroll, _L("Select all"));
+        grid->Add(m_all, 0, wxALIGN_CENTER_VERTICAL);
+        for (const auto &title : {_L("Loaded material"), _L("Project filament")}) {
+            auto *label = new wxStaticText(m_scroll, wxID_ANY, title);
+            label->SetFont(Label::Head_14);
+            grid->Add(label, 0, wxALIGN_CENTER_VERTICAL);
+        }
+
+        const auto &printer = bundle.printers.get_edited_preset().config;
+        for (size_t tool : loaded_tools) {
+            auto *check = new LabeledCheckBox(m_scroll, single_nozzle
+                ? format_wxstr(_L("Slot %1%"), tool + 1)
+                : format_wxstr(_L("Tool %1% (T%2%)"), tool + 1, tool));
+            check->SetValue(m_rows.size() < (has_mixes() ? m_physical.size() : m_limit));
+            grid->Add(check, 0, wxALIGN_CENTER_VERTICAL);
+            const auto &spool = slots[tool];
+            auto *loaded = new wxBoxSizer(wxVERTICAL);
+            auto *name = make_detail(26);
+            name->SetLabelText(spool_description(spool));
+            name->SetToolTip(spool_description(spool));
+            loaded->Add(name, 0, wxEXPAND);
+            auto *info = make_detail(26);
+            info->SetFont(Label::Body_13);
+            const auto diameter = wxString::Format("%.2f", printer.opt_float("nozzle_diameter", single_nozzle ? 0 : tool));
+            const wxString color = from_u8(spool.color_name.empty() ? spool.color : spool.color_name);
+            info->SetLabelText(color.empty() ? format_wxstr(_L("%1% mm nozzle"), diameter) :
+                format_wxstr(_L("%1% mm nozzle · %2%"), diameter, color));
+            info->SetToolTip(info->GetLabelText());
+            loaded->Add(info, 0, wxEXPAND | wxTOP, FromDIP(3));
+            grid->Add(loaded, 0, wxEXPAND);
+            auto *project = new wxBoxSizer(wxVERTICAL);
+            auto *target = make_detail(23);
+            target->SetFont(Label::Head_14);
+            project->Add(target, 0, wxEXPAND);
+            auto *current = make_detail(23);
+            current->SetFont(Label::Body_13);
+            project->Add(current, 0, wxEXPAND | wxTOP, FromDIP(3));
+            grid->Add(project, 0, wxEXPAND);
+            m_rows.push_back({check, target, current});
+            check->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent &) { review(); });
+        }
+        m_all->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent &) {
+            for (const auto &row : m_rows)
+                row.check->SetValue(m_all->GetValue());
+            review();
+        });
+        m_scroll->SetSizer(grid);
+        layout->Add(m_scroll, 1, wxEXPAND | wxALL, FromDIP(16));
+        m_count = new wxStaticText(this, wxID_ANY, wxEmptyString);
+        m_count->SetFont(Label::Head_14);
+        layout->Add(m_count, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(16));
+        m_notice = new wxStaticText(this, wxID_ANY, wxEmptyString);
+        layout->Add(m_notice, 0, wxEXPAND | wxALL, FromDIP(16));
+        auto *buttons = new DialogButtons(this, {L("Cancel"), L("Sync")}, _L("Sync"));
+        m_accept = buttons->GetLAST();
+        layout->Add(buttons, 0, wxEXPAND);
+        m_accept->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+            if (review())
+                EndModal(wxID_OK);
+        });
+        size_rows();
+        review();
+        SetSizerAndFit(layout);
+        CenterOnParent();
+        wxGetApp().UpdateDlgDarkUI(this);
+    }
+
+    bool selected(size_t index) const { return m_rows[index].check->GetValue(); }
+
+private:
+    struct Row {
+        LabeledCheckBox *check;
+        wxStaticText *target;
+        wxStaticText *current;
+    };
+    const size_t m_limit;
+    const std::vector<std::string> m_presets;
+    const std::vector<size_t> m_physical;
+    bool has_mixes() const { return m_physical.size() != m_presets.size(); }
+    std::vector<Row> m_rows;
+    wxScrolledWindow *m_scroll = nullptr;
+    LabeledCheckBox *m_all = nullptr;
+    wxStaticText *m_count = nullptr;
+    wxStaticText *m_notice = nullptr;
+    Button *m_accept = nullptr;
+
+    wxStaticText *make_detail(int width)
+    {
+        return new wxStaticText(m_scroll, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                wxSize(width * em_unit(), -1), wxST_ELLIPSIZE_END | wxST_NO_AUTORESIZE);
+    }
+
+    bool review()
+    {
+        size_t count = 0;
+        for (const auto &row : m_rows) {
+            const bool checked = row.check->GetValue();
+            wxString detail;
+            if (checked) {
+                const size_t dest = count < m_physical.size() ? m_physical[count] : count;
+                ++count;
+                if (has_mixes() && count > m_physical.size())
+                    row.target->SetLabelText(_L("No physical slot"));
+                else {
+                    row.target->SetLabelText(format_wxstr(_L("Filament %1%"), dest + 1));
+                    detail = dest < m_presets.size()
+                        ? format_wxstr(_L("Current: %1%"), from_u8(m_presets[dest])) : _L("New filament");
+                }
+            } else
+                row.target->SetLabelText(_L("Not imported"));
+            row.current->SetLabelText(detail);
+            row.current->SetToolTip(detail);
+        }
+        m_all->SetValue(count == m_rows.size());
+        m_all->SetHalfChecked(count > 0 && count < m_rows.size());
+        m_count->SetLabelText(format_wxstr(_L("Selected materials: %1% / %2%"), count, m_limit));
+        if (count == 0)
+            m_notice->SetLabelText(_L("Choose at least one material."));
+        else if (count > m_limit)
+            m_notice->SetLabelText(_L("Deselect materials to stay within the printer’s filament limit."));
+        else if (has_mixes())
+            m_notice->SetLabelText(format_wxstr(_L("To keep mixed filaments, match the number of physical slots: %1%."), m_physical.size()));
+        else if (count < m_presets.size())
+            m_notice->SetLabelText(format_wxstr(_L("Filaments above %1% will be removed. Their assignments will use filament 1."), count));
+        else
+            m_notice->SetLabelText(_L("Existing assignments keep their project filament numbers."));
+        m_notice->Wrap(68 * em_unit());
+        const bool valid = count > 0 && count <= m_limit && (!has_mixes() || count == m_physical.size());
+        m_accept->Enable(valid);
+        m_scroll->Layout();
+        Layout();
+        return valid;
+    }
+
+    void size_rows()
+    {
+        const int em = em_unit();
+        m_scroll->SetScrollRate(0, FromDIP(12));
+        m_scroll->SetMinSize(wxSize(70 * em, (4 + 6 * int(std::min(m_rows.size(), size_t(6)))) * em));
+    }
+
+    void on_dpi_changed(const wxRect &) override
+    {
+        m_all->Rescale();
+        for (const auto &row : m_rows)
+            row.check->Rescale();
+        size_rows();
+        GetSizer()->SetSizeHints(this);
+        m_scroll->FitInside();
+        Refresh();
+    }
+};
+
 class ToolMappingDialog final : public DPIDialog
 {
 public:
-    ToolMappingDialog(wxWindow *parent, const PresetBundle &bundle,
+    ToolMappingDialog(wxWindow *parent, const PresetBundle &bundle, const Print &source_print,
                               const std::vector<unsigned int> &used_materials,
                               const DynamicPrintConfig &resolved_roles,
                               const std::vector<SpoolManagerMetadata::Filament> &spools,
@@ -600,46 +798,39 @@ public:
         : DPIDialog(parent, wxID_ANY, _L("Map materials to printer tools"), wxDefaultPosition,
                     wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER)
     {
-        m_materials = used_materials;
+        m_inventory = inventory_error.empty() || !spools.empty() ? &spools : nullptr;
         m_material_count = bundle.filament_presets.size();
         const auto config = bundle.full_config();
         const size_t capacity = bundle.get_printer_extruder_count();
+        const auto &printer = bundle.printers.get_edited_preset().config;
+        for (size_t tool = 0; tool < capacity; ++tool)
+            m_diameters.push_back(printer.opt_float("nozzle_diameter", tool));
         auto *root = new wxBoxSizer(wxVERTICAL);
-        auto *heading = new wxStaticText(this, wxID_ANY, _L("Materials for this plate"));
-        heading->SetFont(Label::Head_14);
-        root->Add(heading, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(12));
         auto *help = new wxStaticText(this, wxID_ANY,
-            _L("Match your project colors to loaded printer tools. Suggestions use material, color and the nozzle selected during sync; you can change any assignment."));
-        help->Wrap(FromDIP(700));
-        root->Add(help, 0, wxEXPAND | wxALL, FromDIP(12));
-        if (inventory_error.empty())
-            root->Add(new wxStaticText(this, wxID_ANY, _L("Loaded materials refreshed from the selected printer.")),
-                      0, wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(12));
-        if (!inventory_error.empty()) {
-            auto *warning = new wxStaticText(this, wxID_ANY,
-                _L("Verify each tool manually.") + "\n" + inventory_error);
-            warning->Wrap(FromDIP(700));
-            root->Add(warning, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(12));
-        }
+            _L("Choose a different tool for each filament. These assignments apply only to this print job."));
+        help->Wrap(72 * em_unit());
+        root->Add(help, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
+        auto *inventory = new wxStaticText(this, wxID_ANY, wxEmptyString);
+        inventory->SetFont(Label::Body_13);
+        inventory->SetLabelText(inventory_error.empty() ?
+            _L("Suggestions use the printer’s loaded materials, colors and nozzle sizes from your printer profile.") : inventory_error);
+        inventory->Wrap(72 * em_unit());
+        root->Add(inventory, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
         auto *scroll = new wxScrolledWindow(this);
-        scroll->SetScrollRate(0, FromDIP(12));
         auto *grid = new wxFlexGridSizer(3, FromDIP(16), FromDIP(12));
         grid->AddGrowableCol(2);
         auto *source_heading = new wxStaticText(scroll, wxID_ANY, _L("Project material"));
         source_heading->SetFont(Label::Head_14);
         grid->Add(source_heading);
         grid->AddSpacer(FromDIP(20));
-        auto *target_heading = new wxStaticText(scroll, wxID_ANY, _L("Loaded printer tool"));
+        auto *target_heading = new wxStaticText(scroll, wxID_ANY, _L("Printer tool"));
         target_heading->SetFont(Label::Head_14);
         grid->Add(target_heading);
         BitmapCache icons;
         std::set<int> taken;
-        std::vector<std::string> materials;
-        std::vector<wxStaticText *> statuses;
         std::vector<std::pair<wxPanel *, wxColour>> swatches;
-        for (size_t i : used_materials) {
+        for (unsigned int i : used_materials) {
             const std::string material = config.opt_string("filament_type", i);
-            materials.push_back(material);
             const wxColour color = spool_colour(config.opt_string("filament_colour", i));
             auto *source = new wxBoxSizer(wxHORIZONTAL);
             auto *swatch = new wxPanel(scroll, wxID_ANY, wxDefaultPosition, wxSize(FromDIP(40), FromDIP(40)));
@@ -655,14 +846,17 @@ public:
             swatch->SetSizer(swatch_layout);
             source->Add(swatch, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(10));
             auto *description = new wxBoxSizer(wxVERTICAL);
-            auto *material_label = new wxStaticText(scroll, wxID_ANY, from_u8(material));
+            const double sliced = source_print.config().nozzle_diameter.get_at(source_print.get_extruder_id(i));
+            auto *material_label = new wxStaticText(scroll, wxID_ANY, wxEmptyString);
+            // TRN: Project material and nozzle diameter used when slicing this plate.
+            material_label->SetLabelText(format_wxstr(_L("%1% · %2% mm"), from_u8(material), wxString::Format("%.2f", sliced)));
             material_label->SetFont(Label::Head_14);
             description->Add(material_label, 0, wxBOTTOM, FromDIP(4));
-            auto *label = new wxStaticText(scroll, wxID_ANY,
-                from_u8(bundle.filament_presets[i]));
+            auto *label = new wxStaticText(scroll, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                           wxSize(23 * em_unit(), -1), wxST_ELLIPSIZE_END | wxST_NO_AUTORESIZE);
             label->SetFont(Label::Body_13);
-            label->SetToolTip(label->GetLabel());
-            label->Wrap(FromDIP(230));
+            label->SetLabelText(from_u8(bundle.filament_presets[i]));
+            label->SetToolTip(from_u8(bundle.filament_presets[i]));
             description->Add(label);
             wxString features;
             for (const auto &key : project_filament_role_keys()) {
@@ -683,7 +877,7 @@ public:
             grid->Add(new wxStaticText(scroll, wxID_ANY, wxString::FromUTF8("→")), 0, wxALIGN_CENTER);
             auto *target = new wxBoxSizer(wxVERTICAL);
             auto *choice = new ComboBox(scroll, wxID_ANY, wxEmptyString, wxDefaultPosition,
-                                       wxSize(FromDIP(330), -1), 0, nullptr, wxCB_READONLY);
+                                       wxDefaultSize, 0, nullptr, wxCB_READONLY);
             choice->SetKeepDropArrow(true);
             choice->SetToolTip(_L("Nozzle diameter is configured in the printer profile. Auto line widths follow the selected nozzle; explicit widths are preserved. Choose a layer height compatible with every nozzle used."));
             int best = -1;
@@ -696,24 +890,18 @@ public:
                 preferred_tool >= 0 && size_t(preferred_tool) < capacity;
             const double selected_diameter = has_selected_nozzle ?
                 bundle.printers.get_edited_preset().config.opt_float("nozzle_diameter", preferred_tool) : 0.;
-            if (has_selected_nozzle)
-                description->Add(new wxStaticText(scroll, wxID_ANY,
-                    format_wxstr(_L("Selected nozzle: %1% mm"), wxString::Format("%.2f", selected_diameter))),
-                    0, wxTOP, FromDIP(4));
             for (size_t tool = 0; tool < capacity; ++tool) {
                 const auto spool = tool < spools.size() ? spools[tool] : SpoolManagerMetadata::Filament{};
                 const wxColour loaded_color = spool_colour(spool.color);
                 const wxBitmap icon = icons.mksolid(FromDIP(18), FromDIP(18), loaded_color.Red(),
                     loaded_color.Green(), loaded_color.Blue(), wxALPHA_OPAQUE, true);
-                choice->Append(format_wxstr("%s %d (T%d), %.2f mm — %s", _L("Tool"), int(tool + 1), int(tool),
-                    bundle.printers.get_edited_preset().config.opt_float("nozzle_diameter", tool),
-                    spool.material.empty() ? _L("Unloaded") :
-                    from_u8(spool.material + " / " + spool.name)), icon);
-                if (taken.count(int(tool)) || ((!spools.empty() || inventory_error.empty()) && spool.name.empty() &&
-                        spool.material.empty() && spool.spool_id.empty()))
+                // TRN: One-based tool number, firmware tool number, nozzle diameter and roll information.
+                choice->Append(format_wxstr(_L("Tool %1% (T%2%) · %3% mm · %4%"), tool + 1, tool,
+                    wxString::Format("%.2f", m_diameters[tool]), m_inventory ? spool_description(spool) : _L("Not reported")), icon);
+                if (taken.count(int(tool)) || (m_inventory && !spool.loaded()))
                     continue;
                 const double score = (normalized_mapping_key(material) == normalized_mapping_key(spool.material) ? 0. : 1.e6) +
-                    (has_selected_nozzle && std::abs(selected_diameter - bundle.printers.get_edited_preset().config.opt_float("nozzle_diameter", tool)) > 0.001 ? 250000. : 0.) +
+                    (has_selected_nozzle && std::abs(selected_diameter - m_diameters[tool]) > 0.001 ? 250000. : 0.) +
                     std::pow(double(color.Red()) - loaded_color.Red(), 2) +
                     std::pow(double(color.Green()) - loaded_color.Green(), 2) +
                     std::pow(double(color.Blue()) - loaded_color.Blue(), 2) + (int(tool) == preferred_tool ? 0. : 0.1);
@@ -724,90 +912,33 @@ public:
             }
             choice->SetSelection(best);
             taken.insert(best);
-            m_choices.push_back(choice);
+            choice->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent &) { update_matches(); });
             target->Add(choice, 0, wxEXPAND);
             auto *status = new wxStaticText(scroll, wxID_ANY, wxEmptyString);
             status->SetFont(Label::Body_13);
-            statuses.push_back(status);
-            target->Add(status, 0, wxTOP, FromDIP(4));
+            m_rows.push_back({i, material, sliced, best, choice, status});
+            target->Add(status, 0, wxEXPAND | wxTOP, FromDIP(4));
             grid->Add(target, 1, wxEXPAND);
         }
-        // Re-evaluate all rows: changing one tool may resolve (or introduce)
-        // a duplicate in another row. Text carries the status, not color alone.
-        const auto update_matches = [this, statuses, materials, spools, inventory_error, scroll]() {
-            for (size_t row = 0; row < m_choices.size(); ++row) {
-                const int tool = m_choices[row]->GetSelection();
-                wxString text;
-                if (tool < 0)
-                    text = _L("Select a loaded tool");
-                else if (std::count_if(m_choices.begin(), m_choices.end(), [tool](const auto *choice) {
-                        return choice->GetSelection() == tool;
-                    }) > 1)
-                    text = _L("Already assigned to another material");
-                else if (!inventory_error.empty())
-                    text = _L("Check the loaded material manually");
-                else if (size_t(tool) >= spools.size() || (spools[tool].name.empty() &&
-                         spools[tool].material.empty() && spools[tool].spool_id.empty()))
-                    text = _L("Unloaded — load filament before printing");
-                else if (spools[tool].material.empty())
-                    text = _L("Material not reported — verify before printing");
-                else if (normalized_mapping_key(materials[row]) != normalized_mapping_key(spools[tool].material))
-                    text = _L("Different material — check compatibility");
-                else
-                    text = _L("Material matches");
-                statuses[row]->SetLabel(text);
-                statuses[row]->Wrap(FromDIP(330));
-            }
-            scroll->Layout();
-            scroll->FitInside();
-        };
-        for (auto *choice : m_choices)
-            choice->Bind(wxEVT_COMBOBOX, [update_matches](wxCommandEvent &) { update_matches(); });
         scroll->SetSizer(grid);
-        // Bound the viewport, not the content: eight tools must scroll rather
-        // than imposing an eight-row minimum height on the whole dialog.
-        scroll->SetMinSize(wxSize(FromDIP(720), FromDIP(40 + 80 * int(std::min(size_t(4), used_materials.size())))));
-        root->Add(scroll, 1, wxEXPAND | wxALL, FromDIP(12));
-        auto *note = new wxStaticText(this, wxID_ANY,
-            _L("Nozzle sizes come from the printer profile. Use separate filament slots for different nozzles, even with the same material, and assign their features in Filament Bindings. G-code is regenerated for the selected tools; project profiles stay unchanged."));
-        note->SetFont(Label::Body_13);
-        note->Wrap(FromDIP(700));
-        root->Add(note, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(12));
-        auto *buttons = new wxBoxSizer(wxHORIZONTAL);
-        auto *cancel = new Button(this, _L("Cancel"));
-        auto *confirm = new Button(this, _L("Continue"));
-        cancel->SetStyle(ButtonStyle::Regular, ButtonType::Choice);
-        confirm->SetStyle(ButtonStyle::Confirm, ButtonType::Choice);
-        buttons->AddStretchSpacer();
-        buttons->Add(cancel, 0, wxRIGHT, FromDIP(8));
-        buttons->Add(confirm);
-        root->Add(buttons, 0, wxEXPAND | wxALL, FromDIP(12));
-        cancel->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { EndModal(wxID_CANCEL); });
-        confirm->Bind(wxEVT_BUTTON, [this, materials, spools, inventory_error](wxCommandEvent &) {
-            std::set<int> assigned;
-            std::vector<int> mapping;
-            for (auto *choice : m_choices)
-                mapping.push_back(choice->GetSelection());
-            for (int tool : mapping)
-                if (tool < 0 || !assigned.insert(tool).second) {
-                    show_error(this, _L("Select a different printer tool for each project material."));
-                    return;
-                }
-            if (!spools.empty() || inventory_error.empty()) {
-                for (int tool : mapping) {
-                    if (size_t(tool) >= spools.size() || (spools[tool].name.empty() &&
-                            spools[tool].material.empty() && spools[tool].spool_id.empty())) {
-                        show_error(this, _L("A selected tool is unloaded. Load a filament before printing."));
-                        return;
-                    }
-                }
-            }
-            bool mismatch = false;
-            for (size_t i = 0; i < mapping.size(); ++i)
-                if (size_t(mapping[i]) < spools.size() && !spools[mapping[i]].material.empty() &&
-                    normalized_mapping_key(materials[i]) != normalized_mapping_key(spools[mapping[i]].material))
-                    mismatch = true;
-            if (mismatch) {
+        m_scroll = scroll;
+        root->Add(scroll, 1, wxEXPAND | wxALL, FromDIP(16));
+        m_summary = new wxStaticText(this, wxID_ANY, wxEmptyString);
+        m_summary->SetFont(Label::Head_14);
+        root->Add(m_summary, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(16));
+        auto *buttons = new DialogButtons(this, {L("Restore suggestions"), L("Cancel"), L("Continue")}, _L("Continue"), 1);
+        m_restore = buttons->GetFIRST();
+        m_confirm = buttons->GetLAST();
+        root->Add(buttons, 0, wxEXPAND);
+        m_restore->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+            for (const auto &row : m_rows)
+                row.choice->SetSelection(row.suggested_tool);
+            update_matches();
+        });
+        m_confirm->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) {
+            if (!update_matches())
+                return;
+            if (m_mismatch) {
                 MessageDialog warning(this,
                     _L("A selected tool reports a different material from its project profile. "
                        "Verify that the loaded filament and printing temperatures are compatible. Continue?"),
@@ -817,9 +948,10 @@ public:
             }
             EndModal(wxID_OK);
         });
+        size_rows();
         update_matches();
         SetSizerAndFit(root);
-        SetSize(wxSize(FromDIP(780), std::min(FromDIP(650), GetSize().y)));
+        CenterOnParent();
         wxGetApp().UpdateDlgDarkUI(this);
         // Filament colors are data; theme conversion must not recolor them.
         for (const auto &[swatch, color] : swatches) {
@@ -829,7 +961,6 @@ public:
                 child->SetForegroundColour((color.Red() * 299 + color.Green() * 587 + color.Blue() * 114 > 128000) ? *wxBLACK : *wxWHITE);
             }
         }
-        CenterOnParent();
     }
 
     std::vector<int> tools() const {
@@ -837,9 +968,9 @@ public:
         // showing them as materials to print or changing their project slots.
         std::vector<int> result(m_material_count, -1);
         std::set<int> assigned;
-        for (size_t row = 0; row < m_choices.size(); ++row) {
-            result[m_materials[row]] = m_choices[row]->GetSelection();
-            assigned.insert(result[m_materials[row]]);
+        for (const auto &row : m_rows) {
+            result[row.material_id] = row.choice->GetSelection();
+            assigned.insert(result[row.material_id]);
         }
         int free_tool = 0;
         for (int &tool : result) {
@@ -851,10 +982,84 @@ public:
         return result;
     }
 private:
-    std::vector<ComboBox *> m_choices;
-    std::vector<unsigned int> m_materials;
+    struct Row {
+        unsigned int material_id;
+        std::string material;
+        double sliced_diameter;
+        int suggested_tool;
+        ComboBox *choice;
+        wxStaticText *status;
+    };
+    std::vector<Row> m_rows;
+    std::vector<double> m_diameters;
+    const std::vector<SpoolManagerMetadata::Filament> *m_inventory = nullptr;
     size_t m_material_count = 0;
-    void on_dpi_changed(const wxRect &rect) override { SetSize(rect); Layout(); }
+    wxScrolledWindow *m_scroll = nullptr;
+    wxStaticText *m_summary = nullptr;
+    Button *m_confirm = nullptr;
+    Button *m_restore = nullptr;
+    bool m_mismatch = false;
+
+    // Recheck both sides of a duplicate after every edit and again at commit.
+    bool update_matches()
+    {
+        using SpoolManagerMetadata::ToolMatch;
+        std::vector<int> assignments;
+        for (const auto &row : m_rows)
+            assignments.push_back(row.choice->GetSelection());
+        size_t valid = 0;
+        bool edited = false;
+        m_mismatch = false;
+        for (const auto &row : m_rows) {
+            const int tool = row.choice->GetSelection();
+            edited |= tool != row.suggested_tool;
+            const ToolMatch match = SpoolManagerMetadata::review_tool(tool, assignments, row.material, m_inventory);
+            wxString text;
+            switch (match) {
+            case ToolMatch::Unassigned:      text = _L("Choose a tool"); break;
+            case ToolMatch::Duplicate:       text = _L("Already assigned to another filament"); break;
+            case ToolMatch::Unloaded:        text = _L("Unloaded — choose a loaded tool"); break;
+            case ToolMatch::Manual:          text = _L("Check the loaded material manually"); break;
+            case ToolMatch::UnknownMaterial: text = _L("Material not reported — verify before printing"); break;
+            case ToolMatch::Mismatch:        text = _L("Different material — check compatibility"); break;
+            case ToolMatch::Match:           text = _L("Material matches"); break;
+            }
+            if (match != ToolMatch::Unassigned && match != ToolMatch::Duplicate && match != ToolMatch::Unloaded) {
+                ++valid;
+                m_mismatch |= match == ToolMatch::Mismatch;
+                if (std::abs(row.sliced_diameter - m_diameters[tool]) > 0.001)
+                    text += "\n" + _L("Different nozzle size — reslicing may be needed.");
+            }
+            row.status->SetLabelText(text);
+            row.status->Wrap(37 * em_unit());
+        }
+        const bool complete = valid != 0 && valid == m_rows.size();
+        m_summary->SetLabelText(format_wxstr(_L("Filaments assigned: %1% / %2%"), valid, m_rows.size()));
+        m_restore->Enable(edited);
+        m_confirm->Enable(complete);
+        m_scroll->Layout();
+        m_scroll->FitInside();
+        return complete;
+    }
+
+    void size_rows()
+    {
+        const int em = em_unit();
+        m_scroll->SetScrollRate(0, FromDIP(12));
+        m_scroll->SetMinSize(wxSize(74 * em, (4 + 9 * int(std::min(size_t(4), m_rows.size()))) * em));
+        for (const auto &row : m_rows)
+            row.choice->SetMinSize(wxSize(38 * em, -1));
+    }
+
+    void on_dpi_changed(const wxRect &) override
+    {
+        for (const auto &row : m_rows)
+            row.choice->Rescale();
+        size_rows();
+        GetSizer()->SetSizeHints(this);
+        m_scroll->FitInside();
+        Refresh();
+    }
 };
 
 // Shared by file export and Print/Send. Called only with the background worker
@@ -896,7 +1101,7 @@ bool prepare_tool_dispatch(wxWindow *parent, const Print &source, const DynamicP
     auto resolved_roles = bundle.full_config(false);
     resolved_roles.apply(plate_config);
     resolve_project_filament_bindings(resolved_roles, project_default_filament(source.model()));
-    ToolMappingDialog dialog(parent, bundle, used_materials, resolved_roles, spools, error);
+    ToolMappingDialog dialog(parent, bundle, source, used_materials, resolved_roles, spools, error);
     if (dialog.ShowModal() != wxID_OK)
         return false;
     try {
@@ -6603,20 +6808,13 @@ static bool create_mixed_filament_from_result(
     size_t new_idx = total;
 
     std::string mixed_color = blend_mixed_color(result.components, result.ratios, color_strs);
-    wxGetApp().preset_bundle->set_num_filaments(total + 1, mixed_color);
+    if (!wxGetApp().preset_bundle->append_mixed_filament_slot(mixed_color))
+        return false;
 
     auto* multi_colour_opt = project_config.option<ConfigOptionStrings>("filament_multi_colour");
     if (multi_colour_opt) {
         while (multi_colour_opt->values.size() <= new_idx) multi_colour_opt->values.push_back("");
         multi_colour_opt->values[new_idx] = mixed_color;
-    }
-
-    // set_num_filaments() above already grows these parallel arrays; the writes are still
-    // size-guarded so a sizing bug degrades into a no-op rather than a heap overwrite.
-    {
-        auto* is_mixed_opt = project_config.option<ConfigOptionBools>("filament_is_mixed");
-        while (is_mixed_opt->values.size() <= new_idx) is_mixed_opt->values.push_back(false);
-        is_mixed_opt->values[new_idx] = true;
     }
 
     {
@@ -7591,9 +7789,15 @@ void Sidebar::add_custom_filament(wxColour new_col, const std::string& preset_na
     auto       *bundle         = wxGetApp().preset_bundle;
     size_t      insert_pos     = bundle->num_physical_filaments();
     size_t      total          = insert_pos + bundle->num_mixed_filaments();
+    if (insert_pos < total && total >= size_t(EnforcerBlockerType::ExtruderMax)) {
+        show_error(this, _L("Adding a filament would move a mixed color beyond the paintable slot limit."), false);
+        return;
+    }
     int         filament_count = (int)(total + 1);
     std::string new_color      = new_col.GetAsString(wxC2S_HTML_SYNTAX).ToStdString();
     bundle->set_num_filaments(filament_count, new_color);
+    if (bundle->filament_presets.size() != total + 1)
+        return;
 
     bool process_changed = false;
     // Maintain physical-first ordering: rotate the new slot from end to insert_pos.
@@ -7624,6 +7828,7 @@ void Sidebar::add_custom_filament(wxColour new_col, const std::string& preset_na
         rotate_strings("filament_colour");
         rotate_strings("filament_multi_colour");
         rotate_strings("filament_colour_type");
+        rotate_strings("filament_diameter_map");
         rotate_ints("filament_map");
         rotate_ints("filament_nozzle_map");
         rotate_ints("filament_volume_map");
@@ -8434,84 +8639,42 @@ void Sidebar::sync_spool_manager_filaments(DynamicPrintConfig *host_config)
     const bool logical_palette = uses_independent_tool_dispatch();
     const bool single_nozzle_palette = printer_config.opt_bool("single_extruder_multi_material");
     const bool select_loaded_materials = logical_palette || single_nozzle_palette;
+    const bool has_mixes = bundle.num_mixed_filaments() > 0;
     std::vector<int> selected_tools;
     if (select_loaded_materials) {
-        wxArrayString choices;
         std::vector<size_t> loaded_tools;
         const size_t available_slots = single_nozzle_palette ? slots.size() :
             std::min(slots.size(), size_t(bundle.get_printer_extruder_count()));
-        for (size_t tool = 0; tool < available_slots; ++tool) {
-            const auto &spool = slots[tool];
-            if (spool.name.empty() && spool.material.empty() && spool.spool_id.empty())
-                continue;
-            loaded_tools.push_back(tool);
-            choices.Add(format_wxstr(single_nozzle_palette ?
-                _L("Slot %1% — %2% mm — %3% — %4%") : _L("Tool %1% — %2% mm — %3% — %4%"), int(tool + 1),
-                from_u8(get_diameter_string(bundle.printers.get_edited_preset().config.opt_float("nozzle_diameter", single_nozzle_palette ? 0 : tool))),
-                from_u8(spool.name.empty() ? spool.vendor + " " + spool.material : spool.name),
-                from_u8(spool.color_name.empty() ? spool.color : spool.color_name)));
-        }
+        for (size_t tool = 0; tool < available_slots; ++tool)
+            if (slots[tool].loaded())
+                loaded_tools.push_back(tool);
         if (loaded_tools.empty()) {
             show_error(this, _L("No loaded filaments were reported. The project palette was not changed."), false);
             return;
         }
-        class SyncToolsDialog final : public DPIDialog {
-        public:
-            using DPIDialog::DPIDialog;
-            void on_dpi_changed(const wxRect &rect) override { SetSize(rect); Layout(); }
-        };
-        SyncToolsDialog dialog(this, wxID_ANY, _L("Sync loaded materials"), wxDefaultPosition, wxDefaultSize,
-                               wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
-        auto *layout = new wxBoxSizer(wxVERTICAL);
-        auto *description = new wxStaticText(&dialog, wxID_ANY,
-            _L("Choose the loaded materials to import. Each checked entry becomes one project filament. Unchecked entries are not imported."));
-        description->Wrap(FromDIP(520));
-        layout->Add(description, 0, wxEXPAND | wxALL, FromDIP(12));
-        auto *tools = new wxCheckListBox(&dialog, wxID_ANY, wxDefaultPosition,
-            wxSize(FromDIP(520), FromDIP(220)), choices);
-        for (unsigned i = 0; i < tools->GetCount(); ++i)
-            tools->Check(i, i < bundle.max_filament_colors());
-        layout->Add(tools, 1, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(12));
-        auto *count = new wxStaticText(&dialog, wxID_ANY, wxEmptyString);
-        layout->Add(count, 0, wxEXPAND | wxALL, FromDIP(12));
-        auto *buttons = new wxBoxSizer(wxHORIZONTAL);
-        auto *cancel = new Button(&dialog, _L("Cancel"));
-        auto *accept = new Button(&dialog, _L("Sync"));
-        cancel->SetStyle(ButtonStyle::Regular, ButtonType::Choice);
-        accept->SetStyle(ButtonStyle::Confirm, ButtonType::Choice);
-        buttons->AddStretchSpacer();
-        buttons->Add(cancel, 0, wxRIGHT, FromDIP(8));
-        buttons->Add(accept);
-        layout->Add(buttons, 0, wxEXPAND | wxALL, FromDIP(12));
-        const auto update_count = [&] {
-            wxArrayInt checked;
-            tools->GetCheckedItems(checked);
-            count->SetLabel(format_wxstr(_L("Selected materials: %1% / %2%"), checked.size(), bundle.max_filament_colors()));
-            accept->Enable(!checked.empty() && checked.size() <= bundle.max_filament_colors());
-        };
-        tools->Bind(wxEVT_CHECKLISTBOX, [&](wxCommandEvent &) { update_count(); });
-        cancel->Bind(wxEVT_BUTTON, [&](wxCommandEvent &) { dialog.EndModal(wxID_CANCEL); });
-        accept->Bind(wxEVT_BUTTON, [&](wxCommandEvent &) { dialog.EndModal(wxID_OK); });
-        update_count();
-        dialog.SetSizerAndFit(layout);
-        wxGetApp().UpdateDlgDarkUI(&dialog);
-        dialog.CenterOnParent();
+        SyncToolsDialog dialog(this, bundle, slots, loaded_tools, single_nozzle_palette, sync_colors, sync_profiles);
         if (dialog.ShowModal() != wxID_OK)
             return;
         std::vector<SpoolManagerMetadata::Filament> selected;
-        for (unsigned i = 0; i < tools->GetCount(); ++i)
-            if (tools->IsChecked(i)) {
+        for (size_t i = 0; i < loaded_tools.size(); ++i)
+            if (dialog.selected(i)) {
                 selected.push_back(slots[loaded_tools[i]]);
                 selected_tools.push_back(int(loaded_tools[i]) + 1);
             }
         slots = std::move(selected);
         if (!wxGetApp().model().objects.empty()) {
             MessageDialog confirm(this,
-                _L("Replace the project filament palette with the loaded printer materials? Existing assignments keep their material numbers; assignments to removed materials will use material 1. Review painted parts and Filament Bindings before printing."),
+                has_mixes ? _L("Update the physical filaments in place? Mixed filaments will use the updated materials. Review painted parts and Filament Bindings before printing.") :
+                    _L("Replace the project filament palette with the loaded printer materials? Existing assignments keep their material numbers; assignments to removed materials will use material 1. Review painted parts and Filament Bindings before printing."),
                 _L("Sync loaded materials"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
             if (confirm.ShowModal() != wxID_YES)
                 return;
         }
+    }
+    // Resizing a mixed palette can orphan painted references to its virtual slots.
+    if (has_mixes && slots.size() != bundle.physical_filament_config_indices().size()) {
+        show_error(this, _L("Match the number of loaded materials to the physical filament slots before syncing a project with mixed filaments."), false);
+        return;
     }
     if (sync_profiles && wxGetApp().app_config != nullptr) {
         auto &app_config = *wxGetApp().app_config;
@@ -8607,7 +8770,7 @@ void Sidebar::sync_spool_manager_filaments(DynamicPrintConfig *host_config)
     const size_t slot_count = select_loaded_materials ? std::min(slots.size(), bundle.max_filament_colors()) :
         fixed_slots ? bundle.max_filament_colors() :
         std::min(std::max(slots.size(), filament_presets.size()), bundle.max_filament_colors());
-    if (select_loaded_materials) {
+    if (select_loaded_materials && !has_mixes) {
         // Use the existing deletion path so painting, roles and custom layer
         // changes are remapped, not merely truncated with the palette arrays.
         while (filament_presets.size() > slot_count) {
@@ -8619,13 +8782,20 @@ void Sidebar::sync_spool_manager_filaments(DynamicPrintConfig *host_config)
             }
         }
     }
-    bundle.set_num_filaments(static_cast<unsigned int>(slot_count));
+    if (!has_mixes)
+        bundle.set_num_filaments(static_cast<unsigned int>(slot_count));
+    const auto physical = bundle.physical_filament_config_indices();
     if (select_loaded_materials) {
         // Keep the chosen nozzle/material pair when compacting non-adjacent
         // tools. Dispatch still refreshes inventory and asks for confirmation.
-        bundle.project_config.set_key_value("filament_map", new ConfigOptionInts(
-            single_nozzle_palette ? std::vector<int>(slot_count, 1) : selected_tools));
-        bundle.project_config.set_key_value("filament_nozzle_map", new ConfigOptionInts(std::vector<int>(slot_count, 0)));
+        auto *tools = bundle.project_config.option<ConfigOptionInts>("filament_map", true);
+        auto *nozzles = bundle.project_config.option<ConfigOptionInts>("filament_nozzle_map", true);
+        tools->values.resize(filament_presets.size(), 1);
+        nozzles->values.resize(filament_presets.size(), 0);
+        for (size_t i = 0; i < std::min(physical.size(), selected_tools.size()); ++i) {
+            tools->values[physical[i]] = single_nozzle_palette ? 1 : selected_tools[i];
+            nozzles->values[physical[i]] = 0;
+        }
         bundle.project_config.set_key_value("filament_map_mode", new ConfigOptionEnum<FilamentMapMode>(fmmManual));
     }
 
@@ -8692,10 +8862,11 @@ void Sidebar::sync_spool_manager_filaments(DynamicPrintConfig *host_config)
     const std::string effective_default_profile = global_mappings_configured ? global_default_profile :
         (default_filament_profile != nullptr ? default_filament_profile->value : std::string());
     size_t assigned_count = 0;
-    const size_t synchronized_slots = std::min(filament_presets.size(), slots.size());
-    for (size_t index = 0; index < synchronized_slots; ++index) {
-        const SpoolManagerMetadata::Filament &spool = slots[index];
-        if (spool.name.empty() && spool.material.empty() && spool.spool_id.empty())
+    const size_t synchronized_slots = std::min(physical.size(), slots.size());
+    for (size_t i = 0; i < synchronized_slots; ++i) {
+        const size_t index = physical[i];
+        const SpoolManagerMetadata::Filament &spool = slots[i];
+        if (!spool.loaded())
             continue;
         ++assigned_count;
 
@@ -8803,20 +8974,19 @@ void Sidebar::sync_spool_manager_filaments(DynamicPrintConfig *host_config)
         combo->update();
     if (!filament_presets.empty())
         wxGetApp().get_tab(Preset::TYPE_FILAMENT)->select_preset(filament_presets.front());
+    if (has_mixes)
+        update_mixed_filament_list();
     bundle.export_selections(*wxGetApp().app_config);
     update_dynamic_filament_list();
     wxGetApp().plater()->update();
 
-    const wxString synchronized_content =
-        sync_mode == smsmColorsOnly ? _L("colors") :
-        sync_mode == smsmProfilesOnly ? _L("profiles") :
-        _L("colors and profiles");
+    const wxString summary =
+        sync_mode == smsmColorsOnly ? _L("OctoPrint filament colors synced: %1%.") :
+        sync_mode == smsmProfilesOnly ? _L("OctoPrint filament profiles synced: %1%.") :
+        _L("OctoPrint filaments synced with colors and profiles: %1%.");
     MessageDialog(
         this,
-        format_wxstr(
-            _L("%1% loaded OctoPrint materials were synchronized (%2%). "
-               "Physical tools are selected when printing or exporting. G-code metadata follows your filament embedding settings."),
-            assigned_count, synchronized_content),
+        format_wxstr(summary, assigned_count),
         _L("OctoPrint filament spools"), wxOK | wxICON_INFORMATION).ShowModal();
 }
 

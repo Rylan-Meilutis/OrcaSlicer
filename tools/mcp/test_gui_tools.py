@@ -711,7 +711,7 @@ class GuiToolsTest:
         # build in Expert mode can, the click replies blocked_by_dialog and its result comes once the dialog closes.
         self.t.equal(f"{s} 9: the reply's column", self.c.await_job(cell, timeout=60).get("column"), "Wall loops")
 
-        popup = ["Print", "Export G-code file"]
+        popup = ["Print", "Export G-code", "Export geometry"]
         self.run("widget_click", target={"class": "SideButton", "index": 3})
         self.t.equal(f"{s} 11: the print button's popup", self.popup(), ("SidePopup", popup))
         reply = self.run("widget_click", target={"class": "SideButton", "label": "Print"})
@@ -723,11 +723,11 @@ class GuiToolsTest:
         self.dialogs_are(f"{s} 12")
         self.run("widget_click", target={"class": "SideButton", "index": 3})
         self.t.equal(f"{s} 13: the print button's popup", self.popup(), ("SidePopup", popup))
-        self.run("widget_click", target={"class": "SideButton", "label": "Export G-code file"})
+        self.run("widget_click", target={"class": "SideButton", "label": "Export G-code"})
         self.idle()
         self.t.equal(f"{s} 13: the popup is gone", self.c.call("widget_list", target="popup").get("nodes"), 0)
         self.t.equal(f"{s} 13: the print button shows the mode picked", self.side(),
-                     ["Slice plate", None, "Export G-code file", None])
+                     ["Slice plate", None, "Export G-code", None])
         self.dialogs_are(f"{s} 13")
         state = self.state()
         self.t.equal(f"{s} 14: no dialog and no menu left unseen", (state["dialogs"], menus_left(state, self.began)), ([], []))

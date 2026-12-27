@@ -20,7 +20,16 @@ struct Filament
     // Inventory namespace reported by provider-neutral backends.  RME uses
     // this to distinguish internal rolls from delegated inventory providers.
     std::string inventory_provider;
+
+    bool loaded() const { return !name.empty() || !material.empty() || !spool_id.empty(); }
 };
+
+enum class ToolMatch { Unassigned, Duplicate, Unloaded, Manual, UnknownMaterial, Mismatch, Match };
+
+// Each assignment is a zero-based physical tool, not a compacted palette index.
+// No inventory source (nullptr) allows manual mapping; a reported empty slot does not.
+ToolMatch review_tool(int tool, const std::vector<int> &assignments, const std::string &material,
+                      const std::vector<Filament> *inventory);
 
 inline void to_json(nlohmann::json &json, const Filament &filament)
 {

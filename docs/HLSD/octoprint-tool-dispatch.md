@@ -47,8 +47,10 @@ by this one-material/one-tool mapping.
 
 The dialog presents project material swatches alongside loaded-tool selectors,
 with live per-row messages for matching materials, incompatible materials,
-unloaded tools and duplicate assignments. These messages do not rely on color
-alone. Filament swatches retain their actual colors in dark mode. The material
+unloaded tools, nozzle-size changes and duplicate assignments. Restoring the
+suggestions resets just this job's selections. The assigned count excludes
+both sides of a duplicate. These messages do not rely on color alone.
+Filament swatches retain their actual colors in dark mode. The material
 list scrolls within a bounded viewport; the confirmation controls stay outside
 the scrolling area.
 
@@ -57,13 +59,18 @@ live or cached inventory read. The upstream mixed-filament add controls are hidd
 for independent-tool OctoPrint dispatch, while existing mixed entries remain
 editable for project compatibility. Sync from machine first presents a checklist
 of loaded tools using their original physical numbers, configured diameters,
-names and colors. The
-checked count determines the palette size (at least one and no more than printer
+names and colors. As the selection changes, each row shows its destination
+filament number and the preset currently occupying it. The active sync mode
+determines whether profiles, colors or both are updated. The checked count
+determines the palette size (at least one and no more than printer
 capacity). Unloaded tools are omitted. Cancelling this selection changes neither
 the project nor saved profile mappings. Sync compacts only the selected materials
 into the logical palette rather than preserving holes for unloaded tools. For
 an existing model it asks before replacing the palette; removed tail entries
 use the existing filament deletion/remapping path and fall back to material 1.
+If the project contains mixed filaments, sync updates only the physical slots
+in place. It requires a matching physical count before saving profile mappings,
+preserves the virtual slots, and refreshes their colors from the new components.
 An empty or failed inventory does not erase the project's palette.
 Printer-settings callbacks, including those invoked while loading a preset,
 do not add or remove project filaments to match nozzle count or color capacity.
