@@ -209,6 +209,8 @@
 #include "libslic3r/GCode/ThumbnailData.hpp"
 #include "libslic3r/GCode/SpoolManagerMetadata.hpp"
 #include "libslic3r/GCode/ToolMapping.hpp"
+#include "libslic3r/GCode/ToolOrdering.hpp"
+#include "libslic3r/Layer.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/SeamCalibration.hpp"
 #include "libslic3r/SLA/SupportPoint.hpp"
@@ -826,6 +828,18 @@ public:
         auto *target_heading = new wxStaticText(scroll, wxID_ANY, _L("Printer tool"));
         target_heading->SetFont(Label::Head_14);
         grid->Add(target_heading);
+        // A default fin binding exists even for a plate with no fins. Use the
+        // same split as tool ordering, including per-object support overrides.
+        std::set<int> bases, interfaces, fins;
+        for (const PrintObject *object : source_print.objects()) {
+            const int fin = object->selected_fin_filament();
+            for (const SupportLayer *layer : object->support_layers()) {
+                const SupportLayerTools tools(layer->support_fills, fin);
+                if (tools.has_support)      bases.insert(object->config().support_filament.value);
+                if (tools.has_interface)    interfaces.insert(object->config().support_interface_filament.value);
+                if (tools.fin_filament > 0) fins.insert(tools.fin_filament);
+            }
+        }
         BitmapCache icons;
         std::set<int> taken;
         std::vector<std::pair<wxPanel *, wxColour>> swatches;
@@ -859,9 +873,20 @@ public:
             label->SetToolTip(from_u8(bundle.filament_presets[i]));
             description->Add(label);
             wxString features;
+            const int slot = int(i + 1);
             for (const auto &key : project_filament_role_keys()) {
-                const auto *role = resolved_roles.option<ConfigOptionInt>(key);
-                if (role != nullptr && role->value == int(i + 1)) {
+                bool assigned;
+                if (key == "support_filament")
+                    assigned = bases.count(slot) != 0;
+                else if (key == "support_interface_filament")
+                    assigned = interfaces.count(slot) != 0;
+                else if (key == "support_fin_filament")
+                    assigned = fins.count(slot) != 0;
+                else {
+                    const auto *role = resolved_roles.option<ConfigOptionInt>(key);
+                    assigned = role != nullptr && role->value == slot;
+                }
+                if (assigned) {
                     if (!features.empty()) features += ", ";
                     features += _(print_config_def.get(key)->label);
                 }
