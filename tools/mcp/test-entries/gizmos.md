@@ -166,7 +166,9 @@ camera at `iso` and fitted to it. Rows 1 to 16 paint it with the painting gizmos
 part texture layers, so that one saved project, row 28, keeps both. Part 0's `painted` is written as `supports e/b`
 (enforcers/blockers), `seam e/b`, `fuzzy n` and `mmu {slot: n}`; `>0` is a count a brush stroke gives, which the app
 computes; `—` is an annotation `painted` does not list. A Fill click fills the face it lands on: the two triangles of
-a cube's face.
+a cube's face. In row 1 the camera looks slightly to the cube's right at 12 px/mm, keeping the front and top
+targets clear of the support-type and fin controls on the right. The test checks the same model-space gestures
+and painted facets, not the panel's pixel dimensions. Row 5 restores the fitted view for the remaining painters.
 
 From row 17 the table gives `painted.texture`, its layers in order, each as `slot name painted`, with `?` for a name
 the scenario does not fix and `>0` for painted facets a stroke gives. A stroke is a drag from a spot through a
@@ -188,11 +190,11 @@ own first copy.
 | # | Step | Painted after | Also checked |
 |---|---|---|---|
 | 0 | start | no `painted` | the cube (100, 100, 10) size [20, 20, 20], one part with 12 triangles; `slots()` "0,0"; `setting(0, "enable_support")` value and effective "1" from `object` (`settings_get` gives a value as the config writes it, a switch as "1" or "0") |
-| 1 | Support Painting (`FdmSupports`) opened, `{imgui_name: "Fill"}` clicked, then `mouse_gesture {at: {object: 0, spot: "front"}}` | supports 2/0 | |
+| 1 | Support Painting (`FdmSupports`) opened, `view_set {look_at: [108, 92, 10], zoom: 12}`, `{imgui_name: "Fill"}` clicked, then `mouse_gesture {at: {object: 0, spot: "front"}}` | supports 2/0 | |
 | 2 | `undo` | no `painted` | |
 | 3 | `redo` | supports 2/0 | |
 | 4 | `Circle` clicked, `Brush size` set to 3, a right-button drag from `{spot: "top"}` to `{point: [5, 5, 10]}` | supports 2/>0 | the right button paints blockers; the front face's enforcers stay, since the stroke keeps 2 mm from the top's edges |
-| 5 | Done | supports 2/>0 | |
+| 5 | Done, then `view_set {camera: "fit_objects"}` | supports 2/>0 | |
 | 6 | Seam opened, a click at `{spot: "front"}` | supports 2/>0, seam >0/0 | the default circle brush |
 | 7 | `undo` | supports 2/>0, seam — | |
 | 8 | `redo`, then Done | supports 2/>0, seam >0/0 | |

@@ -552,6 +552,8 @@ class GizmosTest:
         self.t.equal(f"{s} 0: support on for the object", self.setting(0, "enable_support"),
                      {"value": "1", "effective": "1", "source": "object"})
         self.open(f"{s} 1", "FdmSupports")
+        # Leave room for the support-type and fin controls, as for the texture panel below.
+        self.run("view_set", look_at=[108, 92, 10], zoom=12)
         self.press({"imgui_name": "Fill"})
         self.click({"object": 0, "spot": "front"})
         self.painted(f"{s} 1", {"supports": {"enforcers": 2, "blockers": 0}})
@@ -566,6 +568,7 @@ class GizmosTest:
         supports = {"enforcers": 2, "blockers": POS}
         self.painted(f"{s} 4: the right button paints blockers", {"supports": supports})
         self.close_by(f"{s} 5", "Done")
+        self.run("view_set", camera="fit_objects")
         self.painted(f"{s} 5", {"supports": supports})
         self.open(f"{s} 6", "Seam")
         self.click({"object": 0, "spot": "front"})
