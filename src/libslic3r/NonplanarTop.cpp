@@ -2644,7 +2644,10 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             }
             for (int depth = 1; depth < courses; ++depth) {
                 const auto &support = layers[size_t(p.host - depth - 1)]->lslices;
-                if (!diff_ex(cap, support).empty()) {
+                // The cap and native layers scale and rotate float vertices
+                // in different orders. Ignore rounding slivers on coincident
+                // edges here, without changing the cap or the clearance test.
+                if (!diff_ex(cap, support, ApplySafetyOffset::Yes).empty()) {
                     skip = "the crest has insufficient solid backing";
                     return stats;
                 }

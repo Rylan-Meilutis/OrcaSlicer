@@ -1433,7 +1433,9 @@ TEST_CASE("A swept crest rises gradually from flat material to the model surface
           "[NonplanarTop][Regression][GradedCrown]")
 {
     const auto [angle, count, ramp] = GENERATE(table<double, int, bool>({
-        {0., 3, false}, {37., 3, false}, {-29., 2, false}, {17., 3, true}
+        {0., 3, false}, {37., 3, false}, {-29., 2, false},
+        // Coincident backing edges round differently on x86 and ARM.
+        {17., 3, true}, {-29., 3, true}
     }));
     CAPTURE(angle, count, ramp);
     auto config = curved_config(true);
