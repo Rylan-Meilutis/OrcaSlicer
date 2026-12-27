@@ -54,6 +54,23 @@ jobs:
         echo "date=$(date +'%Y%m%d')" >> $GITHUB_ENV
         echo "git_commit_hash=$git_commit_hash" >> $GITHUB_ENV
       shell: bash
+    # Flatpak and desktop software centers read AppStream, not the bundle name.
+    # Replace only the current upstream release, preserving the older history.
+    - name: Set the RME version and release link in Flatpak metadata
+      if: github.repository == 'Rylan-Meilutis/OrcaSlicer' && github.event_name != 'pull_request'
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ $ver_pure =~ ^[0-9]+\.[0-9]+\.[0-9]+-rme\.[0-9]+$ ]]
+        meta=scripts/flatpak/com.orcaslicer.OrcaSlicer.metainfo.xml
+        release="<release version=\"$ver_pure\" date=\"$(date -u +%F)\" type=\"stable\">"
+        details="<url type=\"details\">https://github.com/$GITHUB_REPOSITORY/releases/tag/v$ver_pure</url>"
+        sed -i "/<releases>/,/<\\/release>/ {
+          s|<release version=.*>|$release|
+          s|<url type=\"details\">.*</url>|$details|
+        }" "$meta"
+        grep -Fq "$release" "$meta"
+        grep -Fq "$details" "$meta"
     - name: Compute the flatpak-builder cache key
       id: fp_cache_key
       run: echo "key=flatpak-builder-${{ matrix.variant.arch }}-${{ hashFiles('deps/**', 'scripts/flatpak/com.orcaslicer.OrcaSlicer.yml', 'scripts/flatpak/make_deps_tar.sh') }}" >> "$GITHUB_OUTPUT"
