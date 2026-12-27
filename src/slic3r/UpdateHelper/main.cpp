@@ -1,3 +1,8 @@
+// This standalone executable links libslic3r's SVG reader but not the
+// GUI's BitmapCache. Supply NanoSVG once, before any indirect inclusion.
+#define NANOSVG_IMPLEMENTATION
+#include "nanosvg/nanosvg.h"
+
 #include <boost/filesystem/operations.hpp>
 #include <ios>
 #include <iterator>
