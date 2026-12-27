@@ -70,6 +70,39 @@ TEST_CASE("Tool change statistics count transitions rather than initial pickup o
     CHECK(statistics.total_filament_changes == 0);
 }
 
+TEST_CASE("Flushing a second nozzle uses its own volume or the shared profile value", "[GCodeProcessor][ToolChanges]")
+{
+    const bool shared = GENERATE(true, false);
+    const bool short_map = GENERATE(true, false);
+    CAPTURE(shared, short_map);
+    FullPrintConfig config;
+    config.gcode_flavor.value = gcfMarlinFirmware;
+    config.filament_diameter.values = {1.75, 1.75, 1.75};
+    config.filament_map.values = {1, 2, 2};
+    if (short_map) {
+        config.master_extruder_id.value = 2;
+        config.filament_map.values.resize(1);
+    }
+    config.nozzle_diameter.values = {0.4, 0.4};
+    config.nozzle_volume.values = {0.5};
+    if (!shared)
+        config.nozzle_volume.values.push_back(1.);
+
+    GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
+    processor.initialize_result_moves();
+    processor.apply_config(config);
+    processor.process_buffer("M83\nT1\nT2\n; FLUSH_START\nG1 E1 F60\n; FLUSH_END\n");
+    processor.finalize(false);
+
+    const auto &flush = processor.get_result().print_statistics.flush_per_filament;
+    const double residue = shared ? 0.5 : 1.;
+    REQUIRE(flush.count(1) == 1);
+    REQUIRE(flush.count(2) == 1);
+    CHECK_THAT(flush.at(1), WithinAbs(residue, 1e-5));
+    CHECK_THAT(flush.at(2), WithinAbs(PI * 1.75 * 1.75 / 4. - residue, 1e-5));
+}
+
 TEST_CASE("The config block's belt angle does not mark G-code as belt G-code", "[GCodeProcessor][belt]")
 {
     // Every printer's config block lists belt_slice_rotation_angle (default 45), belt or not.

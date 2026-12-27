@@ -3282,6 +3282,30 @@ bool GCodeProcessor::check_multi_extruder_gcode_valid(const int                 
     return valid;
 }
 
+static void load_nozzle_volumes(const ConfigOptionFloatsNullable &volumes, std::vector<float> &out)
+{
+    // A profile may specify one shared value even when the tool map selects
+    // multiple nozzles. Keep the same physical-tool indexing as m_remaining_volume.
+    out.resize(MAXIMUM_EXTRUDER_NUMBER);
+    for (size_t i = 0; i < out.size(); ++i) {
+        const double volume = volumes.values.empty() ? 0. : volumes.get_at(i);
+        out[i] = std::isfinite(volume) && volume > 0. ? static_cast<float>(volume) : 0.f;
+    }
+}
+
+static std::vector<int> processor_filament_map(const ConfigOptionInts &map, size_t count, int master)
+{
+    // Use the same zero-based tool for offsets and statistics, including
+    // filaments missing from an older project's map.
+    const auto valid = [](int tool) { return tool > 0 && size_t(tool) <= MAXIMUM_EXTRUDER_NUMBER; };
+    const int fallback = valid(master) ? master - 1 : 0;
+    std::vector<int> tools(std::max(count, map.size()), fallback);
+    for (size_t i = 0; i < map.size(); ++i)
+        if (valid(map.values[i]))
+            tools[i] = map.values[i] - 1;
+    return tools;
+}
+
 void GCodeProcessor::apply_config(const PrintConfig& config)
 {
     m_parser.apply_config(config);
@@ -3315,10 +3339,7 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
         m_preheat_steps = 1;
     m_result.backtrace_enabled = config.ooze_prevention && m_preheat_time > 0 && (m_is_XL_printer || (!m_single_extruder_multi_material && filament_count > 1));
 
-    assert(config.nozzle_volume.size() == config.nozzle_diameter.size());
-    m_nozzle_volume.resize(config.nozzle_volume.size());
-    for (size_t idx = 0; idx < config.nozzle_volume.size(); ++idx)
-        m_nozzle_volume[idx] = config.nozzle_volume.values[idx];
+    load_nozzle_volumes(config.nozzle_volume, m_nozzle_volume);
 
     m_physical_extruder_map = config.physical_extruder_map.values;
     m_is_imex = config.is_imex.value;
@@ -3361,12 +3382,10 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
         m_result.nozzle_type[idx] = NozzleType(config.nozzle_type.values[idx]);
     }
 
-    std::vector<int> filament_map = config.filament_map.values; // 1 based idxs
-    // if filament map has wrong length, set filament to master extruder_id
-    filament_map.resize(filament_count, config.master_extruder_id.value);
+    m_filament_maps = processor_filament_map(config.filament_map, filament_count, config.master_extruder_id.value);
 
     for (size_t i = 0; i < filament_count; ++ i) {
-        m_extruder_offsets[i] = to_3d(config.extruder_offset.get_at(filament_map[i] - 1).cast<float>().eval(), 0.f);
+        m_extruder_offsets[i] = to_3d(config.extruder_offset.get_at(m_filament_maps[i]).cast<float>().eval(), 0.f);
         m_extruder_colors[i]            = static_cast<unsigned char>(i);
         // Orca: pre-heat bookkeeping reads the filament's first per-variant column by design;
         // it feeds estimation-side heat-up modelling only, never the emitted commands.
@@ -3447,12 +3466,6 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
     m_belt_linear  = m_belt_printer ? std::optional<Matrix3d>(BeltTransformPipeline::build_gcode_back_transform(config).linear()) :
                                       std::nullopt;
 
-    auto filament_maps = config.option<ConfigOptionInts>("filament_map");
-    if (filament_maps != nullptr) {
-        m_filament_maps = filament_maps->values;
-        std::transform(m_filament_maps.begin(), m_filament_maps.end(), m_filament_maps.begin(), [](int value) {return value - 1; });
-    }
-
     const ConfigOptionBool* spiral_vase = config.option<ConfigOptionBool>("spiral_mode");
     if (spiral_vase != nullptr) {
         m_detect_layer_based_on_tag = spiral_vase->value;
@@ -3511,11 +3524,8 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
 
     //BBS
     const ConfigOptionFloatsNullable* nozzle_volume = config.option<ConfigOptionFloatsNullable>("nozzle_volume");
-    if (nozzle_volume != nullptr) {
-        m_nozzle_volume.resize(nozzle_volume->size(), 0);
-        for (size_t idx = 0; idx < nozzle_volume->size(); ++idx)
-            m_nozzle_volume[idx] = nozzle_volume->values[idx];
-    }
+    if (nozzle_volume != nullptr)
+        load_nozzle_volumes(*nozzle_volume, m_nozzle_volume);
 
     const ConfigOptionInt *nozzle_HRC = config.option<ConfigOptionInt>("nozzle_hrc");
     if (nozzle_HRC != nullptr) m_result.nozzle_hrc = nozzle_HRC->value;
@@ -3673,10 +3683,9 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
         }
     }
 
-    auto filament_maps = config.option<ConfigOptionInts>("filament_map");
-    if (filament_maps != nullptr) {
-        m_filament_maps = filament_maps->values;
-        std::transform(m_filament_maps.begin(), m_filament_maps.end(), m_filament_maps.begin(), [](int value) {return value - 1; });
+    if (const auto *filament_maps = config.option<ConfigOptionInts>("filament_map")) {
+        const auto *master = config.option<ConfigOptionInt>("master_extruder_id");
+        m_filament_maps = processor_filament_map(*filament_maps, m_result.filaments_count, master ? master->value : 1);
     }
 
     //BBS
