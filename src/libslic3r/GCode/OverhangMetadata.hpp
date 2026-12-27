@@ -7,7 +7,7 @@ namespace Slic3r {
 // Exposed fills use the material printed below them. Walls use the slice contour instead.
 inline bool overhang_uses_printed_footprint(ExtrusionRole role)
 {
-    return role == erTopSolidInfill || role == erBottomSurface || role == erBridgeInfill;
+    return role == erTopSolidInfill || role == erZContouredTop || role == erBottomSurface || role == erBridgeInfill;
 }
 
 // Orca: The largest overhang percentage the metadata carries. Walls report how far their bead's outer edge reaches past

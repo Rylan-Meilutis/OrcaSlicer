@@ -679,7 +679,7 @@ public:
     }
     // ORCA: select a view type in the preview combo box and apply it
     void select_view_type(libvgcode::EViewType type);
-    // What picking a view type in the legend's combo box does: it also shows every feature type again and
+    // Picking a different view in the legend restores hidden features and filaments. Every pick
     // is remembered for the "Last used" preview default. Only for the combo's types, and only once
     // toolpaths were loaded, since it refits the moves slider to them.
     void pick_view_type(libvgcode::EViewType type);

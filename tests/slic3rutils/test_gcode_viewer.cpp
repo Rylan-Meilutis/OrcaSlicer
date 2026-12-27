@@ -35,8 +35,7 @@ TEST_CASE("Overhang preview selection round trips through saved preferences", "[
 }
 
 // The menu offers the Overhang view only for G-code with overhang metadata. Without it, the fallback the preview
-// applies to a saved or selected view turns Overhang into Line Type and keeps every other view. Applying that view to
-// the renderer, which keeps the line types the user hid, needs an OpenGL context and is not tested here.
+// applies to a saved or selected view turns Overhang into Line Type and keeps every other view.
 TEST_CASE("The view menu offers the Overhang view only with overhang metadata and falls back to Line Type without it",
           "[GCodeViewer][Overhang][Regression]")
 {
@@ -66,7 +65,7 @@ TEST_CASE("Overhang angles convert walls continuously and saturate bridges", "[G
         float               expected_degree;
     };
     constexpr float degrees = 57.29577951308232f;
-    const std::array<Case, 8> cases{{
+    const std::array<Case, 13> cases{{
         {"fully unsupported bridge without dimensions", EGCodeExtrusionRole::BridgeInfill, 100.0f, 0.0f, 90.0f},
         {"bridge above a full bead", EGCodeExtrusionRole::BridgeInfill, 120.0f, 2.0f, 90.0f},
         {"fully supported", EGCodeExtrusionRole::ExternalPerimeter, 0.0f, 2.0f, 0.0f},
@@ -74,6 +73,11 @@ TEST_CASE("Overhang angles convert walls continuously and saturate bridges", "[G
         {"wall without dimensions", EGCodeExtrusionRole::ExternalPerimeter, 50.0f, 0.0f, 0.0f},
         {"wall at a full bead", EGCodeExtrusionRole::ExternalPerimeter, 100.0f, 2.0f, std::atan(2.0f) * degrees},
         {"wall past a full bead", EGCodeExtrusionRole::OverhangPerimeter, 150.0f, 2.0f, std::atan(3.0f) * degrees},
+        {"scarf seam", EGCodeExtrusionRole::ScarfSeam, 150.0f, 2.0f, std::atan(3.0f) * degrees},
+        {"staggered wall", EGCodeExtrusionRole::StaggeredPerimeter, 150.0f, 2.0f, std::atan(3.0f) * degrees},
+        {"smooth wall", EGCodeExtrusionRole::SmoothOuterWall, 150.0f, 2.0f, std::atan(3.0f) * degrees},
+        {"interlocking wall", EGCodeExtrusionRole::NonplanarInterlockingWall, 150.0f, 2.0f, std::atan(3.0f) * degrees},
+        {"contoured top at a full bead", EGCodeExtrusionRole::ZContouredTop, 100.0f, 2.0f, 90.0f},
         {"wall at the cap", EGCodeExtrusionRole::Perimeter, libvgcode::PathVertex::MAX_OVERHANG_PERCENTAGE, 2.0f,
          90.0f},
     }};
@@ -460,6 +464,49 @@ TEST_CASE("A line overhang profile becomes one preview piece per run", "[GCodeVi
         moves_time += move.time[0];
     REQUIRE(moves_time > 0.0);
     CHECK_THAT(preview_time, WithinRel(moves_time, 1e-5));
+}
+
+TEST_CASE("Overhang splits and speed vertices keep the thermal sample of their physical move",
+          "[GCodeViewer][Libvgcode][Overhang][Regression]")
+{
+    Slic3r::GCodeProcessorResult result;
+    result.reset();
+    result.has_overhang_metadata = true;
+    result.moves.resize(5);
+    for (size_t i = 1; i < result.moves.size(); ++i) {
+        auto &move = result.moves[i];
+        move.type = Slic3r::EMoveType::Extrude;
+        move.extrusion_role = Slic3r::erPerimeter;
+        move.position.x() = 2.0f * float(i);
+        move.gcode_id = i <= 2 ? 10 : 11;
+    }
+    // The first line has a speed vertex at X2, and the profile splits it again at X1 and X3.
+    result.moves[1].internal_only = true;
+    result.moves[1].overhang_profile_id = result.moves[2].overhang_profile_id = 1;
+    result.overhang_line_profiles.push_back({result.moves[0].position, result.moves[2].position,
+                                              {{1, 0.0f}, {3, 50.0f}, {4, 100.0f}}});
+    // The second line is an arc: its two chords have separate samples despite sharing a G-code id.
+    result.thermal_stress_mpa = {-1.0f, -1.0f, 2.5f, 3.5f, 4.5f};
+    const auto vertices = preview_vertices(result);
+    size_t pieces = 0;
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        const auto &vertex = vertices[i];
+        if (vertex.gcode_id != 10)
+            continue;
+        if (i > 0 && vertex.position != vertices[i - 1].position)
+            ++pieces;
+        CHECK(vertex.source_move_id == 2);
+        CHECK_THAT(vertex.thermal_stress_mpa, Catch::Matchers::WithinAbs(2.5, 1e-6));
+    }
+    CHECK(pieces == 4);
+    REQUIRE(vertices.size() >= 2);
+    const auto &first_chord = vertices[vertices.size() - 2];
+    const auto &last_chord = vertices.back();
+    CHECK(first_chord.gcode_id == last_chord.gcode_id);
+    CHECK(first_chord.source_move_id == 3);
+    CHECK(last_chord.source_move_id == 4);
+    CHECK_THAT(first_chord.thermal_stress_mpa, Catch::Matchers::WithinAbs(3.5, 1e-6));
+    CHECK_THAT(last_chord.thermal_stress_mpa, Catch::Matchers::WithinAbs(4.5, 1e-6));
 }
 
 // Lines the G-code does not measure, such as supports, reach the preview without a value, which the Overhang view

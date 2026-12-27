@@ -1754,7 +1754,15 @@ TEST_CASE("Line overhang profiles color local spans while preserving processor m
     double covered_length = 0.0;
     double unsupported_length = 0.0;
     std::array<double, 2> preview_time{};
-    result.for_each_preview_move([&](const auto &prev, const auto &curr, bool) {
+    size_t previous_index = 0;
+    bool split = false;
+    result.for_each_indexed_preview_move([&](const auto &prev, const auto &curr, bool first, size_t index) {
+        REQUIRE(index < original.size());
+        CHECK(first == (previous_index == 0));
+        CHECK((index == previous_index || index == previous_index + 1));
+        CHECK(curr.gcode_id == result.moves[index].gcode_id);
+        split |= index == previous_index;
+        previous_index = index;
         for (size_t i = 0; i < preview_time.size(); ++i)
             preview_time[i] += curr.time[i];
         if (curr.type != EMoveType::Extrude)
@@ -1768,6 +1776,8 @@ TEST_CASE("Line overhang profiles color local spans while preserving processor m
             unsupported_length += length;
     });
     const double length = Vec3d(8.0, 4.0, 0.4).norm();
+    CHECK(split);
+    CHECK(previous_index == original.size() - 1);
     CHECK_THAT(covered_length, Catch::Matchers::WithinAbs(length, 1e-5));
     CHECK_THAT(unsupported_length, Catch::Matchers::WithinAbs(length / 4.0, 1e-5));
     for (size_t i = 0; i < preview_time.size(); ++i) {
@@ -2168,16 +2178,29 @@ TEST_CASE("Only walls, top and bottom surfaces and external bridges consume over
         ExtrusionRole role;
         float expected_percentage;
     };
-    const std::array<Case, 19> cases{{
+    const std::array<Case, erCount> cases{{
         {erPerimeter, 42.0f},
         {erOverhangPerimeter, 42.0f},
         {erExternalPerimeter, 42.0f},
+        {erStaggeredPerimeter, 42.0f},
+        {erSmoothOuterWall, 42.0f},
+        {erNonplanarInterlockingWall, 42.0f},
+        {erScarfSeam, 42.0f},
         {erBridgeInfill, 42.0f},
+        {erArcOverhang, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
+        {erArcBridge, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
         {erInternalBridgeInfill, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
         {erInternalInfill, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
         {erSolidInfill, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
         {erTopSolidInfill, 42.0f},
+        {erZContouredTop, 42.0f},
         {erBottomSurface, 42.0f},
+        {erNonplanarSurface, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
+        {erNonplanarSupport, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
+        {erNonplanarInfill, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
+        {erShrinkageCompensation, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
+        {erLSeam, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
+        {erMixed, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
         {erGapFill, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
         {erIroning, GCodeProcessor::NO_OVERHANG_PERCENTAGE},
         {erSupportMaterial, GCodeProcessor::NO_OVERHANG_PERCENTAGE},

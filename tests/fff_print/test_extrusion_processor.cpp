@@ -78,7 +78,9 @@ TEST_CASE("Shrinkage slowdown confines corner changes to the configured distance
     CHECK_THAT(points[1].speed, Catch::Matchers::WithinAbs(70., 1e-5));
     CHECK_THAT(points[2].speed, Catch::Matchers::WithinAbs(70., 1e-5));
     CHECK_THAT(points[3].speed, Catch::Matchers::WithinAbs(100., 1e-5));
-    CHECK_THAT(points[1].overlap, Catch::Matchers::WithinAbs(0.83, 1e-5));
+    // At a 10% overhang threshold the fan must still change at the corner, not 3 mm before it.
+    CHECK_THAT(points[1].overlap, Catch::Matchers::WithinAbs(1., 1e-5));
+    CHECK_THAT(points[3].overlap, Catch::Matchers::WithinAbs(0.8, 1e-5));
 }
 
 TEST_CASE("Shrinkage slowdown recognizes tessellated straight runs and preserves slower limits", "[ExtrusionProcessor][ShrinkageSlowdown]")

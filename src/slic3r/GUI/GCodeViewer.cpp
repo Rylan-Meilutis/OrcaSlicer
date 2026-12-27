@@ -2038,9 +2038,8 @@ void GCodeViewer::update_by_mode(ConfigOptionMode mode)
         view_type_items_str.push_back(get_view_type_string(view_type_items[i]));
     }
 
-    // Orca: Restore the previous selection by type. An overhang view active for the preceding G-code falls back to
-    // Line Type when the new G-code has no metadata, keeping the roles the user hid, as the default view does: only the
-    // user's own pick of a view in the combo box shows them all again.
+    // Keep filters in the same view. Falling back to Line Type when the new
+    // G-code lacks overhang metadata resets them like any other view change.
     const libvgcode::EViewType shown_view_type = available_view_type(selected_view_type, m_has_overhang_metadata);
     const auto selected_it = std::find(view_type_items.begin(), view_type_items.end(), shown_view_type);
     m_view_type_sel = selected_it != view_type_items.end() ?

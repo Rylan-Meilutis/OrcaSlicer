@@ -1526,7 +1526,7 @@ std::string CoolingBuffer::apply_layer_cooldown(
                     [](const auto &request) { return request.first != CoolingLine::TYPE_FORCE_RESUME_FAN && request.second; });
             const int aux = feature && !m_belt_band_active ? feature_aux : normal_aux;
             if (aux != m_additional_fan_speed && m_config.auxiliary_fan.value) {
-                new_gcode += GCodeWriter::set_additional_fan(aux);
+                new_gcode += GCodeWriter::set_additional_fan(aux, m_config.sync_auxiliary_fan_to_second_fan.value);
                 m_additional_fan_speed = aux;
             }
             const auto set_fan = [&](int speed) {

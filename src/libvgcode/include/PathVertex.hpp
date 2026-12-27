@@ -129,8 +129,11 @@ struct PathVertex
     // unsupported one is a bridge and reads 90 degrees as well.
     float overhang_degree() const
     {
+        // Scarf seams and the specialized wall previews retain their underlying wall's contour measurement.
         const bool wall = role == EGCodeExtrusionRole::Perimeter || role == EGCodeExtrusionRole::ExternalPerimeter ||
-            role == EGCodeExtrusionRole::OverhangPerimeter;
+            role == EGCodeExtrusionRole::OverhangPerimeter || role == EGCodeExtrusionRole::ScarfSeam ||
+            role == EGCodeExtrusionRole::StaggeredPerimeter || role == EGCodeExtrusionRole::SmoothOuterWall ||
+            role == EGCodeExtrusionRole::NonplanarInterlockingWall;
         const float saturation = wall ? MAX_OVERHANG_PERCENTAGE : 100.0f;
         const float percentage = std::clamp(overhang_percentage, 0.0f, saturation);
         if (percentage >= saturation)

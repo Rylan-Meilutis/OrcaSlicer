@@ -631,9 +631,10 @@ inline bool apply_shrinkage_slowdown(std::vector<ProcessedPoint> &points, double
         std::sort(cuts.begin(), cuts.end());
         for (size_t j = 0; j + 1 < cuts.size(); ++j) {
             const double t = (cuts[j] - begin) / (end - begin);
+            // Overlap describes the whole outgoing segment. A speed-only cut must not
+            // move a fan transition by blending in the following segment's overlap.
             ProcessedPoint point = points[i];
             point.p = (points[i].p.cast<double>() + t * (points[i + 1].p - points[i].p).cast<double>()).cast<coord_t>();
-            point.overlap = float(Slic3r::lerp(double(points[i].overlap), double(points[i + 1].overlap), t));
             const double middle = (cuts[j] + cuts[j + 1]) * 0.5;
             while (range_index < merged.size() && merged[range_index].second <= middle)
                 ++range_index;

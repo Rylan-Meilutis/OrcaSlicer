@@ -565,9 +565,9 @@ class SlicePreviewTest:
         self.run("view_set", view_type="feature_type", legend={"travel": False})
         vw = self.c.call("plate_slice_stats", include=["view"]).get("view") or {}
         legend = vw.get("legend", {})
-        self.t.equal(f"{s} 5: Line Type shows every feature type", (legend.get("features", {}).get("Sparse infill"),
+        self.t.equal(f"{s} 5: the same view keeps its filter", (legend.get("features", {}).get("Sparse infill"),
                                                                      legend.get("options", {}).get("travel")),
-                     (True, False))
+                     (False, False))
         self.t.check(f"{s} 5: the speed range's top is below the travel speed",
                      (vw.get("ranges", {}).get("speed") or [0, TRAVEL_SPEED])[1] < TRAVEL_SPEED,
                      vw.get("ranges", {}).get("speed"))
@@ -736,7 +736,7 @@ class SlicePreviewTest:
         self.t.equal(f"{s} 3: a click on its row hides Sparse infill", self.legend().get("Sparse infill"), False)
         self.run("view_set", view_type="speed")
         self.t.equal(f"{s} 4: the pick is kept", self.conf("preview_last_view_type", "speed"), "speed")
-        self.t.equal(f"{s} 4: another view type keeps it hidden", self.legend().get("Sparse infill"), False)
+        self.t.equal(f"{s} 4: changing views restores hidden features", self.legend().get("Sparse infill"), True)
         self.layers_shown(f"{s} 4", 1, 100, view_type="speed")
         self.run("view_set", view_type="feature_type")
         self.t.equal(f"{s} 5: Line Type shows it again", self.legend().get("Sparse infill"), True)

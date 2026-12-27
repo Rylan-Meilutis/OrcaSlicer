@@ -520,15 +520,14 @@ static void convert_contoured_path_to_vertices(const Slic3r::ExtrusionPath& extr
             float(unscale_(point.y() + shift.y())),
             float(print_z + unscale_(point.z()))));
     };
-#if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
-    libvgcode::PathVertex vertex = { position(extrusion_path.polyline.points.front()), extrusion_path.height,
-        extrusion_path.width, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, extrusion_role, EMoveType::Noop, 0,
-        static_cast<uint32_t>(layer_id), static_cast<uint8_t>(extruder_id), static_cast<uint8_t>(color_id), { 0.0f, 0.0f } };
-#else
-    libvgcode::PathVertex vertex = { position(extrusion_path.polyline.points.front()), extrusion_path.height,
-        extrusion_path.width, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, extrusion_role, EMoveType::Noop, 0,
-        static_cast<uint32_t>(layer_id), static_cast<uint8_t>(extruder_id), static_cast<uint8_t>(color_id), { 0.0f, 0.0f } };
-#endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
+    PathVertex vertex;
+    vertex.position    = position(extrusion_path.polyline.points.front());
+    vertex.height      = extrusion_path.height;
+    vertex.width       = extrusion_path.width;
+    vertex.role        = extrusion_role;
+    vertex.extruder_id = static_cast<uint8_t>(extruder_id);
+    vertex.color_id    = static_cast<uint8_t>(color_id);
+    vertex.layer_id    = static_cast<uint32_t>(layer_id);
     vertices.emplace_back(vertex);
     vertex.type = EMoveType::Extrude;
     vertices.emplace_back(vertex);

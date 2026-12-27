@@ -55,6 +55,9 @@ All values are percentages of the bead width, measured in XY against the layer b
   outline, the whole section is sampled a small distance behind along the path. Its crossings and the
   containment test are recomputed together to avoid mixing two sides of the boundary. The shift is off
   the outline's nanometre grid, and the end tolerance also accounts for rounding of the floating-point bead width.
+- Brick, smooth, interlocking and scarf walls use the wall estimate. Z-contoured tops use the printed
+  footprint. Preview modifiers that can represent both measured and unmeasured paths, such as shrinkage
+  compensation, do not carry overhang metadata.
 - All other roles read N/A, including internal bridges, sparse and internal solid infill,
   gap fill, supports, skirt, brim, wipe tower, ironing and custom extrusions
   (`GCodeProcessor::NO_OVERHANG_PERCENTAGE`, -1). `GCodeProcessor::measures_overhang()` is the one predicate for the

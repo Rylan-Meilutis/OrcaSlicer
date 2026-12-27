@@ -13918,9 +13918,6 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
     // transition within the path requires point-by-point emission.
     bool path_overhang_fan_active = false;
     std::vector<ProcessedPoint> new_points {};
-    // Orca: Keep overhang metadata opt-in because every emitted value increases the final G-code size.
-    // Supports and the other unmeasured roles get none: the preview shows them as N/A.
-    const bool emit_overhangs = m_config.gcode_overhangs && GCodeProcessor::measures_overhang(path.role());
 
     const GCodeFlavor flavor = m_config.gcode_flavor.value;
     const bool supports_feature_temperature = flavor == gcfMarlinLegacy || flavor == gcfMarlinFirmware ||
@@ -14063,8 +14060,6 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
     const bool can_estimate_metadata = !repeated_fill && !path_on_first_layer && !object_layer_over_raft() &&
         (is_perimeter(path.role()) || (use_footprint && overhang_support_layer != nullptr));
     ExtrusionQualityEstimator &metadata_estimator = use_footprint ? m_infill_overhang_estimator : m_wall_overhang_estimator;
-    if (emit_overhangs && can_estimate_metadata && use_footprint)
-        m_infill_overhang_estimator.select_infill_support(overhang_support_layer, !should_disable_arc_fitting());
 
     double F = speed * 60;  // convert mm/sec to mm/min
     
@@ -14171,6 +14166,11 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
         (path.shrinkage_compensation ? erShrinkageCompensation :
         (path.smooth_outer_wall ? erSmoothOuterWall :
         (path.nonplanar_interlocking_wall ? erNonplanarInterlockingWall : top_role))))));
+    // The processor sees the exported role, not the functional role used for speed and cooling.
+    // Do not write profiles it would discard for an unmeasured feature such as an L-seam.
+    const bool emit_overhangs = m_config.gcode_overhangs && GCodeProcessor::measures_overhang(processor_role);
+    if (emit_overhangs && can_estimate_metadata && use_footprint)
+        m_infill_overhang_estimator.select_infill_support(overhang_support_layer, !should_disable_arc_fitting());
     const bool scarf_seam = sloped != nullptr && !path.is_force_no_extrusion() && path.mm3_per_mm > 0.;
     if (processor_role != m_last_processor_extrusion_role || scarf_seam != m_last_processor_scarf_seam) {
         m_last_processor_extrusion_role = processor_role;
@@ -14329,7 +14329,15 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
     auto bind_overhang_profile = [&](bool has_profile, GCodeProcessor::ETags marker) {
         if (has_profile) {
             assert(!gcode.empty() && gcode.back() == '\n');
-            gcode.insert(gcode.size() - 1, " ;" + GCodeProcessor::reserved_tag(marker, m_writer.is_bbl_printers()));
+            // Section capture wraps the extrusion in private control lines. Bind
+            // the profile to the motion, not the closing line stripped on export.
+            size_t motion_end = gcode.size() - 1;
+            if (m_deposition_sections) {
+                const std::string close = m_deposition_sections->marker(0);
+                if (boost::ends_with(gcode, close))
+                    motion_end -= close.size();
+            }
+            gcode.insert(motion_end, " ;" + GCodeProcessor::reserved_tag(marker, m_writer.is_bbl_printers()));
         }
     };
     

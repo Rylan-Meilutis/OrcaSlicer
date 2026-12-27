@@ -174,15 +174,19 @@ TEST_CASE("Hide supports only filters the Overhang view", "[Libvgcode][Overhang]
     CHECK(viewer.is_extrusion_role_drawn(Role::SupportMaterial));
     CHECK(viewer.is_extrusion_role_drawn(Role::SupportMaterialInterface));
     viewer.toggle_extrusion_role_visibility(Role::SupportMaterialInterface);
+    REQUIRE_FALSE(viewer.is_extrusion_role_visible(Role::SupportMaterialInterface));
     viewer.set_view_type(View::Overhang);
+    // Changing views clears legend filters, but restores Overhang's separate Hide supports setting.
+    CHECK(viewer.is_extrusion_role_visible(Role::SupportMaterialInterface));
     CHECK_FALSE(viewer.is_extrusion_role_drawn(Role::SupportMaterial));
+    CHECK_FALSE(viewer.is_extrusion_role_drawn(Role::SupportMaterialInterface));
     viewer.set_hide_overhang_supports(false);
     CHECK(viewer.is_extrusion_role_drawn(Role::SupportMaterial));
-    CHECK_FALSE(viewer.is_extrusion_role_drawn(Role::SupportMaterialInterface));
+    CHECK(viewer.is_extrusion_role_drawn(Role::SupportMaterialInterface));
 }
 
 // The MCP server shows or hides a legend row by flipping its visibility when that differs from the request. The Hide
-// supports filter must not turn such a request around: the wrong state would then stay in every other view.
+// supports filter must not turn such a request around when the filter is lifted in the same view.
 TEST_CASE("Hide supports leaves the visibility that a role's toggle flips", "[Libvgcode][Overhang][Regression]")
 {
     using Role = libvgcode::EGCodeExtrusionRole;
@@ -190,17 +194,21 @@ TEST_CASE("Hide supports leaves the visibility that a role's toggle flips", "[Li
     const bool shown_before = GENERATE(false, true);
     CAPTURE(show, shown_before);
     libvgcode::Viewer viewer;
+    viewer.set_view_type(EViewType::Overhang);
     if (!shown_before)
         viewer.toggle_extrusion_role_visibility(Role::SupportMaterial);
-    viewer.set_view_type(EViewType::Overhang);
     viewer.set_hide_overhang_supports(true);
     CHECK(viewer.is_extrusion_role_visible(Role::SupportMaterial) == shown_before);
 
     if (viewer.is_extrusion_role_visible(Role::SupportMaterial) != show)
         viewer.toggle_extrusion_role_visibility(Role::SupportMaterial);
     CHECK(viewer.is_extrusion_role_visible(Role::SupportMaterial) == show);
+    CHECK_FALSE(viewer.is_extrusion_role_drawn(Role::SupportMaterial));
+    viewer.set_view_type(EViewType::Overhang);
+    viewer.set_hide_overhang_supports(false);
+    CHECK(viewer.is_extrusion_role_drawn(Role::SupportMaterial) == show);
     viewer.set_view_type(EViewType::Speed);
-    CHECK(viewer.is_extrusion_role_visible(Role::SupportMaterial) == show);
+    CHECK(viewer.is_extrusion_role_visible(Role::SupportMaterial));
 }
 
 // One toggle sets the scale of both overhang units and one palette colours both, so switching units keeps what the

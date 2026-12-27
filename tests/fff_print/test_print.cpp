@@ -142,7 +142,7 @@ TEST_CASE("L seam calibration exposes actual inner entry moves only on enabled c
 {
     const int shape = GENERATE(0, 1, 2, 3);
     const bool enabled = GENERATE(false, true);
-    auto config = Test::multifilament_config(1, {{"initial_layer_print_height", 0.2},
+    auto config = Test::multifilament_config(1, {{"initial_layer_print_height", 0.2}, {"gcode_overhangs", true},
         {"enable_arc_fitting", false}, {"gcode_comments", true}, {"skirt_loops", 0}, {"brim_type", "no_brim"}});
     SeamCalibrationParams params;
     params.kind = SeamCalibrationKind::InnerEntry;
@@ -159,11 +159,15 @@ TEST_CASE("L seam calibration exposes actual inner entry moves only on enabled c
     size_t entries = 0, returns = 0, highlighted_moves = 0;
     ExtrusionRole preview_role = erNone;
     const std::string role_tag = GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role, false);
+    const std::string overhang_tag = GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Overhang, false);
+    REQUIRE(result.has_overhang_metadata);
     GCodeReader reader;
     reader.parse_buffer(output, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
         const std::string comment(line.comment());
         if (comment.compare(0, role_tag.size(), role_tag) == 0)
             preview_role = ExtrusionEntity::string_to_role(comment.substr(role_tag.size()));
+        if (boost::starts_with(comment, overhang_tag))
+            CHECK(GCodeProcessor::measures_overhang(preview_role));
         if (comment.find("inner wall seam restore") != std::string::npos)
             CHECK(preview_role != erLSeam);
         if (line.extruding(self) && line.dist_XY(self) > 0. && preview_role == erLSeam) {

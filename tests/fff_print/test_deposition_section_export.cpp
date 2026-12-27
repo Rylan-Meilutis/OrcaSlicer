@@ -400,7 +400,7 @@ TEST_CASE("Planar overhang command evidence retains scheduled bridge dimensions 
         {"bridge_flow", "1"}, {"thick_bridges", thick ? "1" : "0"},
         // Keep the region explicitly transformed even in the thin-bridge case.
         {"thick_internal_bridges", "1"}, {"wall_generator", "classic"}, {"wall_loops", "2"},
-        {"detect_overhang_wall", "1"}, {"arc_overhang_enabled", "0"},
+        {"detect_overhang_wall", "1"}, {"arc_overhang_enabled", "0"}, {"gcode_overhangs", "1"},
         {"enable_overhang_speed", overhang_speed ? "1" : "0"}, {"slowdown_for_curled_perimeters", "0"},
         {"brim_type", "no_brim"}, {"skirt_loops", "0"}, {"seam_slope_type", "none"},
         {"enable_arc_fitting", "0"}, {"enable_prime_tower", "0"}, {"time_lapse_gcode", ""},
@@ -442,6 +442,7 @@ TEST_CASE("Planar overhang command evidence retains scheduled bridge dimensions 
     INFO(result.deposition_sections_failure);
     REQUIRE(result.deposition_sections);
     REQUIRE(result.deposition_provenance);
+    REQUIRE(result.has_overhang_metadata);
     std::size_t overhang_moves = 0, bridge_moves = 0;
     for (const auto& move : result.moves) {
         if (move.internal_only || move.type != EMoveType::Extrude ||

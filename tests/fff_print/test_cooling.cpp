@@ -263,16 +263,27 @@ FanTargets fan_targets(const PrintConfig &config, std::string input, size_t laye
     const auto output = cooling.process_layer("G1 F60 ;_EXTRUDE_SET_SPEED\n" + input + ";_EXTRUDE_END\n", layer, true);
     CHECK(output.find("_FAN_") == std::string::npos);
     FanTargets targets;
-    int part = -1, aux = -1;
+    int part = -1, aux = -1, second_aux = -1;
     GCodeReader reader;
     reader.parse_buffer(output, [&](GCodeReader &, const GCodeReader::GCodeLine &line) {
         if (line.cmd_is("M106")) {
             float port = 0.f, pwm = 0.f;
             REQUIRE(line.has_value('S', pwm));
-            if (line.has_value('P', port)) REQUIRE(int(port) == 2);
-            (port > 0 ? aux : part) = int(std::round(pwm * 100. / 255.));
-        } else if (line.cmd_is("G1") && line.has(E))
+            const int speed = int(std::round(pwm * 100. / 255.));
+            if (!line.has_value('P', port))
+                part = speed;
+            else if (int(port) == 10) {
+                REQUIRE(config.sync_auxiliary_fan_to_second_fan.value);
+                second_aux = speed;
+            } else {
+                REQUIRE(int(port) == 2);
+                aux = speed;
+            }
+        } else if (line.cmd_is("G1") && line.has(E)) {
+            if (config.sync_auxiliary_fan_to_second_fan.value)
+                CHECK(second_aux == aux);
             targets.push_back({part, aux});
+        }
     });
     return targets;
 }
@@ -320,6 +331,7 @@ TEST_CASE("Warp cooling respects initial layers and the printer's nonzero PWM fl
 TEST_CASE("Warp cooling restores full feature requests and returns to the limited fan", "[Cooling][WarpFan]")
 {
     auto config = warp_fan_profile();
+    config.sync_auxiliary_fan_to_second_fan.value = GENERATE(false, true);
     config.enable_overhang_bridge_fan.values = {true};
     config.overhang_fan_speed.values = {80};
     config.internal_bridge_fan_speed.values = {85};

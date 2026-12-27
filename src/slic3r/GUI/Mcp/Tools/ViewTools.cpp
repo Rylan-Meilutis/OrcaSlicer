@@ -850,8 +850,8 @@ void register_view_tools(CommandCatalog& catalog)
                        {"layer_z", {{"type", "number"}, {"minimum", 0}, {"description", "Preview: show layers up to the first whose top "
                                                                                        "reaches this height (mm), as the slider places a "
                                                                                        "custom G-code."}}},
-                       {"view_type", enum_prop(view_types, "Preview color scheme, as the legend's combo picks it, which shows every "
-                                                           "feature type again.")},
+                       {"view_type", enum_prop(view_types, "Preview color scheme. Changing the scheme restores hidden feature types "
+                                                           "and filaments. Selecting the current scheme keeps those filters.")},
                        {"legend", {{"type", "object"}, {"additionalProperties", {{"type", "boolean"}}},
                                    {"description", "Preview: show (true) or hide (false) legend rows: feature types as `plate_slice_stats` "
                                                    "names them (\"Sparse infill\"), travel, wipe, retract, unretract, seams, "
@@ -1109,7 +1109,7 @@ void register_view_tools(CommandCatalog& catalog)
                             throw ToolFailure("One layer mode does not switch while the layers slider's custom G-code window is open");
                         done["one_layer"] = layers->is_one_layer();
                     }
-                    // In this order, as a person would: picking Line Type shows every feature type again.
+                    // A view change clears feature filters, so apply any explicit legend choices afterwards.
                     if (args.contains("view_type")) {
                         // Without toolpaths there is no legend to pick from; the type then applies to the next ones.
                         if (viewer.has_data())
