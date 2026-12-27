@@ -1052,10 +1052,13 @@ class GizmosTest:
         ears(f"{s} 2", 0, painted)
         texts = self.panel()["texts"]
         self.t.check(f"{s} 2: the warning is gone", BRIM_WARNING not in texts, texts)
+        if "Auto-generate" not in self.panel()["items"]:
+            self.press({"imgui": "Automatic mouse ears"})
+        self.t.check(f"{s} 3: automatic generation is visible", "Auto-generate" in self.panel()["items"])
         self.press({"imgui": "Auto-generate"})
         ears(f"{s} 3: one ear at each corner", 4, painted)
         self.undo()
-        ears(f"{s} 4: the link took no undo step", 0, painted)
+        ears(f"{s} 4: undoing generation keeps painted mode", 0, painted)
         self.redo()
         ears(f"{s} 5", 4, painted)
         self.click({"object": 0, "point": [0, -10, -9.5]})
@@ -1620,7 +1623,7 @@ class GizmosTest:
         self.ears_near(f"{s} 2: the reply", self.reply_ears(reply), two)
         self.t.equal(f"{s} 2: the reply's brim type", (reply.get("brim_type"), reply.get("takes_effect")), ("auto_brim", False))
         # The two steps the Brim Ears gizmo records as it closes, then the call's.
-        self.t.equal(f"{s} 2: the undo steps", undo_steps(self.c), ["Brim ears edit", "Leaving Brim Ears", "Set brim ears"])
+        self.t.equal(f"{s} 2: the undo steps", undo_steps(self.c), ["Brim painting edit", "Leaving Brim Painting", "Set brim ears"])
         self.undo()
         self.t.equal(f"{s} 3: no ears", self.ear_count(), 0)
         self.redo()

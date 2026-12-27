@@ -1,8 +1,8 @@
-# Breakaway stabilizing fins
+# Breakaway stabilizing fins (experimental)
 
 Stabilizing fins are optional, thin, bed-anchored walls intended to steady an object
 without filling the space around it with overhang support. With support enabled,
-the **Fin (auto)** support type generates only fins, without overhang columns or
+the **Fin (auto, experimental)** support type generates only fins, without overhang columns or
 trees. The type can be inherited from the process or overridden for the project
 or object. A Fin brush mark explicitly requests a fin even with support disabled
 or with another support type selected. Older projects that enabled the separate

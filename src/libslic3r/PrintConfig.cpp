@@ -4819,7 +4819,7 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloat(40));
 
     def = this->add("enable_nonplanar", coBool);
-    def->label = L("Enable tilted segments");
+    def->label = L("Enable tilted segments (experimental)");
     def->category = L("Quality");
     def->tooltip = L("Allow cut-plane segments on a fixed-nozzle, three-axis printer. Requires a nozzle-centred toolhead and gantry collision model. Rotary-axis commands are not generated.");
     def->mode = comSimple;
@@ -4845,7 +4845,7 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloat(0));
 
     def = this->add("nonplanar_toolhead_clearance_angle", coFloat);
-    def->label = L("Non-planar toolhead clearance angle");
+    def->label = L("Non-planar clearance angle (experimental)");
     def->tooltip = L("Outward angle from vertical of the rotationally symmetric clearance cone used for non-planar collision checks when no detailed gantry geometry is available. The cone begins at the nozzle tip.");
     def->sidetext = u8"°";
     def->min = 0;
@@ -4854,7 +4854,7 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloat(0));
 
     def = this->add("nonplanar_service_z_drop", coFloat);
-    def->label = L("Maximum tool-change Z excursion");
+    def->label = L("Maximum tool-change Z excursion (experimental)");
     def->category = L("Extruder Clearance");
     def->tooltip = L("Leave at -1 unless the stock parking and cleaning moves and their calibration are known. Enter a verified bound on extra Z travel in either direction throughout the sequence, including transitions through the no-tool state, every tool mapping and bed leveling. Purging must stay in the cleaning station. Do not enable for custom macros.");
     def->sidetext = L("mm");
@@ -5766,7 +5766,7 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionPercent(20));
 
     def = this->add("nonplanar_infill", coBool);
-    def->label = L("Non-planar interlocking infill");
+    def->label = L("Interlocking infill (experimental)");
     def->category = L("Strength");
     def->tooltip = L("Modulate sparse infill smoothly in Z so adjacent layers interlock. "
                      "The path remains anchored at planar height where it meets walls, and "
@@ -7616,7 +7616,7 @@ void PrintConfigDef::init_fff_params()
     // Unlayered curved-shell controls retain their serialized names for project interchange.
     // The legacy NonplanarSurface controls below remain independently gated.
     def = this->add("nonplanar_layers", coBool);
-    def->label = L("Curved top layers");
+    def->label = L("Curved top layers (experimental)");
     def->category = L("Quality");
     def->tooltip = L("Follow gently sloped top surfaces with curved layers on a fixed-nozzle, three-axis printer. Uses the printer's toolhead and gantry collision model. Surfaces that cannot be generated with clearance remain planar.");
     def->mode = comSimple;
@@ -9945,7 +9945,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("support_type", coEnum);
     def->label = L("Type");
     def->category = L("Support");
-    def->tooltip = L("Normal (auto) and Tree (auto) generate overhang supports. Their manual modes use only enforcers. Fin (auto) places only breakaway stabilizing fins; it does not support all overhangs. Fin paint controls their placement when present.");
+    def->tooltip = L("Normal (auto) and Tree (auto) generate overhang supports. Their manual modes use only enforcers. The experimental Fin (auto) mode places only breakaway stabilizing fins; it does not support all overhangs. Fin paint controls their placement when present.");
     def->enum_keys_map = &ConfigOptionEnum<SupportType>::get_enum_values();
     def->enum_values.push_back("normal(auto)");
     def->enum_values.push_back("tree(auto)");
@@ -9956,7 +9956,7 @@ void PrintConfigDef::init_fff_params()
     def->enum_labels.push_back(L("Tree (auto)"));
     def->enum_labels.push_back(L("Normal (manual)"));
     def->enum_labels.push_back(L("Tree (manual)"));
-    def->enum_labels.push_back(L("Fin (auto)"));
+    def->enum_labels.push_back(L("Fin (auto, experimental)"));
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionEnum<SupportType>(stNormalAuto));
 
@@ -10114,7 +10114,7 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("support_fin_filament", coInt);
     def->gui_type = ConfigOptionDef::GUIType::i_enum_open;
-    def->label = L("Fin filament");
+    def->label = L("Fin filament (experimental)");
     def->category = L("Support");
     def->tooltip = L("Select a filament for the whole fin, including the base and contacts. Choose \"Per print\" to set it in Filament Bindings, or \"Use support base filament\" to follow the support/raft base. Fins never use support interfaces.");
     def->mode = comSimple;
@@ -10396,8 +10396,8 @@ void PrintConfigDef::init_fff_params()
     def = this->add("support_stabilizing_fins", coBool);
     // Legacy additive setting: a saved normal/tree job with automatic fins must
     // not be migrated to fin-only supports. New jobs use the support type.
-    def->label = L("Automatic stabilizing fins");
-    def->tooltip = L("Automatically place thin bed-anchored fins with small breakaway tabs on objects without fin paint. Painted fin attachments are generated independently of this setting. Fins use the model filament and require flat-bed printing without a raft or spiral vase. Fin and tab dimensions must suit the nozzle. Obstructed fins are omitted.");
+    def->label = L("Automatic stabilizing fins (experimental)");
+    def->tooltip = L("Automatically place thin bed-anchored fins with small breakaway tabs on objects without fin paint. Also includes fins in automatic support painting by default. Painted attachments are independent of this setting. Fins use the selected fin filament and require flat-bed printing without a raft or spiral vase. Obstructed fins are omitted.");
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionBool(false));
 
@@ -10819,7 +10819,7 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloat(0.1));
 
     def = this->add("support_ironing_nonplanar", coBool);
-    def->label = L("Surface-following support ironing");
+    def->label = L("Surface-following support ironing (experimental)");
     def->category = L("Support");
     def->tooltip = L("Project eligible spans of the top support interface and its ironing pass onto the underside of the model while preserving the configured support gap. "
                      "A span remains planar when its surface contact or toolhead clearance cannot be validated.");

@@ -3631,7 +3631,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("nonplanar_selection_min_z");
         optgroup->append_single_option_line("nonplanar_selection_max_z");
 
-        optgroup = nonplanar_page->new_optgroup(L("Curved top layers"), L"param_z_contouring");
+        optgroup = nonplanar_page->new_optgroup(L("Curved top layers (experimental)"), L"param_z_contouring");
         optgroup->append_single_option_line("nonplanar_layers");
         optgroup->append_single_option_line("nonplanar_max_angle");
         optgroup->append_single_option_line("nonplanar_max_height");
@@ -3642,7 +3642,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("nonplanar_top_surface_flow_ratio_enable");
         optgroup->append_single_option_line("nonplanar_top_surface_flow_ratio");
 
-        optgroup = nonplanar_page->new_optgroup(L("Non-planar infill"), L"param_z_contouring");
+        optgroup = nonplanar_page->new_optgroup(L("Non-planar infill (experimental)"), L"param_z_contouring");
         optgroup->append_single_option_line("nonplanar_infill");
         optgroup->append_single_option_line("nonplanar_infill_amplitude");
         optgroup->append_single_option_line("nonplanar_infill_wavelength");
@@ -3651,7 +3651,7 @@ void TabPrint::build()
         // Build directions belong to individual model parts, not a process
         // preset or a height range in the original world-Z frame.
         if (dynamic_cast<TabPrintPart *>(this) != nullptr) {
-            optgroup = nonplanar_page->new_optgroup(L("Tilted segments"), L"param_z_contouring");
+            optgroup = nonplanar_page->new_optgroup(L("Tilted segments (experimental)"), L"param_z_contouring");
             optgroup->append_single_option_line("layer_rotation_b");
             optgroup->append_single_option_line("layer_rotation_c");
         }
@@ -4066,7 +4066,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("support_tree_arc_shelves");
         optgroup->append_single_option_line("support_tree_arc_shelf_max_span");
 
-        optgroup = page->new_optgroup(L("Breakaway stabilizing fins"), L"param_support");
+        optgroup = page->new_optgroup(L("Breakaway stabilizing fins (experimental)"), L"param_support");
         optgroup->append_single_option_line("support_fin_thickness");
         optgroup->append_single_option_line("support_fin_base_width");
         optgroup->append_single_option_line("support_fin_length");
@@ -6868,7 +6868,7 @@ void TabPrinter::build_fff()
             optgroup->append_line(import_line);
         }
 
-        optgroup = page->new_optgroup(L("Non-planar printing"), "param_extruder_clearance");
+        optgroup = page->new_optgroup(L("Non-planar printing (experimental)"), "param_extruder_clearance");
         optgroup->append_single_option_line("enable_nonplanar");
         optgroup->append_single_option_line("nonplanar_virtual_max_angle");
         optgroup->append_single_option_line("nonplanar_virtual_max_z");

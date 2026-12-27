@@ -346,8 +346,8 @@ leave the ears in the object's `brim_points`, which the project file writes thro
 | 0 | start | `brim_ears` 0; `setting(0, "brim_type")` value null, effective `auto_brim` from `global` | the cube (100, 100, 10) |
 | 1 | Brim Ears opened | as after 0 | `panel()` shows the warning that the brim type is not set to "painted" |
 | 2 | `widget_click {target: {imgui_name: "Set brim type to painted"}}` | `brim_ears` 0; `brim_type` `painted` from `object` | the warning is no longer shown |
-| 3 | `{imgui: "Auto-generate"}` clicked | `brim_ears` 4 | one ear at each corner of the square first layer |
-| 4 | `undo` | `brim_ears` 0 | `brim_type` still `painted`: the link took no undo step |
+| 3 | expand `Automatic mouse ears` if needed, verify `Auto-generate` is shown, then click it | `brim_ears` 4 | one ear at each corner of the square first layer |
+| 4 | `undo` | `brim_ears` 0 | `brim_type` still `painted`: undoing generation preserves the link’s earlier setting |
 | 5 | `redo` | `brim_ears` 4 | |
 | 6 | a click at `{object: 0, point: [0, -10, -9.5]}`, on the front face 0.5 mm above the bed | `brim_ears` 5 | |
 | 7 | `undo` | `brim_ears` 4 | |
@@ -538,7 +538,7 @@ ear asked for at bed position (x, y) is stored at (x - 100, y - 100, -10.0001) i
 |---|---|---|---|
 | 0 | start | `brim_ears` 0; `setting(0, "brim_type")` value null, effective `auto_brim` from `global` | `settings_get` of the process's `initial_layer_line_width` "120%" |
 | 1 | `object_set_brim_ears {object: 0}` | as after 0 | reply `gizmo` "Brim Ears"; `gizmo()` Brim Ears |
-| 2 | `object_set_brim_ears {object: 0, points: [{position: [90, 90], radius: 3}, {position: [110, 90]}]}` | `brim_ears` 2 | `gizmo()` none; reply `ears` [(-10, -10, -10.0001) 3, (10, -10, -10.0001) 3.84], `brim_type` `auto_brim`, `takes_effect` false; undo steps ["Brim ears edit", "Leaving Brim Ears", "Set brim ears"]: the two steps the Brim Ears gizmo records as it closes, then the call's |
+| 2 | `object_set_brim_ears {object: 0, points: [{position: [90, 90], radius: 3}, {position: [110, 90]}]}` | `brim_ears` 2 | `gizmo()` none; reply `ears` [(-10, -10, -10.0001) 3, (10, -10, -10.0001) 3.84], `brim_type` `auto_brim`, `takes_effect` false; undo steps ["Brim painting edit", "Leaving Brim Painting", "Set brim ears"]: the two steps the Brim Ears gizmo records as it closes, then the call's |
 | 3 | `undo` | `brim_ears` 0 | |
 | 4 | `redo` | `brim_ears` 2 | |
 | 5 | `settings_set {target: "object", object: 0, values: {brim_type: "painted"}}`, then step 2's call again | `brim_ears` 2; `brim_type` `painted` from `object` | reply `ears` as in 2, `brim_type` `painted`, `takes_effect` true |

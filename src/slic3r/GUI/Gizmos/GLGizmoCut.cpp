@@ -3111,7 +3111,7 @@ void GLGizmoCut3D::render_cut_plane_input_window(CutConnectors &connectors, floa
         const bool can_add_plane = selected_object_idx >= 0 && size_t(selected_object_idx) < model_objects.size() &&
                                   model_objects[selected_object_idx]->cut_planes.planes.size() < 64;
         m_imgui->disabled_begin(!enabled || !can_add_plane || !can_perform_cut());
-        if (m_imgui->button(_L("Add slicing plane"),
+        if (m_imgui->button(_L("Add slicing plane (experimental)"),
             _L("Use this plane to change the build direction above it without cutting the model. Enable tilted segments and select a gantry model in Printer settings first.")))
             add_slicing_plane(m_parent.get_selection());
         m_imgui->disabled_end();

@@ -148,6 +148,9 @@ TEST_CASE("Stabilizing fins are opt in and retain object overrides", "[Config][S
     const auto *type = Slic3r::print_config_def.get("support_type");
     REQUIRE(type != nullptr);
     CHECK(type->has_enum_value("fin(auto)"));
+    REQUIRE(type->enum_labels.size() == type->enum_values.size());
+    for (size_t i = 0; i < type->enum_values.size(); ++i)
+        CHECK((type->enum_labels[i].find("experimental") != std::string::npos) == (type->enum_values[i] == "fin(auto)"));
     CHECK(type->mode == Slic3r::comSimple);
     CHECK(Slic3r::support_style_matches_type(Slic3r::stFinAuto, Slic3r::smsDefault));
     CHECK_FALSE(Slic3r::support_style_matches_type(Slic3r::stFinAuto, Slic3r::smsGrid));
@@ -245,6 +248,12 @@ TEST_CASE("Overhang contact controls round trip in process profile JSON", "[Conf
 
 TEST_CASE("Unqualified nonplanar modes are not offered by settings selectors", "[Config][Nonplanar]")
 {
+    for (const char *key : {"nonplanar_layers", "nonplanar_infill", "enable_nonplanar", "support_ironing_nonplanar"}) {
+        CAPTURE(key);
+        const auto *option = print_config_def.get(key);
+        REQUIRE(option != nullptr);
+        CHECK(option->label.find("experimental") != std::string::npos);
+    }
     const auto *surface = print_config_def.get("top_surface_z_mode");
     const auto *wall = print_config_def.get("perimeter_layering");
     REQUIRE(surface);

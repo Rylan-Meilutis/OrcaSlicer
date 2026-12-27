@@ -23,6 +23,7 @@
 #include <mutex>
 #include <map>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace Slic3r::GUI {
@@ -85,7 +86,7 @@ private:
     PainterGizmoType get_painter_type() const override;
 
     void select_facets_by_angle(float threshold, bool block);
-    void auto_generate();
+    void auto_generate(bool include_fins);
     void apply_auto_paint_result();
     // BBS
     int get_selection_support_threshold_angle();
@@ -107,6 +108,8 @@ private:
     mutable bool m_volume_ready = false;
     bool m_is_tree_support = false;
     std::atomic_bool m_cancel{false};
+    // Per painter session only. A legacy additive-fin project supplies the initial choice.
+    std::optional<bool> m_auto_paint_fins;
     std::atomic_bool m_auto_paint_running{false};
     std::atomic_bool m_auto_paint_ready{false};
     std::atomic_bool m_auto_paint_failed{false};

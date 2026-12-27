@@ -187,6 +187,7 @@ void GLGizmoFdmSupports::on_shutdown()
 //BBS: add on_open
 void GLGizmoFdmSupports::on_opening()
 {
+    m_auto_paint_fins.reset();
     m_angle_threshold_deg = 40;
     m_parent.set_slope_normal_angle(90.f - m_angle_threshold_deg);
     if (! m_parent.is_using_slope()) {
@@ -219,8 +220,6 @@ bool GLGizmoFdmSupports::on_init()
     m_shortcut = Shortcut::GizmoFdmSupports;
 
     m_desc["perform"]            = _L("Apply");
-    m_desc["autopaint"]          = _L("Automatic painting");
-    m_desc["autopaint_tooltip"]  = _L("Paint tree contacts inside cavities and normal contacts on exposed overhangs. With Fin (auto), mark only suitable exterior walls for breakaway fins. Existing paint and blockers are preserved.");
     m_desc["on_overhangs_only"]  = _L("On highlighted overhangs only");
     m_desc["remove_all"]         = _L("Erase all");
     m_desc["highlight_by_angle"] = _L("Automatic painting angle");
@@ -612,7 +611,8 @@ void GLGizmoFdmSupports::on_render_input_window(float x, float y, float bottom_l
     m_imgui->disabled_end();
     m_imgui->disabled_begin(m_auto_paint_running);
     swatch(EnforcerBlockerType::FIN_SUPPORT);
-    if (m_imgui->radio_button(fin_only ? _L("Fin (default)") : _L_CONTEXT("Fin", "Support painting"), m_support_paint_type == EnforcerBlockerType::FIN_SUPPORT))
+    if (m_imgui->radio_button(fin_only ? _L("Fin (default, experimental)") : _L("Fin (experimental)"),
+                              m_support_paint_type == EnforcerBlockerType::FIN_SUPPORT))
         m_support_paint_type = EnforcerBlockerType::FIN_SUPPORT;
     if (ImGui::IsItemHovered())
         m_imgui->tooltip(_L("Paint breakaway fin attachments on outside walls. This does not require automatic fins and does not enforce normal or tree supports."), max_tooltip_width);
@@ -646,10 +646,22 @@ void GLGizmoFdmSupports::on_render_input_window(float x, float y, float bottom_l
 
     ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 0.1));
 
+    bool include_fins = fin_only || m_auto_paint_fins.value_or(support_config.opt_bool("support_stabilizing_fins"));
+    if (!fin_only) {
+        m_imgui->disabled_begin(m_auto_paint_running);
+        if (m_imgui->bbl_checkbox(_L("Include fins (experimental)"), include_fins))
+            m_auto_paint_fins = include_fins;
+        if (ImGui::IsItemHovered())
+            m_imgui->tooltip(_L("Also paint fin attachments on suitable outside walls. This applies only to automatic painting and does not change the support preset."), max_tooltip_width);
+        m_imgui->disabled_end();
+    }
     if (m_auto_paint_running)
         m_imgui->text(_L("Analyzing support points..."));
-    else if (m_imgui->button(m_desc.at("autopaint"), m_desc.at("autopaint_tooltip")))
-        auto_generate();
+    else if (m_imgui->button(fin_only ? _L("Auto-paint fins (experimental)") :
+                             include_fins ? _L("Auto-paint with fins (experimental)") : _L("Automatic painting"),
+                             fin_only ? _L("Mark suitable outside walls for breakaway fins only. Existing paint and blockers are preserved.") :
+                             _L("Paint tree contacts inside cavities and normal contacts on exposed overhangs. Existing paint and blockers are preserved.")))
+        auto_generate(include_fins);
 
     ImGui::Separator();
 
@@ -896,7 +908,7 @@ void GLGizmoFdmSupports::select_facets_by_angle(float threshold_deg, bool block)
     m_parent.set_as_dirty();
 }
 
-void GLGizmoFdmSupports::auto_generate()
+void GLGizmoFdmSupports::auto_generate(bool include_fins)
 {
     if (m_auto_paint_running || m_auto_paint_ready)
         return;
@@ -974,7 +986,7 @@ void GLGizmoFdmSupports::auto_generate()
         float(m_print_instance.print_object->config().layer_height.value) : 0.2f;
     const float supported_gap = std::max(0.5f, 2.f * layer_height);
     const bool fin_only = support_type == stFinAuto;
-    const double fin_reach = (fin_only || support_config.opt_bool("support_stabilizing_fins")) ?
+    const double fin_reach = (fin_only || include_fins) ?
         support_config.opt_float("support_fin_length") + support_config.opt_float("support_fin_gap") +
             support_config.opt_float("support_fin_thickness") : 0.;
     const double fin_spacing = support_config.opt_float("support_fin_spacing");

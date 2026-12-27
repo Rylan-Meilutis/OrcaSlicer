@@ -50,10 +50,13 @@ Sample spacing is bounded by the brush radius in world coordinates, including
 nonuniform scaling. Overlapping brush footprints cover eligible facets rather than
 leaving sparse, untyped gaps that would fall back to the configured support type.
 
-With **Fin (auto)** selected, Automatic painting marks only fin attachment
-regions. It looks for slender vertical exterior walls with a clear sampled route
-toward the bed. Legacy projects with additive automatic fins retain the combined
-pass, where Normal and Tree contacts take precedence. The fin generator checks
+With **Fin (auto, experimental)** selected, automatic painting marks only fin
+attachment regions. With Normal or Tree, **Include fins (experimental)** adds
+the fin pass to automatic painting for this painter session. The checkbox is
+off by default except for legacy projects with additive automatic fins. It does
+not change presets, replace existing paint or enable automatic fins at slice
+time. Normal and Tree contacts take precedence. The fin pass looks for slender
+vertical exterior walls with a clear sampled route toward the bed. The fin generator checks
 entire tabs, obstacles and the printable bed before emitting any paths.
 
 Existing painted source facets retain their complete subdivision trees, including

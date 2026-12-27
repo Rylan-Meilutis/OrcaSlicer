@@ -1,4 +1,4 @@
-# Curved top layers
+# Curved top layers (experimental)
 
 Curved top layers replace eligible shallow planar stair steps with ordered surface-following extrusion courses on fixed-nozzle, three-axis printers. The implementation is adapted from Unlayered3D/Unlayered-Slicer's `NonplanarTop` engine at commit `0eb63cfa46c84bd01143cb78c9557384b6a6dff7`, under AGPL-3.0. It is separate from the quarantined legacy `NonplanarSurface` planner; enabling `nonplanar_layers` does not enable that planner.
 
