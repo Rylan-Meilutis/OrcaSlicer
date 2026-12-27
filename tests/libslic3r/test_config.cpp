@@ -2288,6 +2288,23 @@ TEST_CASE("read_cli applies valid values and collects non-option arguments", "[C
     REQUIRE(keys == t_config_option_keys{"nozzle_temperature", "reduce_crossing_wall"});
 }
 
+TEST_CASE("The CLI accepts per-print fin bindings but not derived role metadata",
+          "[Config][ProjectFilamentBindings][Regression]") {
+    Slic3r::DynamicPrintConfig config;
+    t_config_option_keys extra, keys;
+    const char* args[] = {"orca-slicer", "--support-fin-filament=-1", "--project-filament-bindings=0,0,0,0,0,0,0,0,2"};
+    REQUIRE(config.read_cli(3, args, &extra, &keys));
+    config.set_deserialize_strict("filament_colour", "#ffffff;#000000");
+    capture_project_filament_roles(config);
+    resolve_project_filament_bindings(config);
+    CHECK(config.opt_int("support_fin_filament") == 2);
+    restore_project_filament_roles(config);
+    CHECK(config.opt_int("support_fin_filament") == -1);
+
+    const char* invalid[] = {"orca-slicer", "--project-filament-roles=support_fin_filament"};
+    REQUIRE_FALSE(config.read_cli(2, invalid, &extra, &keys));
+}
+
 TEST_CASE("read_cli rejects nil for a non-nullable vector option", "[Config]") {
     Slic3r::DynamicPrintConfig config;
     t_config_option_keys extra, keys;

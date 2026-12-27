@@ -12036,6 +12036,9 @@ void PrintConfigDef::init_fff_params()
     def->min = 0;
     def->set_default_value(new ConfigOptionInts(std::vector<int>(project_filament_role_keys().size(), 0)));
     def = this->add("project_filament_roles", coStrings);
+    // Derived 3MF metadata. CLI callers set the role's filament to -1 and supply
+    // project_filament_bindings; a second list of roles would contradict those choices.
+    def->cli = ConfigOptionDef::nocli;
     def->set_default_value(new ConfigOptionStrings());
 }
 

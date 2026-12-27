@@ -4344,9 +4344,6 @@ int CLI::run(int argc, char **argv)
             }
         }
     }
-    capture_project_filament_roles(m_print_config);
-    resolve_project_filament_bindings(m_print_config,
-        m_models.empty() ? 1 : project_default_filament(m_models.front()));
     // Normalizing after importing the 3MFs / AMFs
     m_print_config.normalize_fdm();
 
@@ -4384,6 +4381,11 @@ int CLI::run(int argc, char **argv)
         //ORCA: an option no preset or project defines has just come in as its single default value, and a
         //      command line override may hold one value per filament.
         normalize_filament_values_to_variants(m_print_config);
+        // Older projects may omit a role whose default is "Per print" (e.g. fin filament).
+        // Resolve after the defaults so settings, 3MF and G-code all use the same slots.
+        capture_project_filament_roles(m_print_config);
+        resolve_project_filament_bindings(m_print_config,
+            m_models.empty() ? 1 : project_default_filament(m_models.front()));
     } else {
         boost::nowide::cerr << "invalid printer_technology " << std::endl;
         record_exit_reson(outfile_dir, CLI_INVALID_PRINTER_TECH, 0, cli_errors[CLI_INVALID_PRINTER_TECH], sliced_info);
