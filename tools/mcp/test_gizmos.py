@@ -542,7 +542,8 @@ class GizmosTest:
         self.start(s)
         self.filament_slots(2)
         self.cube([100, 100])
-        self.run("settings_set", target="object", object=0, values={"enable_support": True})
+        # A thin base raises a persistent warp warning over Texture Displacement's More button on GTK.
+        self.run("settings_set", target="object", object=0, values={"enable_support": True, "bottom_shell_layers": 15})
         self.camera("iso")
         objs = self.one(f"{s} 0", [100, 100, 10], size=[20, 20, 20])
         if objs:
@@ -551,6 +552,8 @@ class GizmosTest:
         self.t.equal(f"{s} 0: two filament slots", self.slots(), "0,0")
         self.t.equal(f"{s} 0: support on for the object", self.setting(0, "enable_support"),
                      {"value": "1", "effective": "1", "source": "object"})
+        self.t.equal(f"{s} 0: bottom shell for the object", self.setting(0, "bottom_shell_layers"),
+                     {"value": "15", "effective": "15", "source": "object"})
         self.open(f"{s} 1", "FdmSupports")
         # Leave room for the support-type and fin controls, as for the texture panel below.
         self.run("view_set", look_at=[108, 92, 10], zoom=12)
@@ -653,6 +656,7 @@ class GizmosTest:
                      {k: v for k, v in (painted or {}).items() if k != "texture"}, color)
         self.t.equal(f"{s} 28: two filament slots", self.slots(), "0,0")
         self.t.equal(f"{s} 28: the project file keeps support on", self.setting(0, "enable_support")["value"], "1")
+        self.t.equal(f"{s} 28: the project file keeps the bottom shell", self.setting(0, "bottom_shell_layers")["value"], "15")
         self.t.equal(f"{s} 28: the project file keeps Painted only", self.setting(0, "fuzzy_skin")["value"], "none")
 
     def text_part(self, label, kind, text, style, z):

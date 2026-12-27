@@ -160,8 +160,10 @@ A 20 × 20 × 40 mm box P at (100, 100), standing, selected, the camera at `iso`
 **Scenario: painting and texture layers**
 
 A 20 mm cube at (100, 100) with two filament slots (`filament_delete` until refused, then `add_slot()` with
-`SLOT_COLOURS[1]`, `#00C1AE`) and support switched on for it (`settings_set {target: "object", object: 0, values:
-{enable_support: true}}`), so painted enforcers raise no warning that could cover the panel. It is selected, the
+`SLOT_COLOURS[1]`, `#00C1AE`) and `settings_set {target: "object", object: 0, values:
+{enable_support: true, bottom_shell_layers: 15}}`. Support is on for the painted enforcers, and a 3 mm bottom
+shell keeps the cube's warp-risk notice from covering the Texture Displacement controls. The scenario checks
+painting and project persistence, not warp prediction or notice placement. The cube is selected, the
 camera at `iso` and fitted to it. Rows 1 to 16 paint it with the painting gizmos, and rows 17 to 27 give the same
 part texture layers, so that one saved project, row 28, keeps both. Part 0's `painted` is written as `supports e/b`
 (enforcers/blockers), `seam e/b`, `fuzzy n` and `mmu {slot: n}`; `>0` is a count a brush stroke gives, which the app
@@ -189,7 +191,7 @@ own first copy.
 
 | # | Step | Painted after | Also checked |
 |---|---|---|---|
-| 0 | start | no `painted` | the cube (100, 100, 10) size [20, 20, 20], one part with 12 triangles; `slots()` "0,0"; `setting(0, "enable_support")` value and effective "1" from `object` (`settings_get` gives a value as the config writes it, a switch as "1" or "0") |
+| 0 | start | no `painted` | the cube (100, 100, 10) size [20, 20, 20], one part with 12 triangles; `slots()` "0,0"; `enable_support` and `bottom_shell_layers` values and effective values "1" and "15" from `object` (`settings_get` gives a value as the config writes it, a switch as "1" or "0") |
 | 1 | Support Painting (`FdmSupports`) opened, `view_set {look_at: [108, 92, 10], zoom: 12}`, `{imgui_name: "Fill"}` clicked, then `mouse_gesture {at: {object: 0, spot: "front"}}` | supports 2/0 | |
 | 2 | `undo` | no `painted` | |
 | 3 | `redo` | supports 2/0 | |
@@ -217,7 +219,7 @@ own first copy.
 | 25 | `undo` | `0 H >0` · `1 ? >0` | |
 | 26 | `redo` | as after 24 | |
 | 27 | `widget_click {target: {imgui_name: "close"}}` | as after 24 | the Close button closes the gizmo and leaves the layers; the other painting is as after 14 |
-| 28 | `project_save` to a new file, `project_new`, `project_open` of the file | `0 H >0`, the other painting as after 14 | `depth_mm` 0.4; `slots()` "0,0"; the object's `enable_support` "1" and `fuzzy_skin` `none`: the painting, the texture layers and the settings the painting needs are kept in the project file |
+| 28 | `project_save` to a new file, `project_new`, `project_open` of the file | `0 H >0`, the other painting as after 14 | `depth_mm` 0.4; `slots()` "0,0"; the object's `enable_support` "1", `bottom_shell_layers` "15" and `fuzzy_skin` `none`: the painting, the texture layers and the object settings are kept in the project file |
 
 **Scenario: text**
 
