@@ -110,7 +110,7 @@ TEST_CASE("Dispatch sharing preserves changed random states and script sources",
     second.finish(parser.process(*second.text, 0, nullptr, &outputs, &context), outputs, context);
     CHECK(replay_tool_mapped_template(second, DynamicPrintConfig{}, {1}) == second.rendered);
     // A different caller RNG cannot accidentally inherit the reusable state.
-    context.rng();
+    context.rng.discard(1);
     auto third = GCodeTemplateSnapshot::capture("layer_gcode", script, 0, parser, nullptr,
         outputs, context, first.environment, first.text, first.rng_before);
     CHECK(third.rng_before != first.rng_before);
