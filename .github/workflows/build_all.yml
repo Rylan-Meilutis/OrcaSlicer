@@ -301,7 +301,10 @@ jobs:
           path: ${{ runner.temp }}/release.json
           if-no-files-found: error
           overwrite: true
+      # RME gates uploads on the test jobs themselves. Its build token
+      # does not need checks:write for an additional JUnit check run.
       - name: Download Test Results
+        if: github.repository == 'OrcaSlicer/OrcaSlicer'
         uses: actions/download-artifact@v8
         with:
           pattern: test-results-*
@@ -310,7 +313,7 @@ jobs:
       # don't let a publish failure fail the run. The test jobs gate correctness.
       # Skipped when every build failed: there is nothing to publish.
       - name: Publish Test Results
-        if: ${{ hashFiles('test-results/**/*.xml') != '' }}
+        if: ${{ github.repository == 'OrcaSlicer/OrcaSlicer' && hashFiles('test-results/**/*.xml') != '' }}
         continue-on-error: true
         uses: EnricoMi/publish-unit-test-result-action@v2
         with:
