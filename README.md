@@ -10,6 +10,21 @@ Inspect their toolpaths and clearances in Preview before printing.
 RME packages are published on GitHub Releases. The Windows installers are unsigned and the macOS
 disk image is not notarized. The signing and store information below applies to upstream OrcaSlicer.
 
+<details>
+<summary>Publishing an RME release</summary>
+
+Use a tag matching `v` plus the version in `version.inc` (for example, `v2.6.0-rme.11`).
+Publishing a release from GitHub starts **Build all** for that tag. Once the platform builds
+and tests pass, **Publish release artifacts** verifies the tag and attaches the packages to
+that release. Only publishers listed in the repository's `RELEASE_PUBLISHER` variable may upload.
+
+To keep a release private until its packages are ready, push the tag and save a matching draft.
+Run **Build all** manually for that tag. A successful run populates the matching draft.
+Use **Publish release artifacts** with its run ID, tag and **publish_stable** to publish it as
+the latest stable release. Saving a draft, pushing a branch or pushing a tag alone does not build packages.
+
+</details>
+
 ---
 
 <div align="center">

@@ -1,75 +1,10 @@
 name: Build all
 
 on:
-  push:
-    branches:
-     - main
-     - rme
-     - release/*
-    paths:
-     - 'deps/**'
-     - 'deps_src/**'
-     - 'cmake/**'
-     - 'src/**'
-     - '**/CMakeLists.txt'
-     - 'version.inc'
-     - 'localization/**'
-     - 'resources/**'
-     - ".github/workflows/build_*.yml"
-     - ".github/workflows/unit_tests*.yml"
-     - ".github/workflows/mcp_sweep.yml"
-     - 'build_linux.sh'
-     - 'build_win.bat'
-     - 'scripts/test_build_win.ps1'
-     - 'scripts/check_exception_throw_info.ps1'
-     - 'scripts/test_check_exception_throw_info.ps1'
-     - 'build_release_macos.sh'
-     - 'packaging/**'
-     - 'scripts/build_preset_cache.*'
-     - 'scripts/prune_cached_presets.ps1'
-     - 'scripts/test_prune_cached_presets.ps1'
-     - 'scripts/flatpak/**'
-     - 'scripts/msix/**'
-     - 'scripts/sign_windows.ps1'
-     - 'scripts/release_metadata.sh'
-     - 'scripts/check_macos_bundle.sh'
-     - 'scripts/run_unit_tests.sh'
-     - 'tests/**'
-
-  pull_request:
-    branches:
-     - main
-     - release/*
-    # build_optional.yml keeps the same list, plus scripts/flatpak/**.
-    paths:
-     - 'deps/**'
-     - 'deps_src/**'
-     - 'cmake/**'
-     - 'src/**'
-     - '**/CMakeLists.txt'
-     - 'version.inc'
-     - ".github/workflows/build_*.yml"
-     - ".github/workflows/unit_tests*.yml"
-     - ".github/workflows/mcp_sweep.yml"
-     - 'build_linux.sh'
-     - 'build_win.bat'
-     - 'scripts/test_build_win.ps1'
-     - 'scripts/check_exception_throw_info.ps1'
-     - 'scripts/test_check_exception_throw_info.ps1'
-     - 'build_release_macos.sh'
-     - 'packaging/**'
-     - 'scripts/build_preset_cache.*'
-     - 'scripts/prune_cached_presets.ps1'
-     - 'scripts/test_prune_cached_presets.ps1'
-     - 'scripts/msix/**'
-     - 'scripts/sign_windows.ps1'
-     - 'scripts/release_metadata.sh'
-     - 'scripts/check_macos_bundle.sh'
-     - 'scripts/run_unit_tests.sh'
-     - 'tests/**'
-
-
-  workflow_dispatch: # allows for manual dispatch
+  # RME: build packages from a published GitHub release or an explicit test/draft build.
+  release:
+    types: [published]
+  workflow_dispatch:
     inputs:
       build-deps-only:
         description: 'Only build dependencies (bypasses caching)'
@@ -354,6 +289,18 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
+      # workflow_run identifies the commit but not which of its releases was published.
+      - name: Record the published release
+        if: github.event_name == 'release'
+        run: jq '{id:.release.id, tag:.release.tag_name}' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/release.json"
+      - name: Pass the release identity to the uploader
+        if: github.event_name == 'release'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-target
+          path: ${{ runner.temp }}/release.json
+          if-no-files-found: error
+          overwrite: true
       - name: Download Test Results
         uses: actions/download-artifact@v8
         with:

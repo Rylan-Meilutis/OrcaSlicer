@@ -22,13 +22,6 @@
 name: Release pick sync
 
 on:
-  issues:
-    types: [labeled, unlabeled, closed, reopened, milestoned, demilestoned]
-  pull_request_target:
-    # Actions has no milestone activity types for pull requests; the schedule catches those.
-    types: [labeled, unlabeled, opened, reopened, closed]
-  schedule:
-    - cron: '*/30 * * * *'
   workflow_dispatch:
     inputs:
       create_discord_post:

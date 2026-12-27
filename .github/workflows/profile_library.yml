@@ -15,10 +15,6 @@
 name: Publish profile library
 
 on:
-  workflow_run:
-    workflows: ["Build all"]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       dry_run:

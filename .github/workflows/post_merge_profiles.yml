@@ -37,18 +37,6 @@ run-name: >-
 # Setup (App + secrets): docs/ota/post-merge-profiles-setup.md
 
 on:
-  push:
-    branches:
-    # once v2.5.0 stable is released, this will be removed, so nightly won't receive OTA updates.
-    - main
-    # release/vX.Y.Z point-release branches only, not the release/vX.Y working
-    # branch profile PRs land on first - "v*.*.*" requires two literal dots,
-    # which release/vX.Y (one dot) doesn't have.
-    - release/v*.*.*
-    paths:
-    - 'resources/profiles/**'
-    - '.github/workflows/post_merge_profiles.yml'
-
   workflow_dispatch:
     inputs:
       vendor:

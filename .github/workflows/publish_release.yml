@@ -1,9 +1,8 @@
 name: Publish release artifacts
 
-# Pulls the platform binaries produced by a successful push or manually dispatched
-# "Build all" run and uploads them to the matching release. It may also be
-# dispatched manually to retry uploading a successful matching build.
-# It also writes an ordered download table into the draft's release notes.
+# A published release gets the packages built for its exact tag. A manual
+# "Build all" run may populate a matching draft, but never publishes it.
+# Dispatch this workflow to retry an upload or explicitly publish a verified draft.
 #
 # Trigger: Actions tab -> "Publish release artifacts" -> Run workflow.
 # Locked to named publishers: the first step aborts unless the actor is one of the
@@ -30,6 +29,11 @@ on:
         type: boolean
         default: false
 
+# A manual publish can already be waiting when Build all finishes.
+concurrency:
+  group: publish-release-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
 permissions:
   contents: write   # upload release assets
   actions: read     # download artifacts from another run
@@ -39,7 +43,7 @@ jobs:
     name: Publish binaries to release
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      ((github.event.workflow_run.event == 'workflow_dispatch' || github.event.workflow_run.event == 'push') &&
+      ((github.event.workflow_run.event == 'workflow_dispatch' || github.event.workflow_run.event == 'release') &&
        github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -64,8 +68,20 @@ jobs:
           fi
           echo "Authorized: @$REQUESTOR"
 
-      - name: Resolve matching release
-        if: github.event_name == 'workflow_run'
+      - name: Identify the published release that started this build
+        if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'release'
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-target --dir target
+          id=$(jq -er '.id | select(type == "number" and . > 0 and floor == .)' target/release.json)
+          tag=$(jq -er '.tag | select(type == "string" and length > 0)' target/release.json)
+          git check-ref-format "refs/tags/$tag"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$id" |
+            jq -e --arg tag "$tag" '(.draft | not) and .tag_name == $tag' > /dev/null
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Resolve matching draft for a manual build
+        if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'workflow_dispatch'
         env:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
@@ -73,12 +89,9 @@ jobs:
           # Match immutable source identity, never prose in user-facing notes.
           tag_list=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
             --jq '.[] | select(.draft) | .tag_name')
-          tags=()
-          if [ -n "$tag_list" ]; then
-            mapfile -t tags <<< "$tag_list"
-          fi
           matches=()
-          for tag in "${tags[@]}"; do
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
             # Creating a draft does not create its Git tag. An unrelated,
             # untagged draft must not block uploads for a tagged release.
             refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
@@ -94,7 +107,7 @@ jobs:
             if [ "$sha" = "$HEAD_SHA" ]; then
               matches+=("$tag")
             fi
-          done
+          done <<< "$tag_list"
           count=${#matches[@]}
           if [ "$count" -eq 0 ]; then
             echo "::notice::No draft release matches $HEAD_SHA; nothing to upload."
@@ -128,8 +141,8 @@ jobs:
           set -euo pipefail
           while true; do
             info=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json workflowName,event,status,conclusion,headSha)
-            if ! jq -e '.workflowName == "Build all" and (.event == "push" or .event == "workflow_dispatch")' <<< "$info" >/dev/null; then
-              echo "::error::Select a Build all push or manual run, not a pull-request or unrelated workflow."
+            if ! jq -e '.workflowName == "Build all" and (.event == "release" or .event == "workflow_dispatch")' <<< "$info" >/dev/null; then
+              echo "::error::Select a release or manually dispatched Build all run."
               exit 1
             fi
             if [ "$(jq -r '.status' <<< "$info")" = 'completed' ]; then
@@ -219,7 +232,7 @@ jobs:
 
       - name: Verify the complete RME build before uploading
         id: rme_assets
-        if: github.repository == 'Rylan-Meilutis/OrcaSlicer' && contains(env.TAG, '-rme.')
+        if: github.repository == 'Rylan-Meilutis/OrcaSlicer' && env.TAG != ''
         shell: bash
         run: |
           set -euo pipefail

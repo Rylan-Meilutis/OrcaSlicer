@@ -1,27 +1,5 @@
 name: Check profiles
 on:
-  # approve_pr_checks.yml approves these runs for first-time contributors and finds this
-  # workflow by its file name.
-  pull_request:
-    # release/* is included because pr-merge-bot.yml lets delegates merge into
-    # it, and it gates on this workflow's result. Without it a delegated merge
-    # into a release branch would run no profile validation at all.
-    branches:
-    - main
-    - release/*
-    paths:
-    - 'resources/profiles/**'
-    # orca_profile_tool.py also validates resources/printers/bambu_filament_ids.json, and
-    # both it and its tests live in scripts/, so a PR touching only those must still run
-    # this workflow.
-    - 'resources/printers/**'
-    - 'resources/info/legacy_compatible_printers.json'
-    - 'scripts/**'
-    # orca_profile_tool.py reads the variant key sets from PrintConfig.cpp, and its
-    # tests the obsolete keys, so a PR changing either must be checked against the profiles.
-    - 'src/libslic3r/PrintConfig.cpp'
-    - ".github/workflows/check_profiles.yml"
-
   workflow_dispatch:
     inputs:
       logLevel:

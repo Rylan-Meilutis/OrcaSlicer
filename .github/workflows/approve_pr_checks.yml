@@ -10,16 +10,6 @@ name: Approve PR checks
 # or run pull request code. It reads run, pull request and git tree metadata only.
 
 on:
-  # Approves the runs for a pull request's new head right away. No paths filter: clang_tidy.yml
-  # runs on every pull request into these branches.
-  pull_request_target:
-    branches:
-    - main
-    - release/*
-  # Looks at every pending run: one not listed yet when the job above looked, and all of them when
-  # pull_request_target is blocked by an Actions event policy.
-  schedule:
-  - cron: '7,17,27,37,47,57 * * * *'
   workflow_dispatch:
 
 permissions: {}

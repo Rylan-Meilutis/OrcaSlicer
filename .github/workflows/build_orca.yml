@@ -176,7 +176,6 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           $date = Get-Date -Format 'yyyyMMdd'
-          $ref = "${{ github.ref }}"
           $eventName = "${{ github.event_name }}"
           $prNumber = "${{ github.event.number }}"
 

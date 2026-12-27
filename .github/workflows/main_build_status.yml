@@ -2,10 +2,6 @@
 name: Main build status
 
 on:
-  workflow_run:
-    workflows: ["Build all"]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
 
 permissions:
