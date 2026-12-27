@@ -1,4 +1,6 @@
 #include "SequentialGantryGeometry.hpp"
+#include "NonplanarCollision.hpp"
+#include "NonplanarSelfClearance.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/Line.hpp"
@@ -15,6 +17,7 @@
 #include <vector>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <ctime>
 #include <limits>
@@ -40,6 +43,16 @@ namespace fs = boost::filesystem;
 namespace pt = boost::property_tree;
 
 namespace Slic3r {
+
+NonplanarCollision::NonplanarCollision(const Vec3d &from, const Vec3d &to,
+    const SequentialGantryGeometry &gantry, size_t band, const PrintedToolpathObstacle &hit)
+    : from(from), to(to), obstacle(hit.footprint()), obstacle_top(hit.top_z)
+{
+    if (band < gantry.slices.size()) {
+        head_band = gantry.slices[band].polygons;
+        band_height = gantry.slices[band].height;
+    }
+}
 
 namespace {
 
@@ -530,6 +543,12 @@ bool overlaps_obstacle(Polygon swept, const PrintedToolpathObstacle &obstacle,
     return !intersection_clipped(envelope, obstacle.footprint()).empty();
 }
 
+bool segment_bbox_overlaps(const Point &a, const Point &b, const BoundingBox &box)
+{
+    return std::min(a.x(), b.x()) <= box.max.x() && std::max(a.x(), b.x()) >= box.min.x() &&
+           std::min(a.y(), b.y()) <= box.max.y() && std::max(a.y(), b.y()) >= box.min.y();
+}
+
 bool swept_polygon_overlaps_centerline(const Polygon &swept,
                                        const PrintedToolpathObstacle &obstacle,
                                        double xy_clearance, bool check_containment = true)
@@ -541,15 +560,19 @@ bool swept_polygon_overlaps_centerline(const Polygon &swept,
     const double clearance_squared = double(clearance) * double(clearance);
     BoundingBox swept_bbox = get_extents(swept.points);
     swept_bbox.offset(clearance);
-    const Lines boundary = swept.lines();
-
-    for (const Line &printed : obstacle.centerline.lines()) {
-        const BoundingBox printed_bbox(Points{printed.a, printed.b});
-        if (!swept_bbox.overlap(printed_bbox))
+    // Long native walls frequently overlap a tiny sweep only in their
+    // aggregate bbox. Walk the stored vertices directly; constructing two
+    // line arrays and a heap-allocated point pair per segment dominates that
+    // case. Closed sweep, open bead, same inclusive bbox and line predicates.
+    const auto &points = obstacle.centerline.points;
+    for (size_t i = 1; i < points.size(); ++i) {
+        const Line printed(points[i - 1], points[i]);
+        if (!segment_bbox_overlaps(printed.a, printed.b, swept_bbox))
             continue;
         if (check_containment && (swept.contains(printed.a) || swept.contains(printed.b)))
             return true;
-        for (const Line &edge : boundary) {
+        for (size_t j = 0; j < swept.points.size(); ++j) {
+            const Line edge(j == 0 ? swept.points.back() : swept.points[j - 1], swept.points[j]);
             Point intersection_point;
             if (edge.intersection(printed, &intersection_point) ||
                 std::min({edge.distance_to_squared(printed.a),
@@ -562,20 +585,22 @@ bool swept_polygon_overlaps_centerline(const Polygon &swept,
     return false;
 }
 
+BoundingBox swept_bbox(const BoundingBox &shape_bbox, const Point &from, const Point &to, double xy_clearance)
+{
+    BoundingBox swept;
+    swept.merge(shape_bbox.min + from);
+    swept.merge(shape_bbox.max + from);
+    swept.merge(shape_bbox.min + to);
+    swept.merge(shape_bbox.max + to);
+    if (xy_clearance > 0.)
+        swept.offset(scale_(xy_clearance));
+    return swept;
+}
+
 bool swept_bbox_overlaps(const Polygon &shape, const Point &from, const Point &to,
                          const PrintedToolpathObstacle &obstacle, double xy_clearance)
 {
-    if (!obstacle.bbox.defined)
-        return true;
-    BoundingBox shape_bbox = get_extents(shape.points);
-    BoundingBox swept_bbox;
-    swept_bbox.merge(shape_bbox.min + from);
-    swept_bbox.merge(shape_bbox.max + from);
-    swept_bbox.merge(shape_bbox.min + to);
-    swept_bbox.merge(shape_bbox.max + to);
-    if (xy_clearance > 0.)
-        swept_bbox.offset(scale_(xy_clearance));
-    return swept_bbox.overlap(obstacle.bbox);
+    return !obstacle.bbox.defined || swept_bbox(get_extents(shape.points), from, to, xy_clearance).overlap(obstacle.bbox);
 }
 
 template<class Obstacles> const PrintedToolpathObstacle &obstacle_at(
@@ -603,35 +628,65 @@ double conservative_obstacle_top(const PrintedToolpathObstacle &obstacle)
 // This retains the actual slope, rather than raising the downhill endpoint to
 // the segment's maximum Z. At most five vertices are needed per bead segment.
 bool sloped_bead_overlaps_slice(const Vec3d &start, const Vec3d &end,
-    const SequentialGantrySlice &slice, const PrintedToolpathObstacle &obstacle,
+    const SequentialGantrySlice &slice, const BoundingBox &band_bounds, const PrintedToolpathObstacle &obstacle,
     double vertical_epsilon, double xy_clearance)
 {
+    const double reach = scale_(0.5 * obstacle.line_width + xy_clearance) + 2.;
+    const double reach_squared = reach * reach;
+    const Vec2d travel_min = start.head<2>().cwiseMin(end.head<2>()) / SCALING_FACTOR;
+    const Vec2d travel_max = start.head<2>().cwiseMax(end.head<2>()) / SCALING_FACTOR;
     for (size_t segment = 1; segment < obstacle.centerline.points.size(); ++segment) {
+        // The full parameter square lies below the contact plane when
+        // even the higher bead endpoint is below the lowest tool pose.
+        if (vertical_epsilon >= 0. && std::isfinite(vertical_epsilon) &&
+            std::min(start.z(), end.z()) + slice.height + vertical_epsilon >
+                std::max(obstacle.centerline_z[segment - 1], obstacle.centerline_z[segment]) + EPSILON)
+            continue;
+        // The obstacle's aggregate bbox may span an entire contour. Reject
+        // remote individual segments before constructing their affine contact
+        // polygon. The complete relative-XY rectangle contains every clipped
+        // parameter value, including descending moves. Extra grid units retain
+        // rounding/contact equality in the unchanged narrowphase below.
+        if (band_bounds.defined && std::isfinite(reach) && reach >= 0.) {
+            bool separated = false;
+            for (int axis = 0; axis < 2; ++axis) {
+                const double low = double(std::min(obstacle.centerline.points[segment - 1][axis],
+                                                  obstacle.centerline.points[segment][axis])) - travel_max[axis];
+                const double high = double(std::max(obstacle.centerline.points[segment - 1][axis],
+                                                   obstacle.centerline.points[segment][axis])) - travel_min[axis];
+                if (low > double(band_bounds.max[axis]) + reach + 2. ||
+                    high < double(band_bounds.min[axis]) - reach - 2.) {
+                    separated = true;
+                    break;
+                }
+            }
+            if (separated) continue;
+        }
         const double z0 = obstacle.centerline_z[segment - 1];
         const double dz = obstacle.centerline_z[segment] - z0;
         const auto above = [&](const Vec2d &parameter) {
             return z0 + parameter.y() * dz - start.z() -
                 parameter.x() * (end.z() - start.z()) - slice.height - vertical_epsilon;
         };
-        const std::vector<Vec2d> square{{0., 0.}, {1., 0.}, {1., 1.}, {0., 1.}};
+        const std::array<Vec2d, 4> square{{{0., 0.}, {1., 0.}, {1., 1.}, {0., 1.}}};
         if (std::none_of(square.begin(), square.end(), [&](const Vec2d &p) { return above(p) > 0.; }))
             continue;
-        std::vector<Vec2d> clipped;
-        clipped.reserve(5);
+        Points relative;
+        relative.reserve(6);
+        const Vec2d bead_start = obstacle.centerline.points[segment - 1].cast<double>() * SCALING_FACTOR;
+        const Vec2d bead_end = obstacle.centerline.points[segment].cast<double>() * SCALING_FACTOR;
+        const auto append = [&](const Vec2d &parameter) {
+            relative.emplace_back(Point::new_scale(bead_start + parameter.y() * (bead_end - bead_start) -
+                start.head<2>() - parameter.x() * (end.head<2>() - start.head<2>())));
+        };
         for (size_t i = 0; i < square.size(); ++i) {
             const Vec2d &a = square[i], &b = square[(i + 1) % square.size()];
             const double da = above(a), db = above(b);
             if (da >= 0.)
-                clipped.push_back(a);
+                append(a);
             if ((da < 0.) != (db < 0.))
-                clipped.push_back(a + (da / (da - db)) * (b - a));
+                append(a + (da / (da - db)) * (b - a));
         }
-        Points relative;
-        const Vec2d bead_start = obstacle.centerline.points[segment - 1].cast<double>() * SCALING_FACTOR;
-        const Vec2d bead_end = obstacle.centerline.points[segment].cast<double>() * SCALING_FACTOR;
-        for (const Vec2d &parameter : clipped)
-            relative.emplace_back(Point::new_scale(bead_start + parameter.y() * (bead_end - bead_start) -
-                start.head<2>() - parameter.x() * (end.head<2>() - start.head<2>())));
         Polygon envelope = Geometry::convex_hull(relative);
         if (envelope.points.empty())
             envelope.points = std::move(relative);
@@ -640,8 +695,6 @@ bool sloped_bead_overlaps_slice(const Vec3d &start, const Vec3d &end,
         // Conversion to integer XY truncates each coordinate by less than one
         // grid unit. Two units bound the resulting Euclidean error; this does
         // not change the vertical contact tolerance or the physical geometry.
-        const double reach = scale_(0.5 * obstacle.line_width + xy_clearance) + 2.;
-        const double reach_squared = reach * reach;
         if (std::any_of(envelope.points.begin(), envelope.points.end(), [&](const Point &p) {
                 int winding = 0;
                 for (const Polygon &shape : slice.polygons)
@@ -649,13 +702,30 @@ bool sloped_bead_overlaps_slice(const Vec3d &start, const Vec3d &end,
                 return winding != 0;
             }))
             return true;
+        const BoundingBox envelope_bounds = get_extents(envelope.points);
         for (const Polygon &shape : slice.polygons) {
             if (envelope.points.size() >= 3 && std::any_of(shape.points.begin(), shape.points.end(),
-                    [&](const Point &p) { return envelope.contains(p); }))
+                    [&](const Point &p) { return envelope_bounds.contains(p) && envelope.contains(p); }))
                 return true;
             for (size_t i = 0; i < envelope.points.size(); ++i) {
                 const Line relative_edge(envelope.points[i], envelope.points[(i + 1) % envelope.points.size()]);
-                for (const Line &edge : shape.lines()) {
+                for (size_t j = 0; j < shape.points.size(); ++j) {
+                    const Line edge(shape.points[j], shape.points[j + 1 < shape.points.size() ? j + 1 : 0]);
+                    // Axis separation is a lower bound on segment distance.
+                    // Keep equality (round-bead contact) and all uncertain
+                    // bounds in the unchanged exact predicate below.
+                    bool separated = false;
+                    if (std::isfinite(reach) && reach >= 0.)
+                        for (int axis = 0; axis < 2; ++axis) {
+                            const double gap = std::max(
+                                double(std::min(edge.a[axis], edge.b[axis])) -
+                                    double(std::max(relative_edge.a[axis], relative_edge.b[axis])),
+                                double(std::min(relative_edge.a[axis], relative_edge.b[axis])) -
+                                    double(std::max(edge.a[axis], edge.b[axis])));
+                            if (gap > reach) { separated = true; break; }
+                        }
+                    if (separated)
+                        continue;
                     Point crossing;
                     if (edge.intersection(relative_edge, &crossing) ||
                         std::min({edge.distance_to_squared(relative_edge.a), edge.distance_to_squared(relative_edge.b),
@@ -679,6 +749,7 @@ ToolheadCollision check_toolhead_clearance_impl(
     double                                    xy_clearance,
     double                                    nozzle_contact = -1.)
 {
+    if (obstacles.empty()) return {};
     if (!gantry.empty()) {
         // Public callers may supply unsorted geometry. Prove ordering once per
         // query before bounding each obstacle's reachable band prefix; retain
@@ -697,6 +768,31 @@ ToolheadCollision check_toolhead_clearance_impl(
         // Most nozzle bands are convex. Classify lazily, once per reached band
         // rather than once per printed obstacle, and retain their cheap sweep.
         std::vector<int> convex_bands(gantry.slices.size(), -1);
+        struct BandBounds { BoundingBox local, full_sweep; };
+        std::vector<BandBounds> band_bounds;
+        // Nearby beads on the same layer usually clip a travel to exactly
+        // the same interval. A concave toolhead band's signed polygon union
+        // is expensive; reuse the last one per band for this move only.
+        // Compare both clipped endpoints because a taller obstacle may see
+        // more of a rising leg (or the opposite end of a descending leg).
+        struct BandSweep {
+            Point from{0, 0}, to{0, 0};
+            Polygons polygons;
+        };
+        std::vector<BandSweep> sweeps;
+        const auto sweep_for = [&](size_t i, const Point &from, const Point &to) -> const Polygons & {
+            if (sweeps.size() <= i) sweeps.resize(i + 1);
+            auto &sweep = sweeps[i];
+            if (sweep.polygons.empty() || sweep.from != from || sweep.to != to)
+                sweep = {from, to, swept_band(gantry.slices[i].polygons, from, to)};
+            return sweep.polygons;
+        };
+        const auto bounds_for = [&](size_t i) -> BandBounds & {
+            if (band_bounds.size() <= i) band_bounds.resize(i + 1);
+            auto &bounds = band_bounds[i];
+            if (!bounds.local.defined) bounds.local = get_extents(gantry.slices[i].polygons);
+            return bounds;
+        };
         for (size_t obstacle_idx = 0; obstacle_idx < obstacles.size(); ++obstacle_idx) {
             const PrintedToolpathObstacle &obstacle = obstacle_at(obstacles, obstacle_idx);
             if (obstacle.empty())
@@ -723,21 +819,29 @@ ToolheadCollision check_toolhead_clearance_impl(
                 if (sloped) {
                     // Reject only complete conservative envelopes. The exact
                     // affine bead test below remains responsible for contact.
-                    if (slice_epsilon >= 0. &&
-                        std::min(start.z(), end.z()) + slice.height > conservative_top + EPSILON)
+                    if (slice_epsilon >= 0. && std::isfinite(slice_epsilon) &&
+                        minimum_z + slice.height + slice_epsilon > conservative_top + EPSILON)
                         continue;
+                    auto &bounds = bounds_for(slice_idx);
                     if (xy_clearance >= 0. && obstacle.bbox.defined) {
-                        const Point from_xy = segment_point(start, end, 0.);
-                        const Point to_xy = segment_point(start, end, 1.);
-                        // Two units cover the relative-XY rounding in the exact
-                        // test; one more covers rounding of the bead's bbox.
-                        if (std::none_of(slice.polygons.begin(), slice.polygons.end(), [&](const Polygon &polygon) {
-                                return swept_bbox_overlaps(polygon, from_xy, to_xy, obstacle,
-                                    xy_clearance + 3. * SCALING_FACTOR);
-                            }))
-                            continue;
+                        // Unlike clipped planar travel, every sloped broadphase
+                        // uses the same complete move. Keep two units for the
+                        // relative-XY rounding and one for the bead's bbox.
+                        const double margin = xy_clearance + 3. * SCALING_FACTOR;
+                        if (!bounds.full_sweep.defined && bounds.local.defined)
+                            bounds.full_sweep = swept_bbox(bounds.local, segment_point(start, end, 0.),
+                                                           segment_point(start, end, 1.), margin);
+                        if (bounds.full_sweep.defined && !bounds.full_sweep.overlap(obstacle.bbox)) continue;
+                        if (slice.polygons.size() != 1 || !bounds.full_sweep.defined) {
+                            const Point from_xy = segment_point(start, end, 0.);
+                            const Point to_xy = segment_point(start, end, 1.);
+                            if (std::none_of(slice.polygons.begin(), slice.polygons.end(), [&](const Polygon &polygon) {
+                                    return swept_bbox_overlaps(polygon, from_xy, to_xy, obstacle, margin);
+                                }))
+                                continue;
+                        }
                     }
-                    if (sloped_bead_overlaps_slice(start, end, slice, obstacle, slice_epsilon, xy_clearance))
+                    if (sloped_bead_overlaps_slice(start, end, slice, bounds.local, obstacle, slice_epsilon, xy_clearance))
                         return {ToolheadCollisionType::GantryGeometry, obstacle_idx, slice_idx};
                     continue;
                 }
@@ -755,23 +859,36 @@ ToolheadCollision check_toolhead_clearance_impl(
                             return swept_bbox_overlaps(polygon, from_xy, to_xy, obstacle, xy_clearance);
                         }))
                         continue;
-                    Polygons envelope = swept_band(slice.polygons, from_xy, to_xy);
-                    if (obstacle.centerline.points.size() >= 2 && obstacle.line_width > 0.) {
+                    const auto &points = obstacle.centerline.points;
+                    if (points.size() >= 2 && obstacle.line_width > 0.) {
+                        // A long perimeter may surround, but never approach,
+                        // a small sweep. Avoid constructing an exact polygon
+                        // union until at least one bead can reach its bounds.
+                        BoundingBox reach = bounds_for(slice_idx).local;
+                        reach.min += from_xy.cwiseMin(to_xy);
+                        reach.max += from_xy.cwiseMax(to_xy);
+                        reach.offset(scale_(0.5 * obstacle.line_width + std::abs(xy_clearance)) + 3);
+                        if (std::adjacent_find(points.begin(), points.end(), [&](const Point &a, const Point &b) {
+                                return segment_bbox_overlaps(a, b, reach);
+                            }) == points.end())
+                            continue;
+                        const Polygons &envelope = sweep_for(slice_idx, from_xy, to_xy);
                         // Retain the analytic round-bead distance test, rather
                         // than replacing its capsule with a tessellated offset.
                         // Containment must consider holes as part of the band;
                         // distance to any contour boundary remains occupied.
-                        if (std::any_of(obstacle.centerline.points.begin(), obstacle.centerline.points.end(),
-                                [&](const Point &point) { return contains(envelope, point); }) ||
+                        if (std::any_of(points.begin(), points.end(),
+                                [&](const Point &point) { return reach.contains(point) && contains(envelope, point); }) ||
                             std::any_of(envelope.begin(), envelope.end(), [&](const Polygon &polygon) {
                                 return swept_polygon_overlaps_centerline(polygon, obstacle, xy_clearance, false);
                             }))
                             return {ToolheadCollisionType::GantryGeometry, obstacle_idx, slice_idx};
                         continue;
                     }
-                    if (xy_clearance > 0.)
-                        envelope = offset(envelope, float(scale_(xy_clearance)), jtRound);
-                    if (!intersection_clipped(envelope, obstacle.footprint()).empty())
+                    const Polygons &envelope = sweep_for(slice_idx, from_xy, to_xy);
+                    Polygons expanded;
+                    if (xy_clearance > 0.) expanded = offset(envelope, float(scale_(xy_clearance)), jtRound);
+                    if (!intersection_clipped(xy_clearance > 0. ? expanded : envelope, obstacle.footprint()).empty())
                         return {ToolheadCollisionType::GantryGeometry, obstacle_idx, slice_idx};
                     continue;
                 }
@@ -890,38 +1007,65 @@ ToolheadCollision check_toolpath_self_clearance(
     const SequentialGantryGeometry &gantry, double layer_height,
     size_t *collision_segment, const std::function<void()> &throw_if_canceled)
 {
-    if (collision_segment != nullptr) *collision_segment = 0;
+    return NonplanarSelfClearance(gantry).check(points, line_width, layer_height, collision_segment, throw_if_canceled);
+}
+
+NonplanarSelfClearance::NonplanarSelfClearance(const SequentialGantryGeometry &geometry) : gantry(geometry)
+{
     // Leave arithmetic headroom for bead inflation, toolhead translation and
     // relative-coordinate envelopes before any conversion to scaled integers.
     // This is a representation limit, not a printer-size restriction.
     const coord_t coordinate_limit = std::numeric_limits<coord_t>::max() / 16;
-    const double coordinate_limit_mm = unscale_(double(coordinate_limit));
-    if (!std::isfinite(line_width) || line_width <= 0. ||
+    for (const auto &slice : gantry.slices)
+        for (const Polygon &polygon : slice.polygons)
+            for (const Point &point : polygon.points)
+                if (point.x() <= -coordinate_limit || point.x() >= coordinate_limit ||
+                    point.y() <= -coordinate_limit || point.y() >= coordinate_limit)
+                    return;
+    if (!gantry.validation_error().empty()) return;
+    band_bounds.reserve(gantry.slices.size());
+    cumulative_reach.reserve(gantry.slices.size());
+    double radius = 0.;
+    for (const auto &slice : gantry.slices) {
+        BoundingBox bounds;
+        for (const Polygon &polygon : slice.polygons) {
+            bounds.merge(get_extents(polygon.points));
+            for (const Point &point : polygon.points)
+                radius = std::max(radius, unscale_(point.cast<double>().norm()));
+        }
+        band_bounds.push_back(bounds);
+        cumulative_reach.push_back(radius);
+    }
+    // Validation tolerates a tiny height inversion; binary search cannot.
+    if (!std::is_sorted(gantry.slices.begin(), gantry.slices.end(),
+                        [](const auto &a, const auto &b) { return a.height < b.height; }))
+        cumulative_reach.clear();
+}
+
+double NonplanarSelfClearance::maximum_xy_reach(double height) const
+{
+    if (cumulative_reach.empty() || !std::isfinite(height)) return gantry.maximum_xy_reach(height);
+    const auto end = std::upper_bound(gantry.slices.begin(), gantry.slices.end(), height,
+        [](double z, const auto &slice) { return z < slice.height; });
+    return end == gantry.slices.begin() ? 0. : cumulative_reach[size_t(end - gantry.slices.begin()) - 1];
+}
+
+ToolheadCollision NonplanarSelfClearance::check(
+    const std::vector<Vec3d> &points, double line_width, double layer_height,
+    size_t *collision_segment, const std::function<void()> &throw_if_canceled) const
+{
+    if (collision_segment != nullptr) *collision_segment = 0;
+    const double coordinate_limit_mm = unscale_(double(std::numeric_limits<coord_t>::max() / 16));
+    if (band_bounds.empty() || !std::isfinite(line_width) || line_width <= 0. ||
         0.5 * line_width >= coordinate_limit_mm ||
         !std::isfinite(layer_height) || layer_height <= 0. ||
         std::any_of(points.begin(), points.end(), [coordinate_limit_mm](const Vec3d &p) {
             return !p.allFinite() || std::abs(p.x()) >= coordinate_limit_mm || std::abs(p.y()) >= coordinate_limit_mm;
         }))
         return {ToolheadCollisionType::GantryGeometry, 0, 0};
-    for (const auto &slice : gantry.slices)
-        for (const Polygon &polygon : slice.polygons)
-            for (const Point &point : polygon.points)
-                if (point.x() <= -coordinate_limit || point.x() >= coordinate_limit ||
-                    point.y() <= -coordinate_limit || point.y() >= coordinate_limit)
-                    return {ToolheadCollisionType::GantryGeometry, 0, 0};
-    if (!gantry.validation_error().empty())
-        return {ToolheadCollisionType::GantryGeometry, 0, 0};
     if (points.size() < 2) return {};
-
     double prefix_top = points.front().z();
     std::vector<PrintedToolpathObstacle> prefix;
-    std::vector<BoundingBox> band_bounds;
-    band_bounds.reserve(gantry.slices.size());
-    for (const auto &slice : gantry.slices) {
-        BoundingBox bounds;
-        for (const Polygon &polygon : slice.polygons) bounds.merge(get_extents(polygon.points));
-        band_bounds.push_back(bounds);
-    }
     std::vector<const PrintedToolpathObstacle *> candidates;
     for (size_t end = 1; end < points.size(); ++end) {
         if (throw_if_canceled) throw_if_canceled();
@@ -1092,6 +1236,30 @@ const Polygons &PrintedToolpathObstacle::footprint() const
     return polygons;
 }
 
+void NonplanarObstacleHistory::append_layer(const std::vector<PrintedToolpathObstacle> &obstacles)
+{
+    if (!layers.empty() && layers.back().end > obstacles.size()) clear();
+    const size_t first = layers.empty() ? 0 : layers.back().end;
+    if (first == obstacles.size()) return;
+    size_t peak = layers.empty() ? first : layers.back().peak;
+    // The first uncertain layer and everything after it stay searchable.
+    // In particular a malformed height trace must not supply a low peak.
+    for (size_t i = first; i < obstacles.size(); ++i) {
+        if (!obstacles[i].is_below(std::numeric_limits<double>::max())) return;
+        if (obstacles[i].top_z > obstacles[peak].top_z) peak = i;
+    }
+    layers.push_back({peak, obstacles.size()});
+}
+
+size_t NonplanarObstacleHistory::first_candidate(const std::vector<PrintedToolpathObstacle> &obstacles, double z) const
+{
+    if (layers.empty() || layers.back().end > obstacles.size()) return 0;
+    const auto first = std::lower_bound(layers.begin(), layers.end(), z, [&](const LayerPeak &layer, double height) {
+        return obstacles[layer.peak].is_below(height);
+    });
+    return first == layers.begin() ? 0 : (first - 1)->end;
+}
+
 bool PrintedToolpathObstacle::is_below(double minimum_z, double margin) const
 {
     if (!std::isfinite(minimum_z) || !std::isfinite(margin) || margin < 0. ||
@@ -1124,6 +1292,9 @@ ToolheadObstacleBroadphase::ToolheadObstacleBroadphase(const SequentialGantryGeo
         m_bands.push_back({slice.height, get_extents(slice.polygons)});
         m_lowest_band = std::min(m_lowest_band, slice.height);
     }
+    // validation_error permits a sub-EPSILON inversion. This auxiliary
+    // index must be sorted exactly; slice identities remain unchanged.
+    std::sort(m_bands.begin(), m_bands.end(), [](const Band &a, const Band &b) { return a.height < b.height; });
     m_valid = true;
 }
 
@@ -1160,21 +1331,28 @@ void ToolheadObstacleBroadphase::select(const Vec3d &start, const Vec3d &end,
     }
     const double minimum_z = std::min(start.z(), end.z());
     const Point from = segment_point(start, end, 0.), to = segment_point(start, end, 1.);
-    BoundingBox query;
-    for (const Band &band : m_bands) {
-        if (minimum_z + band.height > m_top + EPSILON) continue;
-        query.merge(band.bounds.min + from);
-        query.merge(band.bounds.max + from);
-        query.merge(band.bounds.min + to);
-        query.merge(band.bounds.max + to);
-    }
-    // Match the existing exact sloped-bead broadphase rounding envelope.
-    if (query.defined) query.offset(3);
     indices = m_invalid_obstacles;
-    if (query.defined)
+    if (minimum_z + m_lowest_band <= m_top + EPSILON) {
+        // Process the obstacle index in ascending Z, growing the projected
+        // rectangle only when a taller obstacle reaches the next head band.
+        // A single high point must not force every lower bead to be tested
+        // against the full carriage width. Include rounding in each band
+        // once, not once per merge.
+        size_t next_band = 0;
+        BoundingBox query;
         for (auto it = m_by_height.lower_bound(minimum_z + m_lowest_band - EPSILON);
-             it != m_by_height.end(); ++it)
-            if (query.overlap(m_obstacles[it->second].bounds)) indices.push_back(it->second);
+             it != m_by_height.end(); ++it) {
+            while (next_band < m_bands.size() && minimum_z + m_bands[next_band].height <= it->first + EPSILON) {
+                BoundingBox band = m_bands[next_band++].bounds;
+                band.offset(3);
+                query.merge(band.min + from);
+                query.merge(band.max + from);
+                query.merge(band.min + to);
+                query.merge(band.max + to);
+            }
+            if (query.defined && query.overlap(m_obstacles[it->second].bounds)) indices.push_back(it->second);
+        }
+    }
     // Height lookup visits only eligible obstacles. Restore source order after
     // XY pruning so exact predicates still report the same first collision.
     std::sort(indices.begin(), indices.end());

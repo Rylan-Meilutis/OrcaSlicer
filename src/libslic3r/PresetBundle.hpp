@@ -47,6 +47,8 @@ enum class VendorType {
 };
 namespace Slic3r {
 
+struct ReportedCapabilities;
+
 struct AMSMapInfo
 {
     /*for new ams mapping*/ // from struct FilamentInfo
@@ -429,6 +431,7 @@ public:
     void                     restore_selection(const Selection &selection);
 
     //BBS: find printer model
+    std::string get_cover_for_printer_model(const std::string &model_name, bool rme) const;
     std::string get_texture_for_printer_model(std::string model_name);
     std::string get_stl_model_for_printer_model(std::string model_name);
     std::string get_hotend_model_for_printer_model(std::string model_name);
@@ -454,8 +457,8 @@ public:
     // n is the total slot count, and growth appends at the raw tail - which is where the mixed
     // slots live. A caller adding physical filaments has to add num_mixed_filaments() on top and
     // then move the new slots ahead of the mixed tail, as Sidebar::add_custom_filament does.
-    void            set_num_filaments(unsigned int n, std::string new_col = "");
-    size_t          max_filament_colors() const;
+    void            set_num_filaments(unsigned int n, std::string new_col = "", const ReportedCapabilities *reported = nullptr);
+    size_t          max_filament_colors(const ReportedCapabilities *reported = nullptr) const;
     bool            has_fixed_filament_slots() const;
     bool            uses_logical_filament_slots() const;
     void         update_num_filaments(unsigned int to_del_flament_id);

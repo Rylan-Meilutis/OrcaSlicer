@@ -508,14 +508,15 @@ TEST_CASE("Combine brims merges touching brims", "[SkirtBrim]")
     }
 }
 
-TEST_CASE("Combine brims keeps brims of different chosen filaments apart", "[SkirtBrim]")
+TEST_CASE("Combine brims keeps brims of different chosen filaments apart", "[SkirtBrim][BrimOwnership]")
 {
-    auto [first_filament, second_filament, expected_brims] = GENERATE(table<int, int, int>({
-        { 1, 2, 2 },   // different chosen filaments -> separate
-        { 2, 2, 1 },   // same chosen filament -> merged
-        { 0, 2, 2 },   // default and chosen -> separate
+    auto [first_filament, second_filament, merge_second, expected_brims] = GENERATE(table<int, int, bool, int>({
+        { 1, 2, false, 2 },   // different chosen filaments -> separate
+        { 2, 2, false, 1 },   // same chosen filament -> merged
+        { 0, 2, false, 2 },   // default and chosen -> separate
+        { 1, 2, true,  2 },   // a singleton next to a merged pair
     }));
-    DYNAMIC_SECTION("brim filaments " << first_filament << " and " << second_filament) {
+    DYNAMIC_SECTION("brim filaments " << first_filament << " and " << second_filament << ", merge second " << merge_second) {
         TriangleMesh a = cube(20);
         a.translate(80, 80, 0);
         TriangleMesh b = cube(20);
@@ -523,21 +524,71 @@ TEST_CASE("Combine brims keeps brims of different chosen filaments apart", "[Ski
         std::vector<TriangleMesh> meshes;
         meshes.push_back(std::move(a));
         meshes.push_back(std::move(b));
-        const std::vector<std::vector<Slic3r::ConfigBase::SetDeserializeItem>> overrides {
+        std::vector<std::vector<Slic3r::ConfigBase::SetDeserializeItem>> overrides {
             { { "brim_filament_id", first_filament } },
             { { "brim_filament_id", second_filament } },
         };
+        if (merge_second) {
+            TriangleMesh c = cube(20);
+            c.translate(130, 80, 0);
+            meshes.push_back(std::move(c));
+            overrides.push_back({{"brim_filament_id", second_filament}});
+        }
         Print print;
         Model model;
         init_print(std::move(meshes), print, model, multifilament_config(2, {
             { "skirt_loops",   0 },
             { "brim_type",     "outer_only" },
             { "brim_width",    5 },
+            { "brim_object_gap", 0.1 },
+            { "initial_layer_line_width", 0.45 },
+            { "initial_layer_print_height", 0.2 },
             { "combine_brims", 1 },
         }), &overrides, /*arrange=*/false);
         print.process();
         CHECK(brim_count(print) == expected_brims);
+        // The neighboring brims must cover the gap once. Slight bead edge
+        // overlap is normal, but neither may print through the other's roads.
+        Polygons occupied;
+        for (const auto &group : print.skirt_brim_groups())
+            for (const auto &brim : group.brims) {
+                const auto lines = brim.brim.as_polylines();
+                REQUIRE_FALSE(lines.empty());
+                if (!occupied.empty())
+                    CHECK(intersection_pl(lines, occupied).empty());
+                append(occupied, brim.brim.polygons_covered_by_spacing());
+            }
+        CHECK(contains(union_(occupied), Point::new_scale(102.5, 90.), false));
     }
+}
+
+TEST_CASE("Disjoint brims keep their original paths when only their bounding boxes overlap", "[SkirtBrim][BrimOwnership]")
+{
+    // An 8 mm gap along each axis is over 11 mm across the diagonal.
+    auto a = make_cube(20., 20., 1.);
+    auto b = a;
+    a.translate(80, 80, 0);
+    b.translate(108, 108, 0);
+    const std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides {
+        {{"brim_filament_id", 1}}, {{"brim_filament_id", 2}},
+    };
+    Print print;
+    Model model;
+    init_print({std::move(a), std::move(b)}, print, model, multifilament_config(2, {
+        {"skirt_loops", 0}, {"brim_type", "outer_only"}, {"brim_width", 5.},
+        {"brim_object_gap", 0.1}, {"combine_brims", true},
+    }), &overrides, false);
+    print.process();
+    REQUIRE(brim_count(print) == 2);
+    std::vector<BoundingBox> boxes;
+    for (const auto &group : print.skirt_brim_groups())
+        for (const auto &brim : group.brims) {
+            REQUIRE(brim.instances.size() == 1);
+            const auto paths = brim.brim.as_polylines();
+            CHECK(paths == print.get_brimMap().at(brim.instances.front().object_id).as_polylines());
+            boxes.push_back(get_extents(paths));
+        }
+    CHECK(boxes.front().overlap(boxes.back()));
 }
 
 TEST_CASE("Object brims are generated per instance", "[SkirtBrim]")
@@ -696,6 +747,18 @@ TEST_CASE("Auto brim respects a user minimum wider than the model", "[SkirtBrim]
             append(paths, brim.brim.as_polylines());
     REQUIRE_FALSE(paths.empty());
     CHECK(unscale<double>(get_extents(paths).size().x()) > 58.);
+}
+
+TEST_CASE("A small squat PETG part has no heuristic brim but retains an explicit brim minimum", "[SkirtBrim][Regression]")
+{
+    const double width = GENERATE(0., 3.);
+    auto config = multifilament_config(1, {{"filament_type", "PETG"}, {"brim_type", "auto_brim"},
+        {"brim_width", width}, {"skirt_loops", 0}, {"automatic_warp_mitigation", true}});
+    Print print;
+    Model model;
+    init_print({make_cube(5., 5., 4.)}, print, model, config);
+    print.process();
+    CHECK((brim_loop_count(print) > 0) == (width > 0.));
 }
 
 TEST_CASE("Automatic warp brims retain added painted ears and larger manual widths", "[SkirtBrim][WarpMitigation]")
@@ -882,25 +945,22 @@ static TriangleMesh triangle_with_rounded_apex()
     return TriangleMesh(vertices, faces);
 }
 
-// One entry per ear. The slicer clips each ear disc against the object, so an ear is a half disc, not a
-// ring; its axis-aligned bounding box centre still identifies it, and that centre stays valid under the
-// turns used below. Coordinates are scaled, hence scaled() tolerances.
-static std::vector<Vec2d> brim_ear_centres(Print &print)
+// Interior courses are split at width changes, so neither a path nor a
+// collection item is an ear. Measure the connected deposited footprints.
+static std::pair<double, std::vector<Vec2d>> brim_ear_footprints(Print &print)
 {
     std::vector<Vec2d> centres;
+    double covered_area = 0.;
     for (const auto &kv : print.get_brimMap()) {
-        Polylines paths;
-        kv.second.collect_polylines(paths);
-        for (const Polyline &path : paths) {
-            if (path.points.empty())
-                continue;
-            const BoundingBox box    = path.bounding_box();
-            const Vec2d       centre = (box.min.cast<double>() + box.max.cast<double>()) * 0.5;
-            if (std::none_of(centres.begin(), centres.end(), [&centre](const Vec2d &e) { return (e - centre).norm() < scaled(1.); }))
-                centres.push_back(centre);
+        for (const ExPolygon &ear : union_ex(kv.second.polygons_covered_by_width())) {
+            covered_area += ear.area();
+            // Rounded ends can leave nanometre-sized Clipper slivers. Count
+            // all area but don't treat sub-micron specks as extra corners.
+            if (ear.area() < scaled(.001) * scaled(.001)) continue;
+            centres.emplace_back(get_extents(ear.contour).center().cast<double>());
         }
     }
-    return centres;
+    return {covered_area, centres};
 }
 
 // Sorted distances between every pair of ear centres: independent of where the part ends up on the plate.
@@ -940,10 +1000,10 @@ TEST_CASE("Mouse ears stay on the same corners when the object rotates", "[Skirt
         model.objects.front()->instances.front()->set_transformation(Geometry::Transformation(about_pivot));
         print.apply(model, config);
         print.process();
-        return std::make_pair(brim_loop_count(print), brim_ear_centres(print));
+        return brim_ear_footprints(print);
     };
 
-    const std::pair<size_t, std::vector<Vec2d>> base = slice_rotated(0.);
+    const auto base = slice_rotated(0.);
     REQUIRE(base.first > 0);
     // Two sharp base corners plus the rounded apex, at every orientation.
     REQUIRE(base.second.size() == 3);
@@ -951,9 +1011,9 @@ TEST_CASE("Mouse ears stay on the same corners when the object rotates", "[Skirt
 
     for (double rotation : { 37., 90., 180. }) {
         DYNAMIC_SECTION("rotation " << rotation) {
-            const std::pair<size_t, std::vector<Vec2d>> rotated = slice_rotated(rotation);
+            const auto rotated = slice_rotated(rotation);
             REQUIRE(rotated.second.size() == base.second.size());
-            CHECK(rotated.first == base.first);
+            CHECK_THAT(rotated.first, Catch::Matchers::WithinRel(base.first, 0.005));
             // The ear positions are compared up to the rigid motion the rotation applies, so the plate
             // placement the slicer chooses for the rotated footprint does not enter the comparison.
             const std::vector<double> distances = ear_centre_distances(rotated.second);

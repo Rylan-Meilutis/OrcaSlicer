@@ -6467,14 +6467,13 @@ bool SelectMachineDialog::Show(bool show)
     show_status(PrintDialogStatus::PrintStatusInit);
 
 
-    PresetBundle& preset_bundle = *wxGetApp().preset_bundle;
-    const auto& project_config = preset_bundle.project_config;
-
     const t_config_enum_values &enum_keys_map = ConfigOptionEnum<BedType>::get_enum_values();
-    const ConfigOptionEnum<BedType>* bed_type=project_config.option<ConfigOptionEnum<BedType>>("curr_bed_type");
+    const auto *plate = m_plater->get_partplate_list().get_curr_plate();
+    const BedType bed_type = plate ? plate->get_bed_type(true) :
+        wxGetApp().preset_bundle->project_config.opt_enum<BedType>("curr_bed_type");
     std::string plate_name;
     for (auto& elem : enum_keys_map) {
-        if (elem.second == bed_type->value)
+        if (elem.second == bed_type)
             plate_name = elem.first;
     }
 

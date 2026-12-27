@@ -76,6 +76,9 @@ public:
     SurfaceCollection           fill_surfaces;
     // BBS: Unspecified fill polygons, used for interecting when we don't want the infill/perimeter overlap
     ExPolygons                  fill_no_overlap_expolygons;
+    // Original broad decks detected before the region is split into surface types.
+    // Empty unless a buried infill overlap taper can apply below this layer.
+    ExPolygons                  hull_line_decks;
 
     // collection of expolygons representing the bridged areas (thus not
     // needing support material)
@@ -231,8 +234,10 @@ public:
     };
     // Additional deposited support under islands postponed until a curved shell.
     ExPolygons lslices_with_floor;
+    enum class ContourStage { Fit, Check };
+    using ContourProgress = std::function<void(ContourStage, size_t, size_t)>;
     void                    make_contour_z(const sla::IndexedMesh &mesh,
-                                           bool rejected_nonplanar_fallback = false);
+                                           bool rejected_nonplanar_fallback = false, const ContourProgress &progress = {});
     void                    make_nonplanar_top_surfaces(const sla::IndexedMesh &mesh,
                                                         const std::vector<std::vector<uint8_t>> &selected_facets,
                                                         const std::vector<std::vector<ExPolygons>> &selected_projections);

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include "slic3r/GUI/ImGuiWrapper.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/Plater.hpp"
 #include <sstream>
 #include <ios>
 #include <iomanip>
@@ -202,6 +203,17 @@ bool  NotificationManager::SlicingProgressNotification::update_state(bool paused
 	return ret;
 }
 
+// Preview measures notifications before they are drawn. Both passes need
+// the same progress and Daily Tips height, including the collapsed footer.
+void NotificationManager::SlicingProgressNotification::set_next_window_size(ImGuiWrapper &imgui)
+{
+    const float scale = imgui.get_font_size() / 15.f;
+    m_dailytips_panel->set_size(ImVec2(m_window_width - 30.f * scale, 125.f * scale));
+    const float extra_lines = float(std::max<size_t>(m_lines_count, 1) - 1);
+    m_window_height = (58.f + (m_dailytips_panel->is_expanded() ? 10.f : 0.f)) * scale +
+                      extra_lines * m_line_height + m_dailytips_panel->get_size().y;
+}
+
 void NotificationManager::SlicingProgressNotification::render(GLCanvas3D& canvas, float initial_y, bool move_from_overlay, float overlay_width, float right_margin)
 {
 	if (m_state == EState::Unknown || m_state == PopNotification::EState::Hovered)
@@ -227,24 +239,14 @@ void NotificationManager::SlicingProgressNotification::render(GLCanvas3D& canvas
 
 	Size cnv_size = canvas.get_canvas_size();
 
-	//m_window_width = 600.f * scale;
-	//if (m_sp_state == SlicingProgressNotification::SlicingProgressState::SP_COMPLETED || m_sp_state == SlicingProgressNotification::SlicingProgressState::SP_CANCELLED)
-	//	m_window_width = m_line_height * 25;
-	const ImVec2 progress_child_window_padding = ImVec2(15.f, 0.f) * scale;
-	const ImVec2 dailytips_child_window_padding = m_dailytips_panel->is_expanded() ? ImVec2(15.f, 10.f) * scale : ImVec2(15.f, 0.f) * scale;
-	const ImVec2 bottom_padding = ImVec2(0.f, 0.f) * scale;
-	const float  progress_panel_width = (m_window_width - 2 * progress_child_window_padding.x);
-	const float  progress_panel_height = (58.0f * scale) + (m_lines_count - 1) * m_line_height;
-	const float  dailytips_panel_width = (m_window_width - 2 * dailytips_child_window_padding.x);
-	const float  gcodeviewer_height = wxGetApp().plater()->get_preview_canvas3D()->get_gcode_viewer().get_legend_height();
-	//const float  dailytips_panel_height = std::min(380.0f * scale, std::max(90.0f, (cnv_size.get_height() - gcodeviewer_height - progress_panel_height - dailytips_child_window_padding.y - initial_y - m_line_height * 4)));
-	const float  dailytips_panel_height = 125.0f * scale;
-	const ImVec2 dailytips_size = ImVec2(dailytips_panel_width, dailytips_panel_height);
-	//Orca: Update the child's effective height before positioning this parent window.
-	m_dailytips_panel->set_size(dailytips_size);
+    set_next_window_size(imgui);
+    const ImVec2 progress_child_window_padding = ImVec2(15.f, 0.f) * scale;
+    const ImVec2 dailytips_child_window_padding = ImVec2(15.f, m_dailytips_panel->is_expanded() ? 10.f : 0.f) * scale;
+    const ImVec2 dailytips_size = m_dailytips_panel->get_size();
+    const float progress_panel_width = dailytips_size.x;
+    const float progress_panel_height = m_window_height - dailytips_size.y - dailytips_child_window_padding.y;
 
-	float right_gap = right_margin + (move_from_overlay ? overlay_width + m_line_height * 5 : 0);
-	m_window_height = progress_panel_height + m_dailytips_panel->get_size().y + progress_child_window_padding.y + dailytips_child_window_padding.y + bottom_padding.y;
+    const float right_gap = right_margin + (move_from_overlay ? overlay_width + m_line_height * 5 : 0);
 	m_top_y = initial_y + m_window_height;
 	m_window_pos = ImVec2((float)cnv_size.get_width() - right_gap - m_window_width, (float)cnv_size.get_height() - m_top_y);
 	imgui.set_next_window_pos(m_window_pos.x, m_window_pos.y, ImGuiCond_Always, 0.0f, 0.0f);
@@ -298,6 +300,9 @@ void NotificationManager::SlicingProgressNotification::render(GLCanvas3D& canvas
 				render_progress_close_button(button_pos, button_size);
 				if (m_sp_state == SlicingProgressState::SP_PROGRESS) {
 					render_bar(progress_bar_pos, progress_bar_size);
+                    // No status events are needed to keep the countdown live
+                    // during long geometry and clearance passes.
+                    canvas.schedule_extra_frame(1000);
 					render_cancel_button(button_pos, button_size);
 				}
 			}
@@ -313,7 +318,7 @@ void NotificationManager::SlicingProgressNotification::render(GLCanvas3D& canvas
 			m_dailytips_panel->set_position(dailytips_pos);
 			m_dailytips_panel->set_fade_opacity(m_current_fade_opacity);
 			ImGui::SetNextWindowPos(dailytips_pos);
-			if (ImGui::BeginChild(child_name.c_str(), ImVec2(dailytips_panel_width, dailytips_panel_height), false, child_window_flags)) {
+			if (ImGui::BeginChild(child_name.c_str(), dailytips_size, false, child_window_flags)) {
 				render_dailytips_panel(dailytips_pos, dailytips_size);
 			}
 			ImGui::EndChild();
@@ -401,6 +406,14 @@ void Slic3r::GUI::NotificationManager::SlicingProgressNotification::render_bar(c
 	text = stream.str();
 	ImGui::SetCursorScreenPos(text_pos);
 	imgui.text(text.c_str());
+    if (const Plater *plater = wxGetApp().plater()) {
+        const std::string timing = plater->slicing_time_status();
+        const float left = size.x - ImGui::CalcTextSize(timing.c_str()).x;
+        if (!timing.empty() && left > ImGui::CalcTextSize(text.c_str()).x + m_line_height) {
+            ImGui::SetCursorScreenPos(ImVec2(text_pos.x + left, text_pos.y));
+            ImGui::TextUnformatted(timing.c_str());
+        }
+    }
 }
 
 void NotificationManager::SlicingProgressNotification::render_dailytips_panel(const ImVec2& pos, const ImVec2& size)

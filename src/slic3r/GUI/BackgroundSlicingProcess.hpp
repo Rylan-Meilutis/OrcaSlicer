@@ -241,6 +241,9 @@ private:
     // by this method. This exception behavior is required to combine C++ exceptions with Win32 SEH exceptions
     // on the same thread.
 	void    call_process(std::exception_ptr &ex) throw();
+#ifdef __APPLE__
+    void    call_process_mac(std::exception_ptr &ex) noexcept;
+#endif
 
 #ifdef _WIN32
 	// Wrapper for Win32 structured exceptions. Win32 structured exception blocks and C++ exception blocks cannot be mixed in the same function.

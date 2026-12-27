@@ -184,6 +184,9 @@ enum class EGCodeExtrusionRole : uint8_t
       SmoothOuterWall,
       NonplanarInterlockingWall,
       ShrinkageCompensation,
+      LSeam,
+      ScarfSeam,
+      ZContouredTop,
     COUNT
 };
 

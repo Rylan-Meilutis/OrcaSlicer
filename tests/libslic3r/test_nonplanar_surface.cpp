@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Polyline.hpp"
@@ -24,12 +25,60 @@
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/NonplanarSurface.hpp"
+#include "libslic3r/NonplanarClearanceGrid.hpp"
 #include "libslic3r/SequentialGantryGeometry.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/SLA/IndexedMesh.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
 using namespace Slic3r;
+
+TEST_CASE("Curved clearance disk dilation exactly matches the bounded raster stencil",
+          "[NonplanarSurface][NonplanarClearanceGrid]")
+{
+    const int radius = GENERATE(0, 1, 2, 4, 12);
+    const auto box = GENERATE(std::array<int, 4>{0, 12, 0, 8},
+                             std::array<int, 4>{2, 9, 1, 6},
+                             std::array<int, 4>{5, 5, 2, 7},
+                             std::array<int, 4>{1, 10, 4, 4},
+                             std::array<int, 4>{12, 12, 8, 8});
+    CAPTURE(radius, box);
+    constexpr int width = 13, height = 9;
+    constexpr float empty = -1e30f, untouched = 123456.f;
+    std::vector<float> top(width * height), relative(width * height);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x) {
+            const size_t i = size_t(y) * width + x;
+            // Large values outside the host must never enter its dilation.
+            const bool outside = x < box[0] || x > box[1] || y < box[2] || y > box[3];
+            top[i] = outside ? 1e20f : i % 7 == 0 ? empty : float(int(i * 17 % 31) - 15);
+            relative[i] = outside ? 1e20f : i % 3 == 0 ? empty : -float(i % 11) * 0.125f;
+        }
+    std::vector<float> flat(top.size(), untouched), flat_relative(top.size(), untouched);
+    auto expected = flat, expected_relative = flat_relative;
+    const NonplanarClearanceDisk disk(radius);
+    for (int y = box[2]; y <= box[3]; ++y) {
+        disk.filter_row(top.data(), relative.data(), flat.data(), flat_relative.data(),
+                        width, y, box[0], box[1], box[2], box[3], empty);
+        for (int x = box[0]; x <= box[1]; ++x) {
+            float m = empty, mr = empty;
+            for (int dy = -radius; dy <= radius; ++dy)
+                for (int dx = -radius; dx <= radius; ++dx) {
+                    if (dx * dx + dy * dy > radius * radius) continue;
+                    const int qx = x + dx, qy = y + dy;
+                    if (qx < box[0] || qx > box[1] || qy < box[2] || qy > box[3]) continue;
+                    m = std::max(m, top[size_t(qy) * width + qx]);
+                    mr = std::max(mr, relative[size_t(qy) * width + qx]);
+                }
+            expected[size_t(y) * width + x] = m;
+            expected_relative[size_t(y) * width + x] = mr;
+        }
+    }
+    // This is an optimization-only change: identical values, including signed
+    // zero and the unmodified host exterior, are required rather than a tolerance.
+    CHECK(std::memcmp(flat.data(), expected.data(), flat.size() * sizeof(float)) == 0);
+    CHECK(std::memcmp(flat_relative.data(), expected_relative.data(), flat_relative.size() * sizeof(float)) == 0);
+}
 
 TEST_CASE("Native closed wall seam rotation preserves every directed segment and flow",
           "[NonplanarSurface][NativeWallSeam]")
@@ -109,6 +158,16 @@ TEST_CASE("Non-planar transitions do not lift unnecessarily or accept invalid he
     const auto route = plan_nonplanar_transition({0., 0., 1.}, {10., 0., 1.}, 9., 10., 0.05, clear);
     REQUIRE(route.size() == 2);
     CHECK_THAT(route.back().z(), Catch::Matchers::WithinAbs(1., 1e-8));
+    // Adjacent strokes can clear each other with a small lift even if a
+    // taller part elsewhere would put a global hop beyond the Z ceiling.
+    const auto nearby = [](const Vec3d &a, const Vec3d &b) {
+        return a.x() == b.x() || std::min(a.z(), b.z()) > 1.03;
+    };
+    const auto hop = plan_nonplanar_transition({0., 0., 1.}, {.4, 0., 1.}, 10., 10., .05, nearby);
+    REQUIRE(hop.size() == 4);
+    CHECK_THAT(hop[1].z(), Catch::Matchers::WithinAbs(1.05, 1e-8));
+    for (size_t i = 1; i < hop.size(); ++i)
+        CHECK(nearby(hop[i - 1], hop[i]));
     for (double z : {-1., 11., std::numeric_limits<double>::quiet_NaN()})
         CHECK(plan_nonplanar_transition({0., 0., 1.}, {10., 0., z}, 3., 10., 0.05, clear).empty());
 }

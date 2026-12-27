@@ -8,6 +8,8 @@
 #include "ExtrusionEntity.hpp"
 #include "ExtrusionEntityCollection.hpp"
 #include "Feature/FuzzySkin/FuzzySkin.hpp"
+#include "Layer.hpp"
+#include "NonplanarTopSlice.hpp"
 #include "Polygon.hpp"
 #include "Polyline.hpp"
 #include "Point.hpp"
@@ -22,6 +24,7 @@
 #include "Geometry.hpp"
 #include "Line.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cassert>
 #include <cstddef>
@@ -190,25 +193,15 @@ using PerimeterGeneratorLoops = std::vector<PerimeterGeneratorLoop>;
 
 template<class _T>
 static bool detect_steep_overhang(const PrintRegionConfig *config,
-                                  bool                     is_contour,
                                   const BoundingBox       &extrusion_bboxs,
                                   double                   extrusion_width,
-                                  const _T                 extrusion,
-                                  const ExPolygons        *lower_slices,
-                                  bool                    &steep_overhang_contour,
-                                  bool                    &steep_overhang_hole)
+                                  const _T                &extrusion,
+                                  const ExPolygons        *lower_slices)
 {
     double threshold = config->overhang_reverse_threshold.get_abs_value(extrusion_width);
     // Special case: reverse on every even (from GUI POV) layer
-    if (threshold < EPSILON) {
-        if (is_contour) {
-            steep_overhang_contour = true;
-        } else {
-            steep_overhang_hole = true;
-        }
-
+    if (threshold < EPSILON)
         return true;
-    }
 
     Polygons lower_slcier_chopped = ClipperUtils::clip_clipper_polygons_with_subject_bbox(*lower_slices, extrusion_bboxs, true);
 
@@ -217,18 +210,7 @@ static bool detect_steep_overhang(const PrintRegionConfig *config,
 
     auto limiton_polygons = offset(lower_slcier_chopped, float(scale_(off)));
 
-    auto remain_polylines = diff_pl(extrusion, limiton_polygons);
-    if (!remain_polylines.empty()) {
-        if (is_contour) {
-            steep_overhang_contour = true;
-        } else {
-            steep_overhang_hole = true;
-        }
-
-        return true;
-    }
-
-    return false;
+    return !diff_pl(extrusion, limiton_polygons).empty();
 }
 
 static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perimeter_generator, const PerimeterGeneratorLoops &loops, ThickPolylines &thin_walls,
@@ -303,11 +285,9 @@ static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perime
             }
             // Detect steep overhang
             // Skip the check if we already found steep overhangs
-            bool found_steep_overhang = (loop.is_contour && steep_overhang_contour) || (!loop.is_contour && steep_overhang_hole);
-            if (overhangs_reverse && !found_steep_overhang) {
-                detect_steep_overhang(perimeter_generator.config, loop.is_contour, bbox, extrusion_width, Polygons{polygon}, perimeter_generator.lower_slices,
-                                      steep_overhang_contour, steep_overhang_hole);
-            }
+            bool &steep = loop.is_contour ? steep_overhang_contour : steep_overhang_hole;
+            if (overhangs_reverse && !steep)
+                steep = detect_steep_overhang(perimeter_generator.config, bbox, extrusion_width, Polygons{polygon}, perimeter_generator.lower_slices);
 
             Polylines remain_polines;
 
@@ -513,6 +493,34 @@ struct PerimeterGeneratorArachneExtrusion
     bool is_contour = false;
 };
 
+static bool has_steep_overhang(const PerimeterGenerator &generator, const ExtrusionPaths &paths)
+{
+    std::map<double, Polylines> by_width;
+    for (const ExtrusionPath &path : paths)
+        by_width[path.width].emplace_back(path.polyline.to_polyline());
+    const auto check = [&](const auto &group) {
+        return detect_steep_overhang(generator.config, get_extents(group.second), group.first,
+                                     group.second, generator.lower_slices);
+    };
+    if (generator.nonplanar_clearance_boundary.empty() || by_width.size() < 16)
+        return std::any_of(by_width.cbegin(), by_width.cend(), check);
+
+    // The cut edge of a curved shell may contain hundreds of Arachne widths.
+    // Each uses its original bounding box, offset and clipping operation.
+    // The only output is whether any width requires reversing the loops.
+    constexpr size_t workers = 4;
+    std::atomic<bool> steep{false};
+    tbb::parallel_for(size_t(0), workers, [&](size_t worker) {
+        size_t index = by_width.size() * worker / workers;
+        const size_t end = by_width.size() * (worker + 1) / workers;
+        auto it = std::next(by_width.cbegin(), index);
+        for (; index < end && !steep.load(std::memory_order_relaxed); ++index, ++it)
+            if (check(*it))
+                steep.store(true, std::memory_order_relaxed);
+    });
+    return steep.load(std::memory_order_relaxed);
+}
+
 static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& perimeter_generator, std::vector<PerimeterGeneratorArachneExtrusion>& pg_extrusions,
     bool &steep_overhang_contour, bool &steep_overhang_hole)
 {
@@ -585,30 +593,9 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
             }
             // Detect steep overhang
             // Skip the check if we already found steep overhangs
-            bool found_steep_overhang = (pg_extrusion.is_contour && steep_overhang_contour) || (!pg_extrusion.is_contour && steep_overhang_hole);
-            if (overhangs_reverse && !found_steep_overhang) {
-                std::map<double, ExtrusionPaths> recognization_paths;
-                for (const ExtrusionPath &path : paths) {
-                    if (recognization_paths.count(path.width))
-                        recognization_paths[path.width].emplace_back(std::move(path));
-                    else
-                        recognization_paths.insert(std::pair<double, ExtrusionPaths>(path.width, {std::move(path)}));
-                }
-                for (const auto &it : recognization_paths) {
-                    Polylines be_clipped;
-
-                    for (const ExtrusionPath &p : it.second) {
-                        be_clipped.emplace_back(p.polyline.to_polyline());
-                    }
-
-                    BoundingBox extrusion_bboxs = get_extents(be_clipped);
-
-                    if (detect_steep_overhang(perimeter_generator.config, pg_extrusion.is_contour, extrusion_bboxs, it.first, be_clipped, perimeter_generator.lower_slices,
-                        steep_overhang_contour, steep_overhang_hole)) {
-                        break;
-                    }
-                }
-            }
+            bool &steep = pg_extrusion.is_contour ? steep_overhang_contour : steep_overhang_hole;
+            if (overhangs_reverse && !steep)
+                steep = has_steep_overhang(perimeter_generator, paths);
 
             // get overhang paths by checking what parts of this loop fall
             // outside the grown lower slices (thus where the distance between
@@ -2978,6 +2965,13 @@ void PerimeterGenerator::process_arachne()
     // of islands (e.g. by colour painting) otherwise ran on one thread - and the outputs are then committed in the
     // original island order, which is what the extra overhang perimeters (applied to the last island's loops and to
     // all fill surfaces so far) depend on.
+    // The temporary native-width probe consumes only the maximum bead
+    // width. Classify overhang paths normally, but skip the extra steepness
+    // check used solely to reverse finished loops. Full native validation
+    // and committed perimeters always use the configured direction.
+    const LayerRegion *region = compatible_regions && !compatible_regions->empty() ? compatible_regions->front() : nullptr;
+    const bool check_direction = config->overhang_reverse &&
+        (!region || !region->layer() || !nonplanar_width_probe(*region->layer()));
     struct ArachneSurfaceResult
     {
         ExtrusionEntityCollection loops;
@@ -3476,15 +3470,10 @@ void PerimeterGenerator::process_arachne()
                 }
             }
 
-            bool steep_overhang_contour = false;
-            bool steep_overhang_hole    = false;
-            if (!config->overhang_reverse) {
-                // Skip steep overhang detection no reverse is specified
-                steep_overhang_contour = true;
-                steep_overhang_hole    = true;
-            }
+            bool steep_overhang_contour = !check_direction;
+            bool steep_overhang_hole    = !check_direction;
             if (ExtrusionEntityCollection extrusion_coll = traverse_extrusions(*this, ordered_extrusions, steep_overhang_contour, steep_overhang_hole); !extrusion_coll.empty()) {
-                if (config->overhang_reverse) {
+                if (check_direction) {
                     reorient_perimeters(extrusion_coll, steep_overhang_contour, steep_overhang_hole,
                                         this->config->overhang_reverse_internal_only);
                 }

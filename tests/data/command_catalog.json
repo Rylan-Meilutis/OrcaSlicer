@@ -7735,7 +7735,8 @@
        "temperature",
        "pressure_advance",
        "acceleration",
-       "jerk"
+       "jerk",
+       "thermal_stress"
       ],
       "type": "string"
      },

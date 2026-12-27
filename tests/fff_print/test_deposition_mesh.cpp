@@ -6,6 +6,7 @@
 #include "libslic3r/GCode/DepositionMesh.hpp"
 #include "libslic3r/GCode/DepositionGeometry.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
@@ -433,10 +434,8 @@ TEST_CASE("Deposition snapshots include tower and support independent of preview
 
 TEST_CASE("Parsed arc extrusions are reconstructed as interpolated segments", "[DepositionMesh]")
 {
-    const bool was_bbl=GCodeProcessor::s_IsBBLPrinter;
-    const ScopeGuard restore([was_bbl]{GCodeProcessor::s_IsBBLPrinter=was_bbl;});
-    GCodeProcessor::s_IsBBLPrinter=false;
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     processor.process_buffer("G90\nM83\n;TYPE:Outer wall\n;WIDTH:0.4\n;HEIGHT:0.2\nG1 X10 Y10 Z0.2\nG2 X12 Y10 I1 J0 E0.1 F600\n");
     const auto s=DepositionMesh::snapshot(processor.get_result());
@@ -529,6 +528,7 @@ TEST_CASE("A saved G-code project can be benchmarked without writing geometry", 
         throw std::invalid_argument("OBJ project benchmark requires the full unfiltered snapshot.");
     const auto start=std::chrono::steady_clock::now();
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.process_file(path);
     const auto &moves=processor.get_result().moves;
     std::size_t slopes=0;

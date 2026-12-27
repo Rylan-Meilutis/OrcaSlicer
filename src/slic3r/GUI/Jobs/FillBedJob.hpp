@@ -5,6 +5,7 @@
 #include "slic3r/GUI/Jobs/Job.hpp"
 #include "libslic3r/Arrange.hpp"
 #include "libslic3r/Point.hpp"
+#include "libslic3r/PrintConfig.hpp"
 #include <exception>
 
 namespace Slic3r { namespace GUI {
@@ -16,6 +17,8 @@ class FillBedJob : public Job
     int     m_object_idx = -1;
     // ORCA: Source instance of the copies.
     int     m_instance_idx = 0;
+    int     m_curved_plate = -1;
+    DynamicPrintConfig m_gantry_config;
 
     using ArrangePolygon  = arrangement::ArrangePolygon;
     using ArrangePolygons = arrangement::ArrangePolygons;

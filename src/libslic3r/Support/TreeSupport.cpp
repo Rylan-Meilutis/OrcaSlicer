@@ -1949,15 +1949,17 @@ void TreeSupport::generate_toolpaths()
                                             Point::new_scale(bounds.min.x() - gap, bounds.max.y() + gap) - instance.shift});
                                         keepout.push_back(std::move(obstacle));
                                     }
-                            const auto shelf = plan_tree_support_arc_shelf(poly, grounded_support, keepout,
+                            const auto shelves = plan_tree_support_arc_shelf_candidates(poly, grounded_support, keepout,
                                 object_config.support_tree_arc_shelf_max_span.value, interface_base_flow.width());
-                            if (shelf) {
-                                Polylines deposited;
-                                ts_layer->support_fills.collect_polylines(deposited);
-                                const FillProgressCallback progress = [this](FillProgressStage, size_t, size_t) {
-                                    throw_on_cancel();
-                                };
-                                Polylines paths = generate_tree_support_arc_shelf_paths(*shelf, poly,
+                            Polylines deposited;
+                            ts_layer->support_fills.collect_polylines(deposited);
+                            const FillProgressCallback progress = [this](FillProgressStage, size_t, size_t) {
+                                throw_on_cancel();
+                            };
+                            bool replaced_floor = false;
+                            for (const TreeSupportArcShelf &shelf : shelves) {
+                                throw_on_cancel();
+                                Polylines paths = generate_tree_support_arc_shelf_paths(shelf, poly,
                                     interface_base_flow, m_print_config->resolution.value, &progress, deposited);
                                 if (!paths.empty()) {
                                     auto shelf_fills = std::make_unique<ExtrusionEntityCollection>();
@@ -1975,9 +1977,12 @@ void TreeSupport::generate_toolpaths()
                                     ts_layer->support_fills.entities.push_back(shelf_fills.release());
                                     ts_layer->support_fills.no_sort = true;
                                     has_arc_shelf = true;
-                                    continue;
+                                    replaced_floor = true;
+                                    break;
                                 }
                             }
+                            if (replaced_floor)
+                                continue;
                         }
                         fill_expolygons_generate_paths(ts_layer->support_fills.entities, polys,
                             filler_interface.get(), fill_params, interface_role, interface_base_flow);

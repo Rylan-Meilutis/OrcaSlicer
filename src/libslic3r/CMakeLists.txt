@@ -80,6 +80,7 @@ set(lisbslic3r_sources
     ArcFitter.cpp
     ArcFitter.hpp
     Arrange.cpp
+    NonplanarArrange.cpp
     Arrange.hpp
     BlacklistedLibraryCheck.cpp
     BlacklistedLibraryCheck.hpp
@@ -192,6 +193,10 @@ set(lisbslic3r_sources
     Fill/FillCornerSmoothing.cpp
     Fill/FillCornerSmoothing.hpp
     Fill/Fill.cpp
+    Fill/DeckDensity.cpp
+    Fill/DeckDensity.hpp
+    Fill/DeckZones.cpp
+    Fill/DeckZones.hpp
     Fill/FillCrossHatch.cpp
     Fill/FillCrossHatch.hpp
     Fill/FillGyroid.cpp
@@ -288,6 +293,11 @@ set(lisbslic3r_sources
     GCode/ConflictChecker.hpp
     GCode/CoolingBuffer.cpp
     GCode/CoolingBuffer.hpp
+    GCode/BridgeSupport.cpp
+    GCode/BridgeSupport.hpp
+    GCode/WallTiming.cpp
+    GCode/WallTiming.hpp
+    GCode/PlanarSegments.hpp
     GCode/ArcCooling.hpp
     GCode/LocalExtrusionGroups.hpp
     GCode/ExclusionVolumePathCheck.cpp
@@ -352,6 +362,10 @@ set(lisbslic3r_sources
     ThermomechanicalLayerPreview.hpp
     ThermomechanicalLayerPreview.cpp
     ThermalAirflow.cpp
+    ThermalCurl.hpp
+    ThermalCurl.cpp
+    BedSurface.hpp
+    BedSurface.cpp
     ThermalAirflow.hpp
     ThermalAirflowTiming.cpp
     ThermalAirflowTiming.hpp
@@ -442,6 +456,8 @@ set(lisbslic3r_sources
     GCode/Thumbnails.hpp
     GCode/ToolOrdering.cpp
     GCode/ToolOrdering.hpp
+    GCode/NonplanarService.cpp
+    GCode/NonplanarService.hpp
     GCode/ToolMapping.hpp
     GCode/ToolMapping.cpp
     GCode/LearnedTiming.hpp
@@ -647,6 +663,8 @@ set(lisbslic3r_sources
     SlicingAdaptive.hpp
     Slicing.cpp
     Slicing.hpp
+    SlicingTimeEstimator.cpp
+    SlicingTimeEstimator.hpp
     SourceDateEpoch.cpp
     SourceDateEpoch.hpp
     Support/BeltFloorContext.cpp
@@ -658,6 +676,10 @@ set(lisbslic3r_sources
     Support/SupportMaterial.hpp
     Support/SupportParameters.hpp
     Support/TypedSupportPaint.hpp
+    Support/AutomaticSupportPaint.hpp
+    Support/AutomaticSupportPaint.cpp
+    Support/SupportFin.hpp
+    Support/SupportFin.cpp
     Format/SupportPaint.hpp
     Support/SupportSpotsGenerator.cpp
     Support/SupportSpotsGenerator.hpp

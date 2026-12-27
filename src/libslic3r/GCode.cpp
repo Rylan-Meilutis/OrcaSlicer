@@ -1,15 +1,21 @@
 #include "ArcFitter.hpp"
 #include "libslic3r/SequentialGantryGeometry.hpp"
+#include "libslic3r/NonplanarSelfClearance.hpp"
+#include "libslic3r/NonplanarCollision.hpp"
 #include "libslic3r/Surface.hpp"
 #include <array>
 #include <boost/algorithm/string/trim.hpp>
 #include <tuple>
+#include <typeinfo>
 #include "BoundingBox.hpp"
+#include "BrickCourseRamps.hpp"
 #include "Circle.hpp"
 #include "Config.hpp"
 #include "GCode/GCodeProcessor.hpp"
 #include "GCode/DepositionSection.hpp"
 #include "Flow.hpp"
+#include "Fill/DeckDensity.hpp"
+#include "Fill/FillArcOverhang.hpp"
 #include "GCode/ThumbnailData.hpp"
 #include "GCode/ToolOrdering.hpp"
 #include "GCode/SpiralVase.hpp"
@@ -23,6 +29,7 @@
 #include "GCode/WipePathHelpers.hpp"
 #include "GCode/ArcCooling.hpp"
 #include "GCode/LocalExtrusionGroups.hpp"
+#include "GCode/WallTiming.hpp"
 #include "GCode/FeatureTemperature.hpp"
 #include "GCodeReader.hpp"
 #include "GCodeWriter.hpp"
@@ -42,6 +49,9 @@
 #include "IMEXHelpers.hpp"
 #include "GCode.hpp"
 #include "NonplanarGantryGeometry.hpp"
+#include "NonplanarTopSlice.hpp"
+#include "GCode/NonplanarService.hpp"
+#include "GCode/BridgeSupport.hpp"
 #include "GCode/ToolMapping.hpp"
 #include "GCode/DepositionProvenance.hpp"
 #include "ThermoelasticSourceOwnership.hpp"
@@ -64,6 +74,7 @@
 #include "GCode/WipeTower2.hpp"
 #include "ShortestPath.hpp"
 #include "SourceDateEpoch.hpp"
+#include "Support/SupportFin.hpp"
 #include "GCode/OrderingStrategies.hpp"
 #include "Print.hpp"
 #include "Utils.hpp"
@@ -233,6 +244,11 @@ static const size_t g_max_label_object = 64;
 static uint64_t toolhead_clearance_grid_key(int x, int y)
 {
     return (uint64_t(uint32_t(x)) << 32) | uint32_t(y);
+}
+
+static int toolhead_clearance_grid_coord(coord_t value)
+{
+    return int(std::floor(unscale_(value) / 2.)); // Cells are 2 mm wide.
 }
 
 static bool has_variable_z_path(const ExtrusionEntity &entity)
@@ -1570,11 +1586,13 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         const Vec2d position_before_change_gcode = gcodegen.point_to_gcode(gcodegen.last_pos()) - plate_origin_2d.cast<double>();
 
         std::string toolchange_command;
-        if (tcr.priming || (new_filament_id >= 0 && gcodegen.writer().need_toolchange(new_filament_id)))
+        if (tcr.priming || (new_filament_id >= 0 && gcodegen.writer().need_toolchange(new_filament_id))) {
+            gcodegen.m_supported_bridge_fan = false;
             // Orca: null-safe, layer-aware nozzle lookup — group_result may be null on
             // non-multi-nozzle paths (the helper falls back to the extruder id).
             toolchange_command = gcodegen.writer().toolchange(new_filament_id,
                 nozzle_id_for_gcode_placeholder(group_result, new_filament_id, new_extruder_id, m_layer_idx));
+        }
         if (!custom_gcode_changes_tool(toolchange_gcode_str, gcodegen.writer().toolchange_prefix(), new_filament_id))
             toolchange_gcode_str += toolchange_command;
         else {
@@ -2894,6 +2912,8 @@ static void set_mass_locator(GCodeProcessor &processor, const Print &print)
         std::vector<IslandLocator>       islands;
         // Per instance, whether its widened box reaches another's, so that the box of an island proves nothing.
         std::vector<bool> crowded;
+        std::shared_ptr<const ExPolygons> roof;
+        std::optional<IslandLocator>      roof_locator;
     };
     std::vector<Object>                           objects;
     std::vector<GCodeProcessorResult::ObjectMass> object_masses;
@@ -2924,7 +2944,10 @@ static void set_mass_locator(GCodeProcessor &processor, const Print &print)
             count = 0;
             bodies.assign(layers.size(), {});
         }
-        Object &o = objects.emplace_back(Object{ object, int(object_masses.size()), count, bodies_total, {}, std::move(bodies), {}, {} });
+        Object &o = objects.emplace_back(Object{ object, int(object_masses.size()), count, bodies_total, {}, std::move(bodies), {}, {},
+                                                  nonplanar_top_footprint(*object), {} });
+        if (o.roof && !o.roof->empty())
+            o.roof_locator.emplace(*o.roof, scaled<coord_t>(1.), false);
         object_masses.resize(object_masses.size() + object->instances().size());
         const ModelInstancePtrs &model_instances = object->model_object()->instances;
         for (size_t instance = 0; instance < object->instances().size(); ++instance) {
@@ -2969,10 +2992,10 @@ static void set_mass_locator(GCodeProcessor &processor, const Print &print)
         size_t object{ 0 }, instance{ 0 }, layer{ 0 }, island{ 0 };
     };
     auto locate = [objects = std::move(objects), footprints = std::move(boxes),
-                   last = std::optional<Hit>()](const Vec3d &point, bool support) mutable -> GCodeProcessor::MassLocation {
+                   last = std::optional<Hit>()](const Vec3d &point, ExtrusionRole role) mutable -> GCodeProcessor::MassLocation {
         // Supports stand below and around their object: the instance whose footprint holds the point, the one whose center
         // is nearest among several, else the nearest footprint.
-        if (support) {
+        if (is_support(role)) {
             const Point p(scaled(point.x()), scaled(point.y()));
             int         found  = -1;
             bool        inside = false;
@@ -3031,6 +3054,27 @@ static void set_mass_locator(GCodeProcessor &processor, const Print &print)
                     nearest  = hit;
                 }
             }
+        }
+        // A curved shell replaces native slices, and may rise above the last one. In that case
+        // locate its actual projected footprint, not the bounding box of a nearby planar body.
+        if (role == erNonplanarSurface) {
+            int owner = -1;
+            for (size_t object = 0; object < objects.size(); ++object) {
+                const Object &o = objects[object];
+                if (!o.roof_locator)
+                    continue;
+                for (size_t instance = 0; instance < o.object->instances().size(); ++instance) {
+                    const auto [island, d] = o.roof_locator->find(local(object, instance), true);
+                    if (island >= 0 && d < distance) {
+                        distance = d;
+                        owner    = o.first_instance + int(instance);
+                        if (d == 0.)
+                            return { owner, -1 };
+                    }
+                }
+            }
+            if (owner >= 0)
+                return { owner, -1 };
         }
         return nearest ? location(*nearest) : GCodeProcessor::MassLocation{};
     };
@@ -3725,6 +3769,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     m_last_layer_accumulated_mass = 0.0;
     m_is_role_based_fan_on.fill(false);
     m_role_based_fan_marker_layer.fill(-1);
+    m_supported_bridge_fan = false;
     m_arc_overhang_stabilization_until.clear();
     m_feature_temperature.reset();
     m_arc_overhang_overhang_start.clear();
@@ -3735,6 +3780,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     m_dissimilar_model_contact_layer = nullptr;
     m_dissimilar_model_footprints.clear();
     m_nonplanar_transition_planning = false;
+    m_nonplanar_shell_on_current_layer = false;
     m_writer.set_slice_frame(Transform3d::Identity());
     // Ordinary contouring needs ordered occupancy only on a variable-Z layer
     // and on the physical layer immediately below it. Building grids for every
@@ -3783,6 +3829,8 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
             print.config().nozzle_diameter.values.end());
         m_toolhead_clearance_geometry.set_nozzle_tip_diameter(nozzle_diameter);
     }
+    m_toolhead_self_clearance.emplace(m_toolhead_clearance_geometry);
+    m_toolhead_history.clear();
     m_toolhead_clearance_fallback = make_nonplanar_clearance_cone(print.config());
     m_toolhead_clearance_previous_obstacles.clear();
     m_toolhead_clearance_obstacles.clear();
@@ -3792,11 +3840,23 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
     m_toolhead_clearance_top_z = -std::numeric_limits<double>::max();
     m_toolhead_clearance_record_this_layer = false;
     m_nonplanar_clearance_active_this_layer = false;
+    m_nonplanar_handoff_z = 0.;
     m_nonplanar_validated_endpoint.reset();
     m_nonplanar_pending_departure.reset();
 
     m_fan_mover.reset();
     m_ordering_cache.clear();
+    m_bridge_support.reset();
+    m_wall_timing.reset();
+    bool track_logical_tools = false;
+    for (size_t i = 0; i < print.num_print_regions(); ++i) {
+        const auto &config = print.get_print_region(i).config();
+        if (config.localized_shrinkage_strategy.value != LocalizedShrinkageStrategy::StrengthPreserving)
+            continue;
+        if (config.strength_wall_timing.value && !m_wall_timing)
+            m_wall_timing.emplace();
+        track_logical_tools |= config.strength_deck_cooling.value;
+    }
 
     // Belt printer: initialize belt-specific writer via virtual hook.
     this->init_belt_writer(print);
@@ -4061,7 +4121,7 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
 
     int extruder_id = get_extruder_id(initial_extruder_id);
 
-    m_cooling_buffer = make_unique<CoolingBuffer>(*this);
+    m_cooling_buffer = make_unique<CoolingBuffer>(*this, track_logical_tools);
     m_cooling_buffer->set_current_extruder(initial_extruder_id, extruder_id);
 
     // Orca: Initialise AdaptivePA processor filter
@@ -4773,6 +4833,9 @@ void GCode::_do_export(Print& print, GCodeOutputStream &file, ThumbnailsGenerato
             file.write("M979 S0 ; return dock fan to firmware manual mode\n");
     }
     std::string machine_start_gcode = this->placeholder_parser_process("machine_start_gcode", print.config().machine_start_gcode.value, initial_extruder_id);
+    m_nonplanar_service_tools.clear();
+    if (m_nonplanar_transition_planning && nonplanar_bounded_service_requested(print.config()))
+        m_nonplanar_service_tools = nonplanar_calibrated_tools(machine_start_gcode);
     if (print.config().gcode_flavor != gcfKlipper) {
         // Set bed temperature if the start G-code does not contain any bed temp control G-codes.
         this->_print_first_layer_bed_temperature(file, print, machine_start_gcode, initial_extruder_id, true);
@@ -5650,7 +5713,8 @@ void GCode::process_layers(
     );
 
     const auto fan_mover = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
-            [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {
+            [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer,
+             track_tools = m_cooling_buffer->tracks_logical_tools()](std::string in)->std::string {
 
         CNumericLocalesSetter locales_setter;
 
@@ -5662,7 +5726,7 @@ void GCode::process_layers(
                     config.fan_speedup_time.value > 0,
                     config.use_relative_e_distances.value,
                     config.fan_speedup_overhangs.value,
-                    (float)config.fan_kickstart.value));
+                    (float)config.fan_kickstart.value, track_tools));
             //flush as it's a whole layer
             return fan_mover->process_gcode(in, true);
         }
@@ -5748,7 +5812,8 @@ void GCode::process_layers(
     );
 
     const auto fan_mover = tbb::make_filter<std::string, std::string>(slic3r_tbb_filtermode::serial_in_order,
-        [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer](std::string in)->std::string {
+        [&fan_mover = this->m_fan_mover, &config = this->config(), &writer = this->m_writer,
+         track_tools = m_cooling_buffer->tracks_logical_tools()](std::string in)->std::string {
 
         if (config.fan_speedup_time.value != 0 || config.fan_kickstart.value > 0) {
             if (fan_mover.get() == nullptr)
@@ -5758,7 +5823,7 @@ void GCode::process_layers(
                     config.fan_speedup_time.value > 0,
                     config.use_relative_e_distances.value,
                     config.fan_speedup_overhangs.value,
-                    (float)config.fan_kickstart.value));
+                    (float)config.fan_kickstart.value, track_tools));
             //flush as it's a whole layer
             return fan_mover->process_gcode(in, true);
         }
@@ -5853,6 +5918,10 @@ PlaceholderParserIntegration &ppi = m_placeholder_parser_integration;
         }
         std::string output = ppi.parser.process(templ, current_filament_id, config_override, &ppi.output_config, &ppi.context);
         ppi.validate_output_vector_variables();
+        // A filament script may run long before the first curved layer. A
+        // later offset edit invalidates the startup service contract too.
+        if (!m_nonplanar_service_tools.empty() && nonplanar_service_calibration_changed(output))
+            m_nonplanar_service_tools.clear();
         if (m_nonplanar_transition_planning &&
             (name == "before_layer_change_gcode" || name == "layer_change_gcode" ||
              name == "time_lapse_gcode" || name == "printing_by_object_gcode") &&
@@ -5885,6 +5954,11 @@ PlaceholderParserIntegration &ppi = m_placeholder_parser_integration;
         if (dispatch_snapshot) {
           try {
             dispatch_snapshot->finish(output, ppi.output_config, ppi.context);
+            // A later station may be allowed above a completed local roof
+            // without a calibrated lift. Remapping may change the selected
+            // tool, but must preserve the checked script (including T options).
+            dispatch_snapshot->preserve_service_motion = m_nonplanar_handoff_z > 0. &&
+                (name == "change_filament_gcode" || name == "filament_start_gcode" || name == "filament_end_gcode");
             // Bound retained RAM, including each snapshot's fixed size. Shared
             // immutable scripts/RNG states are charged once, not once per layer.
             // No on-disk cache or duplicate G-code is created here.
@@ -6244,7 +6318,7 @@ namespace ProcessLayer
                 assert(m600_extruder_before_layer >= 0);
                 // Color Change or Tool Change as Color Change.
                 // add tag for processor
-                gcode += ";" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Color_Change) + ",T" + std::to_string(m600_extruder_before_layer) + "," + custom_gcode->color + "\n";
+                gcode += ";" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Color_Change, m_writer.is_bbl_printers()) + ",T" + std::to_string(m600_extruder_before_layer) + "," + custom_gcode->color + "\n";
 
                 if (!single_filament_print && m600_extruder_before_layer >= 0 && first_extruder_id != (unsigned)m600_extruder_before_layer
                     // && !MMU1
@@ -6722,7 +6796,6 @@ LayerResult GCode::process_belt_brim_layer(
     if (layer_tools.extruders.empty())
         // Nothing to extrude.
         return result;
-
     coordf_t print_z = 0.;
     coordf_t height  = 0.;
     for (const LayerToPrint &ltp : layers)
@@ -6998,12 +7071,14 @@ void GCode::compute_farthest_point(const std::vector<LayerToPrint> &layers, int 
             }
 
             if (ltp.support_layer) {
+                const int fin_filament = print_obj->config().support_fin_filament.value;
                 for (const ExtrusionEntity *entity : ltp.support_layer->support_fills.entities) {
+                    const bool bound_fin = fin_filament > 0 && is_support_fin_collection(*entity);
                     for_each_path(entity, [&](const ExtrusionPath &path) {
                         if (!is_candidate_support_role(path.role())) return;
                         auto support_filament = support_filaments.find({ ltp.support_layer, path.role() });
-                        if (support_filament == support_filaments.end()) return;
-                        int eid = (int)get_extruder_id(support_filament->second);
+                        if (!bound_fin && support_filament == support_filaments.end()) return;
+                        int eid = (int)get_extruder_id(bound_fin ? fin_filament - 1 : support_filament->second);
                         collect_from_path(max_dist_sq_fallback, farthest_point_fallback, farthest_extruder_fallback,
                                           path, shift, eid);
                     }, for_each_path);
@@ -7165,6 +7240,36 @@ LayerResult GCode::process_layer(
                 raft_layer = support_layer;
         }
     }
+
+    // End a short object's local clearance window only after an ordinary
+    // higher layer has really been deposited and checked. Neither a nominal
+    // layer change nor a Z hop proves this. A pre-existing permanent window
+    // (rotary frame, legacy path, or unbounded roof) cannot be retired here.
+    if (m_nonplanar_clearance_active_this_layer && m_nonplanar_handoff_z > 0. &&
+        m_layer && !dynamic_cast<const SupportLayer *>(m_layer) &&
+        m_layer->print_z >= m_nonplanar_handoff_z && layer_tools.print_z > m_layer->print_z &&
+        !m_writer.has_slice_frame() && !m_writer.has_axis_remap() &&
+        m_last_pos_defined && m_nonplanar_validated_endpoint &&
+        m_nonplanar_validated_endpoint->first.z() >= m_nonplanar_handoff_z + m_config.z_offset.value &&
+        m_writer.get_position().z() >= m_nonplanar_handoff_z + m_config.z_offset.value) {
+        BOOST_LOG_TRIVIAL(info) << "Completed curved clearance window after ordinary layer Z " << m_layer->print_z;
+        m_nonplanar_clearance_active_this_layer = false;
+        m_nonplanar_validated_endpoint.reset();
+        // Keep all recorded obstacles. A later roof still checks against
+        // the entire previous deposition, including this completed object.
+    }
+
+    // Contours preceding the first shell on its own layer can obstruct the
+    // shell's approach. A shell on a distant future layer does not change
+    // the native contour policy here. Keep recording every actual bead so
+    // the first shell is still checked against the entire deposited prefix.
+    m_nonplanar_shell_on_current_layer = m_nonplanar_transition_planning && !m_nonplanar_clearance_active_this_layer &&
+        std::any_of(layers.begin(), layers.end(), [](const LayerToPrint &entry) {
+            return entry.object_layer && std::any_of(entry.object_layer->regions().begin(), entry.object_layer->regions().end(),
+                [](const LayerRegion *region) {
+                    return has_nonplanar_surface_path(region->perimeters, true) || has_nonplanar_surface_path(region->fills, true);
+                });
+        });
 
     // Belt printers: a brim-only apron layer has neither an object nor a support
     // layer, so it must be handled before layer_ptr is dereferenced below.
@@ -7340,6 +7445,7 @@ LayerResult GCode::process_layer(
             }
             for (auto &obstacle : m_toolhead_clearance_obstacles)
                 m_toolhead_clearance_previous_obstacles.emplace_back(std::move(obstacle));
+            m_toolhead_history.append_layer(m_toolhead_clearance_previous_obstacles);
             m_toolhead_clearance_previous_top_z = std::max(
                 m_toolhead_clearance_previous_top_z, m_toolhead_clearance_top_z);
         } else {
@@ -7640,10 +7746,20 @@ LayerResult GCode::process_layer(
         if (layer_to_print.support_layer != nullptr) {
             const SupportLayer &support_layer = *layer_to_print.support_layer;
             const PrintObject& object = *layer_to_print.original_object;
-            if (! support_layer.support_fills.entities.empty()) {
-                ExtrusionRole   role               = support_layer.support_fills.role();
-                bool            has_support        = role == erMixed || role == erSupportMaterial || role == erSupportTransition;
-                bool            has_interface      = role == erMixed || role == erSupportMaterialInterface;
+            // The generated groups decide whether the resolved binding is in
+            // use. Re-scanning all painted triangles on every layer is costly.
+            const SupportLayerTools tools(support_layer.support_fills, object.config().support_fin_filament.value);
+            auto support_plan = [&](unsigned int filament) -> ObjectByExtruder & {
+                ObjectByExtruder &plan = object_by_extruder(by_extruder, filament, &layer_to_print - layers.data(), layers.size());
+                plan.support = &support_layer.support_fills;
+                plan.separate_fins = tools.fin_filament > 0;
+                return plan;
+            };
+            if (tools.fin_filament > 0)
+                support_plan(tools.fin_filament - 1).print_fins = true;
+            if (tools.ordinary_role != erNone) {
+                const bool has_support = tools.has_support || (tools.fin_filament == 0 && tools.ordinary_role == erMixed);
+                const bool has_interface = tools.has_interface || (tools.fin_filament == 0 && tools.ordinary_role == erMixed);
                 // Extruder ID of the support base. -1 if "don't care".
                 unsigned int    support_extruder   = object.config().support_filament.value - 1;
                 // Shall the support be printed with the active extruder, preferably with non-soluble, to avoid tool changes?
@@ -7738,14 +7854,14 @@ LayerResult GCode::process_layer(
                         single_extruder ? (has_support ? support_extruder : interface_extruder) : interface_extruder;
                 }
                 // Assign an extruder to the base.
-                ObjectByExtruder &obj = object_by_extruder(by_extruder, has_support ? support_extruder : interface_extruder, &layer_to_print - layers.data(), layers.size());
-                obj.support = &support_layer.support_fills;
+                ObjectByExtruder &obj = support_plan(has_support ? support_extruder : interface_extruder);
                 obj.support_extrusion_role = single_extruder ? erMixed : erSupportMaterial;
-                if (! single_extruder && has_interface) {
-                    ObjectByExtruder &obj_interface = object_by_extruder(by_extruder, interface_extruder, &layer_to_print - layers.data(), layers.size());
-                    obj_interface.support = &support_layer.support_fills;
-                    obj_interface.support_extrusion_role = erSupportMaterialInterface;
-                }
+                // An interface-only ordinary group must consult its own wipe
+                // override, not the base override (the base may be just a fin).
+                if (tools.fin_filament > 0 && !has_support && has_interface)
+                    obj.support_extrusion_role = erSupportMaterialInterface;
+                if (! single_extruder && has_interface)
+                    support_plan(interface_extruder).support_extrusion_role = erSupportMaterialInterface;
             }
         }
 
@@ -8346,8 +8462,6 @@ LayerResult GCode::process_layer(
                     m_last_obj_copy = this_object_copy;
                     this->set_origin(unscale(offset));
                     this->on_set_origin(&instance_to_print.print_object, offset);
-                    ExtrusionEntityCollection support_eec;
-
                     // BBS
                     WipingExtrusions& wiping_extrusions = const_cast<LayerTools&>(layer_tools).wiping_extrusions();
                     bool support_overridden = wiping_extrusions.is_support_overridden(layer_to_print.original_object);
@@ -8355,16 +8469,8 @@ LayerResult GCode::process_layer(
 
                     ExtrusionRole support_extrusion_role = instance_to_print.object_by_extruder.support_extrusion_role;
                     bool is_overridden = support_extrusion_role == erSupportMaterialInterface ? support_intf_overridden : support_overridden;
-                    if (is_overridden == (print_wipe_extrusions != 0)) {
-                        gcode += this->extrude_support(
-                            // support_extrusion_role is erSupportMaterial, erSupportTransition, erSupportMaterialInterface or erMixed for all extrusion paths.
-                            *instance_to_print.object_by_extruder.support, support_extrusion_role);
-
-                        // Make sure ironing is the last
-                        if (support_extrusion_role == erMixed || support_extrusion_role == erSupportMaterialInterface) {
-                            gcode += this->extrude_support(*instance_to_print.object_by_extruder.support, erIroning);
-                        }
-                    }
+                    gcode += this->extrude_support(instance_to_print.object_by_extruder,
+                        is_overridden == (print_wipe_extrusions != 0), print_wipe_extrusions == 0);
 
                     m_layer = layer_to_print.layer();
                     m_object_layer_over_raft = object_layer_over_raft;
@@ -8554,7 +8660,7 @@ LayerResult GCode::process_layer(
                         local_regions.erase(next);
 
                         auto has_infill = [](const std::vector<ObjectByExtruder::Island::Region> &by_region) {
-                            for (auto region : by_region) {
+                            for (const auto &region : by_region) {
                                 if (!region.infills.empty())
                                     return true;
                             }
@@ -8642,9 +8748,34 @@ LayerResult GCode::process_layer(
                                 gcode += this->extrude_infill(print, by_region_specific, false, erBridgeInfill, false, true);
                                 gcode += this->extrude_infill(print, by_region_specific, false, erInternalBridgeInfill, false, true);
                             }
-                            // Print perimeters of regions that has is_infill_first == false
+                            // Keep the selected tool and perimeter order; a nominal
+                            // fill obstructed by a raised brick wall can be emitted just
+                            // before that wall. Never advance a bridge or an arc anchor.
+                            // Moving all of an island's fills ahead of a wall must
+                            // not remove the timelapse frame requested for this layer.
+                            const bool timelapse_here = !has_wipe_tower && need_insert_timelapse_gcode_for_traditional &&
+                                printer_structure == PrinterStructure::psI3 && !has_insert_timelapse_gcode &&
+                                has_infill(by_region_specific);
+                            if (m_wall_timing) {
+                                if (first_layer || last_layer || support_layer || is_anything_overridden || has_wipe_tower ||
+                                    layer_tools.extruders.size() != 1 || !layer_tools.mixed_sub_layer_groups.empty() ||
+                                    has_arc_overhang || bridge_overhang_before_walls || timelapse_here ||
+                                    m_nonplanar_clearance_active_this_layer || m_writer.has_slice_frame() ||
+                                    m_config.spiral_mode || m_config.belt_printer || instance_to_print.print_object.config().rooting ||
+                                    print.calib_mode() != CalibMode::Calib_None)
+                                    m_wall_timing.emplace();
+                                else
+                                    gcode += extrude_timed_fill(print, by_region_specific, instance_to_print.instance_id);
+                            }
+                            std::set<const ExtrusionEntity *> early_fills;
                             gcode += this->extrude_perimeters(print, by_region_specific, first_layer, false, false,
-                                has_arc_overhang ? &arc_anchor_mask : nullptr);
+                                has_arc_overhang ? &arc_anchor_mask : nullptr,
+                                !first_layer && !has_arc_overhang && m_nonplanar_transition_planning &&
+                                m_nonplanar_clearance_active_this_layer && !m_writer.has_slice_frame() ? &early_fills : nullptr);
+                            if (!early_fills.empty())
+                                for (auto &region : by_region_specific)
+                                    region.infills.erase(std::remove_if(region.infills.begin(), region.infills.end(),
+                                        [&](const auto *fill) { return early_fills.count(fill) != 0; }), region.infills.end());
                             // Arc contacts now have their local wall anchors. Emit
                             // arcs before ordinary fill and the remaining wall spans.
                             if (has_arc_overhang) {
@@ -8655,8 +8786,7 @@ LayerResult GCode::process_layer(
                                 gcode += this->extrude_perimeters(print, by_region_specific, first_layer, false, true,
                                     &arc_anchor_mask);
                             }
-                            if (!has_wipe_tower && need_insert_timelapse_gcode_for_traditional && printer_structure == PrinterStructure::psI3
-                                && !has_insert_timelapse_gcode && has_infill(by_region_specific)) {
+                            if (timelapse_here) {
                                 gcode += this->retract(false, false, auto_lift_type, true);
 
                                 gcode += insert_timelapse_gcode();
@@ -8710,6 +8840,18 @@ LayerResult GCode::process_layer(
             // completed its conventional walls, fill, and ironing. A visit may
             // cover only one island, so doing this in the visit loop still let
             // the next visit cross an already raised XYZ surface.
+            // Copies finish in instance order, not course order. Giving each
+            // copy a new preview layer hides otherwise identical skins when
+            // inspecting the top layer. Group this finishing pass only; keep
+            // its physical ordering and all clearance history unchanged.
+            const bool previous_preview_group = m_group_nonplanar_preview_layers;
+            const bool previous_preview_started = m_nonplanar_preview_group_started;
+            m_group_nonplanar_preview_layers = instances_to_print.size() > 1;
+            m_nonplanar_preview_group_started = false;
+            ScopeGuard restore_preview_group([this, previous_preview_group, previous_preview_started] {
+                m_group_nonplanar_preview_layers = previous_preview_group;
+                m_nonplanar_preview_group_started = previous_preview_started;
+            });
             std::set<size_t> nonplanar_instances_emitted;
             for (const InstanceVisit &visit : instance_visits) {
                 // The ordinary island tour may omit an island whose only
@@ -8784,8 +8926,7 @@ LayerResult GCode::process_layer(
                         });
                     if (!leveling_course)
                         continue;
-                    gcode += ";" +
-                        GCodeProcessor::Nonplanar_Transition_Layer_Tag + "\n";
+                    gcode += this->nonplanar_preview_layer_tag();
                     for (size_t island_idx : island_order) {
                         ObjectByExtruder::Island &island = islands[island_idx];
                         const auto &by_region_specific = is_anything_overridden ?
@@ -9056,7 +9197,7 @@ LayerResult GCode::process_layer(
                         // Orca resolves infill-first per region inside extrude_perimeters()
                         // (unlike BBS, which branches on a single global flag), so mirror the
                         // main instance loop's ordering exactly.
-                        gcode += this->extrude_infill(print, by_region_specific, false, true);
+                        gcode += this->extrude_infill(print, by_region_specific, false, erMixed, false, false, true);
                         gcode += this->extrude_perimeters(print, by_region_specific, first_layer, false);
                         if (!has_wipe_tower && need_insert_timelapse_gcode_for_traditional
                             && printer_structure == PrinterStructure::psI3
@@ -9079,11 +9220,7 @@ LayerResult GCode::process_layer(
                         m_nominal_z = obj_sub_z;
                         m_need_change_layer_lift_z = true;
                     }
-                    ExtrusionRole support_role = instance_to_print.object_by_extruder.support_extrusion_role;
-                    gcode += this->extrude_support(*instance_to_print.object_by_extruder.support, support_role);
-                    // Make sure ironing is the last (Orca names this role erIroning, not erSupportIroning).
-                    if (support_role == erMixed || support_role == erSupportMaterialInterface)
-                        gcode += this->extrude_support(*instance_to_print.object_by_extruder.support, erIroning);
+                    gcode += this->extrude_support(instance_to_print.object_by_extruder, true, true);
                 }
 
                 // --- Shared instance footer (mirrors Orca's main instance loop) ---
@@ -9402,7 +9539,8 @@ void GCode::set_extruders(const std::vector<unsigned int> &extruder_ids)
 
 std::optional<GCode::ToolchangePositionState> GCode::capture_toolchange_position()
 {
-    if (m_nonplanar_transition_planning && m_nonplanar_clearance_active_this_layer && !m_last_pos_defined)
+    if (m_nonplanar_transition_planning && (m_nonplanar_clearance_active_this_layer || m_nonplanar_handoff_z > 0.) &&
+        !m_last_pos_defined)
         throw SlicingError(_(L("Tool changes near a printed curved shell require a known Cartesian position. Use explicit positioning in the printer scripts or keep this region planar.")));
     if ((!m_nonplanar_transition_planning && m_exclusion_volume_travel_avoidance.empty()) ||
         !m_last_pos_defined || m_writer.filament() == nullptr)
@@ -9411,7 +9549,7 @@ std::optional<GCode::ToolchangePositionState> GCode::capture_toolchange_position
     const Vec2d plate_offset = m_writer.get_xy_offset().cast<double>();
     return ToolchangePositionState{
         this->point_to_gcode(m_last_pos.to_point()) - plate_offset,
-        m_writer.get_position().z(), m_writer.filament()->E()
+        m_writer.get_position().z(), m_writer.filament()->E(), unsigned(m_writer.filament()->id())
     };
 }
 
@@ -9434,17 +9572,38 @@ static bool nonplanar_numeric_parameters(std::string_view arguments, std::string
     return true;
 }
 
+// Stock Klipper ACTIVATE_EXTRUDER selects an extruder and resets its E
+// coordinate without moving XYZ. Accept only the literal built-in form.
+static std::optional<std::string> nonplanar_klipper_extruder(const GCodeReader::GCodeLine &line)
+{
+    const auto command = line.cmd();
+    if (command != "ACTIVATE_EXTRUDER") return std::nullopt;
+    auto args = std::string_view(line.raw()).substr(size_t(command.data() - line.raw().data()) + command.size());
+    args = args.substr(0, args.find(';'));
+    std::istringstream tokens{std::string(args)};
+    std::string selector, extra;
+    constexpr std::string_view prefix = "EXTRUDER=extruder";
+    if (!(tokens >> selector) || (tokens >> extra) || selector.compare(0, prefix.size(), prefix) != 0)
+        return std::nullopt;
+    if (!std::all_of(selector.begin() + prefix.size(), selector.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return std::nullopt;
+    return selector.substr(std::string_view("EXTRUDER=").size());
+}
+
 std::optional<std::vector<GCode::NonplanarScriptMove>> GCode::nonplanar_script_moves(
     const std::string &script, const Vec3d &start, double initial_e, bool relative_e,
-    std::string *rejected_command)
+    std::string *rejected_command, NonplanarScriptInfo *info, bool klipper_builtin_activation)
 {
     if (rejected_command) rejected_command->clear();
+    if (info) *info = {};
     std::vector<NonplanarScriptMove> moves;
     Vec3d position = start;
     double e = initial_e;
     const bool configured_relative_e = relative_e;
     bool e_mode_known = true;
+    bool activated_extruder = false;
     bool absolute = true;
+    bool explicit_feedrate = false;
     bool valid = start.allFinite() && std::isfinite(e);
     GCodeReader reader;
     reader.parse_buffer(script, [&](GCodeReader &, const GCodeReader::GCodeLine &line) {
@@ -9510,6 +9669,12 @@ std::optional<std::vector<GCode::NonplanarScriptMove>> GCode::nonplanar_script_m
         if (cmd == "G0" || cmd == "G1") {
             if (line.has_unknown_axis()) { valid = false; return; }
             if (line.has_e() && !e_mode_known) { valid = false; return; }
+            if (info) {
+                explicit_feedrate |= line.has_f() && line.precise_value(F) > 0.;
+                info->commands_z |= line.has_z();
+                info->uses_inherited_feedrate |= !explicit_feedrate &&
+                    (line.has_x() || line.has_y() || line.has_z() || line.has_e());
+            }
             Vec3d next = position;
             for (int axis = 0; axis < 3; ++axis)
                 if (line.has(Axis(axis)))
@@ -9520,6 +9685,12 @@ std::optional<std::vector<GCode::NonplanarScriptMove>> GCode::nonplanar_script_m
                 moves.push_back({next, next_e > e});
             position = next;
             e = next_e;
+            return;
+        }
+        if (klipper_builtin_activation && e_mode_known && relative_e && nonplanar_klipper_extruder(line)) {
+            if (activated_extruder) { valid = false; return; }
+            activated_extruder = true;
+            e = 0.;
             return;
         }
         // Only commands with known non-motion semantics are allowed here.
@@ -9564,53 +9735,226 @@ std::optional<std::vector<GCode::NonplanarScriptMove>> GCode::nonplanar_script_m
     return moves;
 }
 
-void GCode::synchronize_toolchange_position(const ToolchangePositionState &before, const std::string &emitted_gcode,
+void GCode::validate_pending_nonplanar_departure(const Vec3d &current_position)
+{
+    if (!m_nonplanar_validated_endpoint && m_nonplanar_pending_departure) {
+        const PendingNonplanarDeparture pending = *m_nonplanar_pending_departure;
+        m_nonplanar_pending_departure.reset();
+        // Ordinary contouring may precede the first curved shell.
+        // Prove the actual preceding deposition before allowing its
+        // bounded vertical departure contact; position alone is not
+        // evidence that the nozzle safely deposited this endpoint.
+        if ((current_position - pending.segment.back()).norm() <= 1e-6) {
+            const std::vector<Vec3d> segment{pending.segment.front(), pending.segment.back()};
+            const auto previous = toolhead_clearance_candidates(segment, m_toolhead_clearance_previous_obstacles,
+                m_toolhead_clearance_previous_grid, m_toolhead_clearance_previous_top_z);
+            const auto current = toolhead_clearance_candidates(segment, m_toolhead_clearance_obstacles,
+                m_toolhead_clearance_grid, m_toolhead_clearance_top_z);
+            const auto previous_hit = check_nonplanar_deposition_clearance(segment.front(), segment.back(),
+                m_toolhead_clearance_geometry, previous, pending.contact_height);
+            const auto current_hit = check_nonplanar_deposition_clearance(segment.front(), segment.back(),
+                m_toolhead_clearance_geometry, current, pending.contact_height);
+            if (!previous_hit && !current_hit)
+                m_nonplanar_validated_endpoint = std::make_pair(current_position, pending.contact_height);
+            else
+                BOOST_LOG_TRIVIAL(debug) << "Pending non-planar departure deposition rejected: previous obstacle="
+                    << previous_hit.obstacle_index << " band=" << previous_hit.slice_index
+                    << ", current obstacle=" << current_hit.obstacle_index << " band=" << current_hit.slice_index;
+        } else {
+            BOOST_LOG_TRIVIAL(debug) << "Pending non-planar departure pose mismatch: writer="
+                << current_position.transpose() << " deposition=" << pending.segment.back().transpose();
+        }
+    }
+}
+
+// A completed local roof no longer protrudes above ordinary material. Its
+// handoff does not authorize an explicit plunge through that material,
+// homing, or an arbitrary macro. Only the normal park/select commands or
+// the recognized station sequence may use the ordinary service contract.
+// This is never used to clear motion while a curved window is active.
+static bool service_above_completed_roof(std::string_view script, unsigned tool, const Vec3d &position,
+                                         double e, const GCodeConfig &printer, double floor, double ceiling)
+{
+    if (!position.allFinite() || position.z() < floor || position.z() > ceiling) return false;
+    const std::string selection = "T" + std::to_string(tool);
+    bool parked = false, selected = false;
+    std::string visible;
+    double park_lift = 0.;
+    while (!script.empty()) {
+        const auto suffix = script;
+        const size_t end = script.find_first_of("\r\n");
+        auto line = script.substr(0, end);
+        script.remove_prefix(end == script.npos ? script.size() : end + 1);
+        line = line.substr(0, line.find(';'));
+        const size_t start = line.find_first_not_of(" \t\r");
+        if (start == line.npos) continue;
+        line = line.substr(start, line.find_last_not_of(" \t\r") - start + 1);
+        if (line.substr(0, 7) == "G27 W3 " && !parked && !selected) {
+            // The recognized purge uses relative E and returns in M83.
+            if (printer.gcode_flavor != gcfMarlinFirmware || !printer.use_relative_e_distances.value)
+                return false;
+            const auto station = nonplanar_bounded_service(suffix, tool);
+            if (!station) return false;
+            park_lift = station->park_lift;
+            // All bin movement is inside the recognized sequence. Its one
+            // explicit Z restore must meet the same bound as the prefix.
+            visible.append(suffix.substr(station->restore_offset, station->restore_length));
+            selected = true;
+            break;
+        }
+        if (line == "G27" && !parked && !selected) parked = true;
+        else if (line == selection && !selected) selected = true;
+        else {
+            if (line.substr(0, 3) == "G91") return false;
+            visible.append(line);
+            visible += '\n';
+        }
+    }
+    if (!selected || position.z() + park_lift > ceiling) return false;
+    const auto moves = GCode::nonplanar_script_moves(visible, position, e, printer.use_relative_e_distances.value);
+    return moves && std::all_of(moves->begin(), moves->end(), [&](const auto &move) {
+        return !move.depositing && move.position.x() == position.x() && move.position.y() == position.y() &&
+               move.position.z() >= floor && move.position.z() + park_lift <= ceiling;
+    });
+}
+
+void GCode::synchronize_toolchange_position(const ToolchangePositionState &before, std::string &emitted_gcode,
                                           bool tower_deposition)
 {
     if (m_writer.filament() == nullptr)
         return;
 
-    if (m_nonplanar_transition_planning && m_nonplanar_clearance_active_this_layer) {
+    // Keep a traceable Klipper tool change synchronized even before the first
+    // curved path: a switch may occur immediately before that path starts.
+    const bool completed_window = !m_nonplanar_clearance_active_this_layer && m_nonplanar_handoff_z > 0.;
+    if (m_nonplanar_transition_planning &&
+        (m_nonplanar_clearance_active_this_layer || completed_window || m_config.gcode_flavor == gcfKlipper)) {
         const Vec2d offset = m_writer.get_xy_offset().cast<double>();
-        Vec3d position(before.emitted_xy.x(), before.emitted_xy.y(), before.emitted_z);
+        const bool high_precision = m_writer.high_precision();
+        Vec3d position(GCodeFormatter::quantize_xyz(before.emitted_xy.x(), high_precision),
+                       GCodeFormatter::quantize_xyz(before.emitted_xy.y(), high_precision),
+                       GCodeFormatter::quantize_xyz(before.emitted_z, high_precision));
         std::string rejected_command;
-        const auto moves = nonplanar_script_moves(emitted_gcode, position, before.emitted_e,
-            m_config.use_relative_e_distances.value, &rejected_command);
-        if (!moves) {
+        NonplanarScriptInfo info;
+        auto moves = nonplanar_script_moves(emitted_gcode, position, before.emitted_e,
+            m_config.use_relative_e_distances.value, &rejected_command, &info, m_config.gcode_flavor == gcfKlipper);
+        std::optional<NonplanarService> service;
+        if (!moves && m_nonplanar_clearance_active_this_layer && !tower_deposition &&
+            !m_writer.has_slice_frame() && !m_writer.has_axis_remap() && !m_toolhead_clearance_geometry.empty() &&
+            position.allFinite() && std::isfinite(before.emitted_e) && m_print &&
+            m_nonplanar_service_tools.count(before.tool) && m_nonplanar_service_tools.count(m_writer.filament()->id())) {
+            service = nonplanar_bounded_service(emitted_gcode, m_writer.filament()->id());
+            if (service) moves.emplace();
+        }
+        const double maximum_z = m_config.nonplanar_virtual_max_z.value > 0. ?
+            std::min(m_config.printable_height.value, m_config.nonplanar_virtual_max_z.value) : m_config.printable_height.value;
+        const bool ordinary_service = !moves && completed_window && !tower_deposition &&
+            service_above_completed_roof(emitted_gcode, m_writer.filament()->id(), position, before.emitted_e,
+                m_config, m_nonplanar_handoff_z + m_config.z_offset.value, maximum_z);
+        if (!moves && !ordinary_service && (m_nonplanar_clearance_active_this_layer || completed_window)) {
+            BOOST_LOG_TRIVIAL(debug) << "Curved service rejected at " << position.transpose()
+                << " nominal z=" << m_nominal_z << " completed=" << completed_window << " handoff=" << m_nonplanar_handoff_z
+                << " tower=" << tower_deposition << " to tool " << m_writer.filament()->id();
             if (!rejected_command.empty())
                 // TRN %1% is a G-code command such as G27 or T4, without parameters.
                 throw SlicingError(Slic3r::format(_(L("The tool-change or filament script command %1% cannot be checked against the printed curved shell. Use explicit Cartesian moves instead of parking, cleaning, homing or other motion macros, or keep this region planar.")), rejected_command));
             throw SlicingError(_(L("The tool-change or filament script could not be verified because of an unrecognized command, invalid starting position or unsupported final coordinate or extrusion mode. Use explicit Cartesian moves and restore absolute positioning and the configured extrusion mode, or keep this region planar.")));
         }
-        position.head<2>() += offset;
-        for (const auto &move : *moves) {
-            if (move.depositing && !tower_deposition)
-                throw SlicingError(_(L("Custom tool-change extrusion paths cannot be checked as printed geometry during curved-layer printing. Use the generated prime tower or keep this region planar.")));
-            Vec3d next = move.position;
-            next.head<2>() += offset;
-            const double maximum_z = m_config.nonplanar_virtual_max_z.value > 0. ?
-                std::min(m_config.printable_height.value, m_config.nonplanar_virtual_max_z.value) : m_config.printable_height.value;
-            if (next.z() < 0. || next.z() > maximum_z)
-                throw SlicingError(_(L("A tool-change move exceeds the allowed non-planar printer height.")));
-            const std::vector<Vec3d> segment{position, next};
-            const auto clear = [&](const auto &obstacles, const auto &grid, double top_z) {
-                const auto candidates = toolhead_clearance_candidates(segment, obstacles, grid, top_z);
-                if (move.depositing)
-                    return !check_nonplanar_deposition_clearance(position, next, m_toolhead_clearance_geometry,
-                        candidates, m_layer ? m_layer->height : m_config.layer_height.value);
-                if (m_nonplanar_validated_endpoint)
-                    return !check_nonplanar_departure_clearance(position, next, m_nonplanar_validated_endpoint->first,
-                        m_toolhead_clearance_geometry, candidates, m_nonplanar_validated_endpoint->second);
-                return !check_toolpath_clearance(segment, m_toolhead_clearance_geometry, candidates, m_toolhead_clearance_fallback);
+        if (moves) {
+            position.head<2>() += offset;
+            validate_pending_nonplanar_departure(position);
+            const auto segment_clear = [&](const Vec3d &from, const Vec3d &next, bool depositing) {
+                const std::vector<Vec3d> segment{from, next};
+                const auto clear = [&](const auto &obstacles, const auto &grid, double top_z) {
+                    const auto candidates = toolhead_clearance_candidates(segment, obstacles, grid, top_z);
+                    if (depositing)
+                        return !check_nonplanar_deposition_clearance(from, next, m_toolhead_clearance_geometry,
+                            candidates, m_layer ? m_layer->height : m_config.layer_height.value);
+                    if (m_nonplanar_validated_endpoint)
+                        return !check_nonplanar_departure_clearance(from, next, m_nonplanar_validated_endpoint->first,
+                            m_toolhead_clearance_geometry, candidates, m_nonplanar_validated_endpoint->second);
+                    return !check_toolpath_clearance(segment, m_toolhead_clearance_geometry, candidates, m_toolhead_clearance_fallback);
+                };
+                return clear(m_toolhead_clearance_previous_obstacles, m_toolhead_clearance_previous_grid, m_toolhead_clearance_previous_top_z) &&
+                       clear(m_toolhead_clearance_obstacles, m_toolhead_clearance_grid, m_toolhead_clearance_top_z);
             };
-            if (!clear(m_toolhead_clearance_previous_obstacles, m_toolhead_clearance_previous_grid, m_toolhead_clearance_previous_top_z) ||
-                !clear(m_toolhead_clearance_obstacles, m_toolhead_clearance_grid, m_toolhead_clearance_top_z))
-                throw SlicingError(_(L("A tool-change or prime-tower move collides with the printed curved shell. Move the prime tower, change the tool-change path, or keep this region planar.")));
-            position = next;
+            if (service) {
+                // G27 may lift on a ramp *during* XY travel. Finish a checked
+                // pure-Z departure first, above the worst-case service drop.
+                const double top = std::max(m_toolhead_clearance_previous_top_z, m_toolhead_clearance_top_z);
+                const double budget = m_print->config().nonplanar_service_z_drop.value;
+                const double safe_z = GCodeFormatter::quantize_xyz(std::max(position.z(), top + budget + 0.2), high_precision);
+                const Vec3d raised(position.x(), position.y(), safe_z);
+                if (!std::isfinite(safe_z) || safe_z - budget <= top || safe_z + service->park_lift + budget > maximum_z ||
+                    !m_writer.clearance_segment_fits_printable_area(position, raised))
+                    throw SlicingError(_(L("A tool-change move exceeds the allowed non-planar printer height.")));
+                if (!segment_clear(position, raised, false))
+                    throw SlicingError(_(L("A tool-change or prime-tower move collides with the printed curved shell. Move the prime tower, change the tool-change path, or keep this region planar.")));
+
+                // Neither the station's actual XY exit nor the selected
+                // nozzle offset is an assumed waypoint. Restore absolute Z
+                // at the station, then force both XY axes at full clearance.
+                m_writer.set_position(position);
+                const auto lift = m_writer.travel_to_z(safe_z, "curved tool change clearance", true);
+                emitted_gcode.replace(service->restore_offset, service->restore_length,
+                    m_writer.travel_to_z(safe_z, "curved service return height", true));
+                emitted_gcode.insert(0, lift);
+                // A final semicolon comment without a newline must not
+                // swallow the explicit return from the cleaning station.
+                if (emitted_gcode.back() != '\n') emitted_gcode += '\n';
+                emitted_gcode += m_writer.travel_to_xy(raised.head<2>(), "curved service return");
+                if (m_dispatch_data) m_dispatch_data->uses_bounded_service = true;
+                m_nonplanar_validated_endpoint.reset();
+                m_nonplanar_pending_departure.reset();
+                set_last_pos(gcode_to_point(raised.head<2>()));
+                return; // normal departure planning verifies the descent
+            }
+            // A fully traced XY-only script can run above all deposited material
+            // without delegating Z to the printer. Never rewrite explicit Z, a
+            // depositing path, a tower pass, or a rotated/remapped machine frame.
+            std::optional<Vec3d> lift;
+            if (!tower_deposition && !info.commands_z && !info.uses_inherited_feedrate &&
+                !moves->empty() && !m_writer.has_slice_frame() &&
+                !m_writer.has_axis_remap() && !m_toolhead_clearance_geometry.empty() &&
+                std::none_of(moves->begin(), moves->end(), [](const NonplanarScriptMove &move) { return move.depositing; })) {
+                const double top = std::max(m_toolhead_clearance_previous_top_z, m_toolhead_clearance_top_z);
+                const double safe_z = GCodeFormatter::quantize_xyz(top + 0.2, m_writer.high_precision());
+                const Vec3d raised(position.x(), position.y(), safe_z);
+                if (std::isfinite(safe_z) && safe_z > position.z() && safe_z <= maximum_z &&
+                    m_writer.clearance_segment_fits_printable_area(position, raised) &&
+                    segment_clear(position, raised, false)) {
+                    lift = raised;
+                    position = raised;
+                }
+            }
+            for (const auto &move : *moves) {
+                if (move.depositing && !tower_deposition)
+                    throw SlicingError(_(L("Custom tool-change extrusion paths cannot be checked as printed geometry during curved-layer printing. Use the generated prime tower or keep this region planar.")));
+                const Vec3d next(move.position.x() + offset.x(), move.position.y() + offset.y(),
+                    lift ? lift->z() : move.position.z());
+                if (next.z() < 0. || next.z() > maximum_z)
+                    throw SlicingError(_(L("A tool-change move exceeds the allowed non-planar printer height.")));
+                if (!segment_clear(position, next, move.depositing)) {
+                    BOOST_LOG_TRIVIAL(warning) << "Curved tool-change clearance rejected "
+                        << position.transpose() << " -> " << next.transpose()
+                        << ", lift=" << bool(lift) << ", explicit Z=" << info.commands_z
+                        << ", inherited feedrate=" << info.uses_inherited_feedrate
+                        << ", verified departure=" << bool(m_nonplanar_validated_endpoint);
+                    throw SlicingError(_(L("A tool-change or prime-tower move collides with the printed curved shell. Move the prime tower, change the tool-change path, or keep this region planar.")));
+                }
+                position = next;
+            }
+            if (lift) {
+                // Emit pure Z before any XY script move. Keep that height until
+                // Orca plans and validates the descent to the next print path.
+                emitted_gcode.insert(0, m_writer.travel_to_z(lift->z(), "curved tool change clearance", true));
+                m_nonplanar_validated_endpoint.reset();
+                m_nonplanar_pending_departure.reset();
+            }
+            m_writer.set_position(position);
+            set_last_pos(gcode_to_point(position.head<2>()));
+            return;
         }
-        m_writer.set_position(position);
-        set_last_pos(gcode_to_point(position.head<2>()));
-        return;
     }
 
     const std::optional<Vec2d> emitted_xy = emitted_xy_after_gcode(emitted_gcode, before.emitted_xy);
@@ -9746,6 +10090,23 @@ static bool internal_seam_height_compatible(coord_t from_z, coord_t to_z, double
     return std::abs(double(to_z) - double(from_z)) <= 0.5 * xy_distance + SCALED_EPSILON;
 }
 
+// The central interval is replaced by the two cross-wall legs. Reserve an
+// additional half interval at either end for the short, opposing inner arms.
+static double reserve_internal_seam_tail(ExtrusionLoop &loop, double nozzle_diameter)
+{
+    const ExtrusionPath &path = loop.paths.front();
+    const double spacing = scale_(std::max(nozzle_diameter,
+        double(path.width) - double(path.height) * (1. - M_PI / 4.)));
+    // A curved interval's chord is shorter than its arc. Reserve a small
+    // allowance; the actual deposited leg spacing is checked independently.
+    const double length = std::min(2.02 * spacing, loop.length() * 0.25);
+    ExtrusionPaths advance;
+    loop.clip_end(loop.length() - 0.25 * length, &advance);
+    if (!advance.empty())
+        loop.split_at(advance.back().last_point(), false);
+    return length;
+}
+
 bool GCode::scarf_seam_qualified(const ExtrusionLoop &loop, float overhang) const
 {
     const auto type = m_config.seam_slope_type.value;
@@ -9784,19 +10145,14 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
     // after projection relocates the zero-Z samples into the middle of the
     // loop, producing two apparent laps and an abrupt entry at the new start.
     const bool preserve_nonplanar_loop = has_nonplanar_surface_path(loop);
-    // Reservation and consumption of an inner-wall primer must have the same
-    // eligibility. Otherwise a skipped variable-Z outer primer leaves a hole
-    // in the adjacent inner wall (one nozzle diameter on every course).
-    const bool brick_mode = m_config.perimeter_layering.value == PerimeterLayeringMode::Brick;
+    const bool standard_walls = m_config.perimeter_layering.value == PerimeterLayeringMode::Standard;
+    const bool z_contoured_loop = std::any_of(loop.paths.begin(), loop.paths.end(),
+        [](const ExtrusionPath &path) { return path.z_contoured; });
+    // Brick and non-planar courses own their full 3D paths. Removing an
+    // inner tail would interrupt a course even if a connector fits in XY.
     const auto planned_seam = m_outer_seam_plans.find(&loop_ref);
     const bool prepare_inner_seam = m_config.seam_start_on_inner_wall &&
-        (m_config.perimeter_layering.value == PerimeterLayeringMode::Standard || brick_mode) &&
-        !preserve_nonplanar_loop &&
-        std::none_of(loop.paths.begin(), loop.paths.end(),
-            [brick_mode](const ExtrusionPath &path) {
-                return path.z_contoured && !(brick_mode &&
-                    (path.staggered_perimeter || path.staggered_transition));
-            }) &&
+        standard_walls && !preserve_nonplanar_loop && !z_contoured_loop &&
         ((planned_seam != m_outer_seam_plans.end() && planned_seam->second.inner_entry) ||
          m_inner_seam_fallback_loops.count(&loop_ref) != 0);
 
@@ -9848,10 +10204,16 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
     // clip the path to avoid the extruder to get exactly on the first point of the loop;
     // if polyline was shorter than the clipping distance we'd get a null polyline, so
     // we discard it in that case
-    const double seam_gap = scale_(m_config.seam_gap.get_abs_value(nozzle_diameter));
+    const double configured_seam_gap = m_config.seam_gap.get_abs_value(nozzle_diameter);
+    // If an internal entry cannot be made, don't transfer its large gap to
+    // the ordinary outside-wall butt seam. A qualified scarf keeps its own lap.
+    const bool compact_outer_gap = m_config.seam_start_on_inner_wall && standard_walls && !z_contoured_loop && !enable_seam_slope &&
+        description == "perimeter" && loop.role() == erExternalPerimeter;
+    const double seam_gap = scale_(compact_outer_gap ?
+        std::min(configured_seam_gap, 0.2 * nozzle_diameter) : configured_seam_gap);
     const bool seam_gap_applied = !preserve_nonplanar_loop &&
         (enable_seam_slope || m_enable_loop_clipping);
-    const double seam_gap_distance_mm = seam_gap_applied ? unscale_(seam_gap) : 0.0;
+    double seam_gap_distance_mm = seam_gap_applied ? unscale_(seam_gap) : 0.0;
     double seam_scarf_distance_mm = 0.0;
     double clip_length = m_enable_loop_clipping && !enable_seam_slope &&
         !preserve_nonplanar_loop ? seam_gap : 0;
@@ -9875,31 +10237,13 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
             }
         const double maximum_outer_distance2 =
             scaled<double>(2.0 * nozzle_diameter) * scaled<double>(2.0 * nozzle_diameter);
-        const double on_loop_tolerance2 =
-            scaled<double>(0.05) * scaled<double>(0.05);
-        size_t pending_prime_idx = size_t(-1);
-        for (size_t idx = 0; idx < m_pending_inner_seam_primes.size(); ++idx) {
-            const ExtrusionPaths &pending = m_pending_inner_seam_primes[idx];
-            if (pending.empty())
-                continue;
-            const Point pending_end = pending.back().last_point();
-            const Point loop_point =
-                loop.get_closest_path_and_point(pending_end, false).foot_pt;
-            if ((loop_point - pending_end).cast<double>().squaredNorm() <=
-                on_loop_tolerance2) {
-                pending_prime_idx = idx;
-                break;
-            }
-        }
-
-        if (pending_prime_idx != size_t(-1)) {
-            // Outer-first ordering already deposited this exact inner-wall
-            // segment. Make it the inner loop's seam tail and omit precisely
-            // its printed length, so the inner wall cannot run over it.
-            const ExtrusionPaths pending =
-                std::move(m_pending_inner_seam_primes[pending_prime_idx]);
-            m_pending_inner_seam_primes.erase(
-                m_pending_inner_seam_primes.begin() + pending_prime_idx);
+        const auto pending_prime = m_pending_inner_seam_primes.find(&loop_ref);
+        if (pending_prime != m_pending_inner_seam_primes.end()) {
+            // Outer-first ordering already replaced this exact inner interval
+            // with its two arms and cross-wall legs. Omit the full reservation
+            // so the later inner wall cannot run through that junction.
+            const ExtrusionPaths pending = std::move(pending_prime->second);
+            m_pending_inner_seam_primes.erase(pending_prime);
             loop.split_at(pending.back().last_point(), false);
             clip_length = 0.;
             for (const ExtrusionPath &path : pending)
@@ -9915,7 +10259,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                            maximum_outer_distance2;
                 });
             if (!outer_was_already_emitted) {
-                clip_length = std::min(scale_(nozzle_diameter), loop.length() * 0.25);
+                clip_length = reserve_internal_seam_tail(loop, nozzle_diameter);
 
                 // Save the exact tail removed from this seam-placed loop. The
                 // external wall may print this gap once; deriving a fresh tail
@@ -9931,7 +10275,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                     gap_path.inset_idx = 1;
                 }
                 if (!gap_paths.empty())
-                    m_inner_seam_prime_gaps.emplace_back(std::move(gap_paths));
+                    m_inner_seam_prime_gaps.emplace(&loop_ref, std::move(gap_paths));
             }
         }
     }
@@ -9956,7 +10300,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
     // If region perimeters size not greater than or equal to 2, then skip the wipe inside move as we will extrude in mid air
     // as no neighbouring perimeter exists. If an internal perimeter exists, we should find 2 perimeters touching the de-retraction point
     // 1 - the currently printed external perimeter and 2 - the neighbouring internal perimeter.
-    if (m_config.wipe_before_external_loop.value && !m_config.seam_start_on_inner_wall &&
+    if (m_config.wipe_before_external_loop.value && !(m_config.seam_start_on_inner_wall && standard_walls && !z_contoured_loop) &&
         !paths.empty() && paths.front().size() > 1 && paths.back().size() > 1 &&
         paths.front().role() == erExternalPerimeter && region_perimeters.size() > 1) {
         const bool is_full_loop_ccw = loop.polygon().is_counter_clockwise();
@@ -10045,11 +10389,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
     // the non-extruding approach instead of crossing another perimeter.
     if (prepare_inner_seam && !enable_seam_slope && paths.front().role() == erExternalPerimeter &&
         !region_perimeters.empty()) {
-        const auto align_prime_with_outer_entry = [&paths, brick_mode](ExtrusionPaths &primer_paths) {
-            // Keep brick tails at their real height. The connectors ramp
-            // between courses; flattening the tail would leave a missing bead.
-            if (brick_mode)
-                return;
+        const auto align_prime_with_outer_entry = [&paths](ExtrusionPaths &primer_paths) {
             // The first stored point may be the nominal seam endpoint while
             // the first deposited segment immediately descends into the flat
             // anchor of a surface-following wall. Use the local entry range,
@@ -10088,6 +10428,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
         };
         Lines adjacent_inner_wall_lines;
         Lines all_inner_wall_lines;
+        Lines deeper_inner_wall_lines;
         std::vector<const ExtrusionLoop *> adjacent_inner_wall_loops;
         std::function<void(const ExtrusionEntity &)> collect_inner_walls;
         collect_inner_walls = [&](const ExtrusionEntity &entity) {
@@ -10096,9 +10437,11 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                     collect_inner_walls(*child);
             } else if (entity.inset_idx > 0 && entity.role() == erPerimeter) {
                 const auto *inner_loop = dynamic_cast<const ExtrusionLoop *>(&entity);
-                const bool adjacent = entity.inset_idx == 1 && (!brick_mode ||
-                    (inner_loop && planned_seam != m_outer_seam_plans.end() &&
-                     inner_loop == planned_seam->second.inner_loop));
+                // Use exactly the inner loop qualified by the planner; an
+                // overlapping XY projection of a curved or Z-contoured loop
+                // is not an interchangeable primer source.
+                const bool adjacent = entity.inset_idx == 1 && inner_loop &&
+                    planned_seam != m_outer_seam_plans.end() && inner_loop == planned_seam->second.inner_loop;
                 if (adjacent && inner_loop)
                     adjacent_inner_wall_loops.emplace_back(inner_loop);
                 Polylines polylines;
@@ -10106,6 +10449,8 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                 for (const Polyline &polyline : polylines) {
                     Lines lines = polyline.lines();
                     append(all_inner_wall_lines, lines);
+                    if (entity.inset_idx > 1)
+                        append(deeper_inner_wall_lines, lines);
                     if (adjacent)
                         append(adjacent_inner_wall_lines, std::move(lines));
                 }
@@ -10115,33 +10460,23 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
             collect_inner_walls(*entity);
 
         if (!adjacent_inner_wall_lines.empty()) {
-            const Point outer_start = paths.front().first_point();
+            Point outer_start = paths.front().first_point();
             AABBTreeLines::LinesDistancer<Line> adjacent_inner_wall_distancer{adjacent_inner_wall_lines};
             const auto [distance, line_idx, nearest] =
                 adjacent_inner_wall_distancer.distance_from_lines_extra<false>(outer_start);
             Point inner_start = nearest.cast<coord_t>();
             const double max_transition_length = scale_(2.0 * nozzle_diameter);
 
-            size_t prime_gap_idx = size_t(-1);
-            double prime_gap_distance2 = std::numeric_limits<double>::max();
-            for (size_t idx = 0; idx < m_inner_seam_prime_gaps.size(); ++idx) {
-                const ExtrusionPaths &gap = m_inner_seam_prime_gaps[idx];
-                if (gap.empty())
-                    continue;
-                const double candidate_distance2 =
-                    (gap.back().last_point() - outer_start).cast<double>().squaredNorm();
-                if (candidate_distance2 < prime_gap_distance2) {
-                    prime_gap_distance2 = candidate_distance2;
-                    prime_gap_idx = idx;
-                }
-            }
-            if (prime_gap_idx != size_t(-1) &&
-                prime_gap_distance2 <= max_transition_length * max_transition_length)
-                inner_start = m_inner_seam_prime_gaps[prime_gap_idx].back().last_point();
+            const ExtrusionLoop *const planned_inner = planned_seam->second.inner_loop;
+            const auto prime_gap = m_inner_seam_prime_gaps.find(planned_inner);
+            const bool use_prime_gap = prime_gap != m_inner_seam_prime_gaps.end() &&
+                (prime_gap->second.back().last_point() - outer_start).cast<double>().squaredNorm() <=
+                    max_transition_length * max_transition_length;
+            if (use_prime_gap)
+                inner_start = prime_gap->second.back().last_point();
 
             ExtrusionPaths planned_outer_first_prime;
-            if (prime_gap_idx == size_t(-1) ||
-                prime_gap_distance2 > max_transition_length * max_transition_length) {
+            if (!use_prime_gap) {
                 const ExtrusionLoop *source_inner_loop = nullptr;
                 double source_distance2 = std::numeric_limits<double>::max();
                 for (const ExtrusionLoop *candidate : adjacent_inner_wall_loops) {
@@ -10161,30 +10496,11 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                     }
                 }
 
-                bool loop_already_reserved = false;
-                if (source_inner_loop != nullptr) {
-                    const double on_loop_tolerance2 =
-                        scaled<double>(0.05) * scaled<double>(0.05);
-                    loop_already_reserved = std::any_of(
-                        m_pending_inner_seam_primes.begin(),
-                        m_pending_inner_seam_primes.end(),
-                        [source_inner_loop, on_loop_tolerance2](const ExtrusionPaths &pending) {
-                            if (pending.empty())
-                                return false;
-                            const Point endpoint = pending.back().last_point();
-                            const Point loop_point = source_inner_loop
-                                ->get_closest_path_and_point(endpoint, false).foot_pt;
-                            return (loop_point - endpoint).cast<double>().squaredNorm() <=
-                                   on_loop_tolerance2;
-                        });
-                }
-
-                if (source_inner_loop != nullptr && !loop_already_reserved) {
+                if (source_inner_loop != nullptr && m_pending_inner_seam_primes.count(source_inner_loop) == 0) {
                     ExtrusionLoop primer_source = *source_inner_loop;
                     primer_source.split_at(inner_start, false);
+                    const double primer_length = reserve_internal_seam_tail(primer_source, nozzle_diameter);
                     primer_source.reverse();
-                    const double primer_length = std::min(
-                        scale_(nozzle_diameter), primer_source.length() * 0.25);
                     primer_source.clip_end(
                         primer_source.length() - primer_length,
                         &planned_outer_first_prime);
@@ -10195,8 +10511,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                         primer_path.inset_idx = 1;
                     }
                     if (!planned_outer_first_prime.empty()) {
-                        // Brick tails retain their course height; ordinary
-                        // planar tails use the outer entry height.
+                        // Use the height of the outer entry.
                         align_prime_with_outer_entry(planned_outer_first_prime);
                         inner_start = planned_outer_first_prime.back().last_point();
                     }
@@ -10210,12 +10525,9 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                 transition_distance <= max_transition_length) {
                 ExtrusionPaths primer_paths;
                 bool restore_reserved_gap = false;
-                if (prime_gap_idx != size_t(-1) &&
-                    prime_gap_distance2 <= max_transition_length * max_transition_length) {
-                    primer_paths =
-                        std::move(m_inner_seam_prime_gaps[prime_gap_idx]);
-                    m_inner_seam_prime_gaps.erase(
-                        m_inner_seam_prime_gaps.begin() + prime_gap_idx);
+                if (use_prime_gap) {
+                    primer_paths = std::move(prime_gap->second);
+                    m_inner_seam_prime_gaps.erase(prime_gap);
                     align_prime_with_outer_entry(primer_paths);
                     restore_reserved_gap = true;
                 } else if (!planned_outer_first_prime.empty()) {
@@ -10253,38 +10565,19 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                     // Integrate the linear cross-section change over the
                     // ramp. _extrude uses the full XYZ segment length.
                     connector.height = 0.5f * (before.height + after.height);
-                    connector.width = 0.5f * (before.width + after.width);
-                    connector.mm3_per_mm = 0.5 * (before.mm3_per_mm + after.mm3_per_mm);
+                    connector.width = std::min(before.width, after.width);
+                    const auto area = [](double width, double height) {
+                        return height * (width - height * (1. - M_PI / 4.));
+                    };
+                    const double source_area = 0.5 * (area(before.width, before.height) + area(after.width, after.height));
+                    connector.mm3_per_mm = 0.5 * (before.mm3_per_mm + after.mm3_per_mm) *
+                        area(connector.width, connector.height) / source_area;
                     return connector;
                 };
 
-                // Reserve the complete inner-wall tail, but deposit its latter
-                // half on entry and its former half on exit. Both meet inside
-                // the wall, without retracing the primer or the inner loop.
+                // The two outside arms form opposing Ls. Their parallel legs
+                // replace the central inner interval and a matching outer interval.
                 if (!primer_paths.empty()) {
-                    // Restrict the extra footprint test to sharp corners near
-                    // the seam. Ordinary smooth-wall seam behavior is unchanged.
-                    const Lines contour_lines = loop.polygon().lines();
-                    const double corner_distance = scale_(2. * std::max(paths.front().width, paths.back().width));
-                    bool corner_seam = false;
-                    for (size_t i = 0; i < contour_lines.size(); ++i) {
-                        const Line &before = contour_lines[i];
-                        const Line &after = contour_lines[(i + 1) % contour_lines.size()];
-                        if ((before.b - outer_start).cast<double>().squaredNorm() > corner_distance * corner_distance)
-                            continue;
-                        const Vec2d incoming = (before.b - before.a).cast<double>();
-                        const Vec2d outgoing = (after.b - after.a).cast<double>();
-                        if (incoming.dot(outgoing) < std::sqrt(0.5) * incoming.norm() * outgoing.norm()) {
-                            corner_seam = true;
-                            break;
-                        }
-                    }
-                    Polygons wall_envelope;
-                    if (corner_seam) {
-                        for (const ExtrusionEntity *entity : region_perimeters)
-                            entity->polygons_covered_by_width(wall_envelope, float(SCALED_EPSILON));
-                        wall_envelope = union_(wall_envelope);
-                    }
                     Lines outer_lines;
                     for (const ExtrusionPath &path : paths)
                         append(outer_lines, path.polyline.to_polyline().lines());
@@ -10297,11 +10590,89 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                                        endpoint_tolerance2;
                             });
                     };
-                    const auto can_join = [&](const ExtrusionPaths &tail) {
+                    ExtrusionPaths joined_outer, joined_entry, joined_finish;
+                    const auto reversed_paths = [](ExtrusionPaths source) {
+                        std::reverse(source.begin(), source.end());
+                        for (auto &path : source) path.reverse();
+                        return source;
+                    };
+                    const auto prefix = [](const ExtrusionPaths &source, double length) {
+                        ExtrusionPaths result;
+                        const ExtrusionLoop temporary(source);
+                        temporary.clip_end(temporary.length() - length, &result);
+                        return result;
+                    };
+                    const auto volume = [](const ExtrusionPaths &source) {
+                        double result = 0.;
+                        for (const auto &path : source)
+                            result += unscale<double>(path.length()) * path.mm3_per_mm;
+                        return result;
+                    };
+                    const double original_outer_volume = volume(paths);
+                    const auto can_join = [&](const ExtrusionPaths &reservation_tail) {
+                        const double length = ExtrusionLoop(reservation_tail).length();
+                        if (length < scaled<double>(0.2)) return false;
+                        ExtrusionPaths finish = reversed_paths(prefix(reservation_tail, 0.25 * length));
+                        ExtrusionPaths entry_arm = prefix(reversed_paths(reservation_tail), 0.25 * length);
+                        // The middle half is not printed as an inner wall: its
+                        // material is supplied by the adjacent cross-wall legs.
+                        ExtrusionPaths tail = reversed_paths(prefix(reversed_paths(
+                            prefix(reservation_tail, 0.75 * length)), 0.5 * length));
+                        if (tail.empty() || finish.empty() || entry_arm.empty()) return false;
+                        ExtrusionLoop candidate = loop;
+                        const Point outer_start = candidate.get_closest_path_and_point(tail.back().last_point(), false).foot_pt;
+                        candidate.split_at(outer_start, false);
+                        // Only the seam neighborhood is relevant. Unioning
+                        // every perimeter in the region for each seam scales
+                        // quadratically on plates with many small contours.
+                        ExtrusionPaths envelope_paths = reservation_tail;
+                        const double neighborhood = std::min(2. * max_transition_length, candidate.length());
+                        append(envelope_paths, prefix(candidate.paths, neighborhood));
+                        append(envelope_paths, prefix(reversed_paths(candidate.paths), neighborhood));
+                        Polygons wall_envelope;
+                        for (const auto &path : envelope_paths)
+                            polygons_append(wall_envelope, offset(path.polyline.to_polyline(),
+                                float(scale_(0.5 * path.width) + SCALED_EPSILON),
+                                Slic3r::jtRound, SCALED_EPSILON, Slic3r::etOpenRound));
+                        // Independently tessellated round caps can leave micron
+                        // slivers at the intended wall junction. Bound that
+                        // numerical tolerance spatially, rather than by area.
+                        wall_envelope = offset(union_(wall_envelope), scaled<float>(0.001));
+                        const auto endpoint = candidate.get_closest_path_and_point(tail.front().first_point(), false);
+                        const auto &points = candidate.paths[endpoint.path_idx].polyline.points;
+                        double outer_gap = (points[endpoint.segment_idx + 1].to_point() - endpoint.foot_pt).cast<double>().norm();
+                        for (size_t i = endpoint.segment_idx + 1; i + 1 < points.size(); ++i)
+                            outer_gap += (points[i + 1] - points[i]).cast<double>().norm();
+                        for (size_t i = endpoint.path_idx + 1; i < candidate.paths.size(); ++i)
+                            outer_gap += candidate.paths[i].length();
+                        if (outer_gap < clip_length || outer_gap > 2. * max_transition_length ||
+                            outer_gap > candidate.length() * 0.25) {
+                            return false;
+                        }
+                        ExtrusionPaths paths;
+                        candidate.clip_end(outer_gap, &paths);
+                        if (paths.empty()) return false;
+                        for (auto &path : paths) path.inset_idx = loop.inset_idx;
                         const Point entry_inner = tail.back().last_point();
                         const Point exit_inner = tail.front().first_point();
                         const Line entry(entry_inner, outer_start);
                         const Line exit(paths.back().last_point(), exit_inner);
+                        const Vec2d entry_direction = (entry.b - entry.a).cast<double>();
+                        const Vec2d exit_direction = (exit.b - exit.a).cast<double>();
+                        const Vec2d along = (entry_inner - exit_inner).cast<double>();
+                        if (entry.length() <= scaled<double>(0.05) || exit.length() <= scaled<double>(0.05) ||
+                            along.norm() <= scaled<double>(0.05)) return false;
+                        // Both main legs must be opposing, nearly parallel
+                        // normals, not a converging V or a shortcut over a corner.
+                        // Faceted curved walls have slightly different local
+                        // normals. Limit their divergence to about ten degrees;
+                        // spacing, wall footprint and intersection checks below
+                        // still independently reject converging/crossing legs.
+                        if (entry_direction.dot(exit_direction) > -0.985 * entry.length() * exit.length() ||
+                            std::abs(entry_direction.dot(along)) > 0.15 * entry.length() * along.norm() ||
+                            std::abs(exit_direction.dot(along)) > 0.15 * exit.length() * along.norm()) {
+                            return false;
+                        }
                         const auto crosses_inner = [&](const Line &connector, const Point &endpoint) {
                             const auto intersections = all_inner_wall_distancer.intersections_with_line<true>(connector);
                             return std::any_of(intersections.begin(), intersections.end(),
@@ -10318,26 +10689,48 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                         const bool shared_outer_endpoint = outer_start == paths.back().last_point();
                         const bool crossed = entry.intersection(exit, &intersection) &&
                             !(shared_outer_endpoint && intersection == outer_start);
-                        // Check deposited bead footprints, not just centerlines.
-                        // The entry and return may share the round endpoint cap
-                        // at the outer seam, but must not overlap farther inside
-                        // the wall (notably with diagonal connectors at corners).
+                        // Centerline intersections alone miss a bead that
+                        // crowds the next wall at a corner. Do not make an
+                        // already narrow native wall spacing any worse.
+                        const auto segment_gap = [](const Line &a, const Line &b) {
+                            return std::min({a.distance_to(b.a), a.distance_to(b.b),
+                                             b.distance_to(a.a), b.distance_to(a.b)});
+                        };
+                        const auto crowds_deeper_wall = [&](const Line &leg, const ExtrusionPath &arm) {
+                            const double spacing = scale_(arm.width - arm.height * (1. - M_PI / 4.));
+                            const Vec2d lo = leg.a.cwiseMin(leg.b).cast<double>().array() - spacing;
+                            const Vec2d hi = leg.a.cwiseMax(leg.b).cast<double>().array() + spacing;
+                            return std::any_of(deeper_inner_wall_lines.begin(), deeper_inner_wall_lines.end(), [&](const Line &wall) {
+                                if ((wall.a.cwiseMax(wall.b).cast<double>().array() < lo.array()).any() ||
+                                    (wall.a.cwiseMin(wall.b).cast<double>().array() > hi.array()).any()) return false;
+                                const double gap = segment_gap(leg, wall) + scaled<double>(0.02);
+                                if (gap >= spacing) return false;
+                                for (const auto &path : tail)
+                                    for (const Line &native : path.polyline.to_polyline().lines())
+                                        if (segment_gap(native, wall) <= gap) return false;
+                                return true;
+                            });
+                        };
+                        if (crowds_deeper_wall(entry, entry_arm.back()) || crowds_deeper_wall(exit, finish.front()))
+                            return false;
+                        // Check deposited bead footprints, not just centerlines,
+                        // on every shape rather than only sharp corners.
                         bool beads_fit = true;
-                        if (corner_seam) {
-                            const double entry_radius = scale_(0.25 * (tail.back().width + paths.front().width));
-                            const double exit_radius = scale_(0.25 * (paths.back().width + tail.front().width));
+                        {
+                            const double entry_radius = scale_(0.5 * std::min(tail.back().width, paths.front().width));
+                            const double exit_radius = scale_(0.5 * std::min(paths.back().width, tail.front().width));
                             const Polygons entry_bead = offset(Polyline{entry.a, entry.b}, float(entry_radius),
                                 Slic3r::jtRound, SCALED_EPSILON, Slic3r::etOpenRound);
                             const Polygons exit_bead = offset(Polyline{exit.a, exit.b}, float(exit_radius),
                                 Slic3r::jtRound, SCALED_EPSILON, Slic3r::etOpenRound);
-                            Polygons junctions;
-                            for (const auto &junction : {std::make_pair(outer_start, entry_radius),
-                                                         std::make_pair(paths.back().last_point(), exit_radius)}) {
-                                Polygon cap = make_circle(junction.second + SCALED_EPSILON, SCALED_EPSILON);
-                                cap.translate(junction.first);
-                                junctions.push_back(std::move(cap));
-                            }
-                            const bool bead_overlap = !diff(Slic3r::intersection(entry_bead, exit_bead), junctions).empty();
+                            const double spacing = std::min({entry.distance_to(exit.a), entry.distance_to(exit.b),
+                                                             exit.distance_to(entry.a), exit.distance_to(entry.b)});
+                            // Rounded bead cross sections require the ordinary
+                            // line-spacing overlap, but never overlapping full-width legs.
+                            const double minimum_spacing = entry_radius + exit_radius - scale_(
+                                0.25 * (tail.back().height + paths.front().height +
+                                        paths.back().height + tail.front().height) * (1. - M_PI / 4.));
+                            const bool bead_overlap = spacing + SCALED_EPSILON < minimum_spacing;
                             const bool outside_walls = !diff(entry_bead, wall_envelope).empty() ||
                                                        !diff(exit_bead, wall_envelope).empty();
                             beads_fit = !bead_overlap && !outside_walls;
@@ -10346,15 +10739,33 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                         // tail. Apply the return's length bound symmetrically;
                         // the near endpoint must still be within the original
                         // two-nozzle adjacency radius checked above.
-                        return entry.length() > scaled<double>(0.05) &&
+                        const ExtrusionPath entry_connector = seam_connector(entry_arm.back().last_point3(),
+                            paths.front().first_point3(), entry_arm.back(), paths.front());
+                        const ExtrusionPath exit_connector = seam_connector(paths.back().last_point3(),
+                            finish.front().first_point3(), paths.back(), finish.front());
+                        const double removed_volume = volume(reservation_tail) - volume(entry_arm) - volume(finish) +
+                            original_outer_volume - volume(paths);
+                        const double connector_volume = volume(ExtrusionPaths{entry_connector, exit_connector});
+                        // Full-flow legs replace both reserved wall intervals.
+                        // Never disguise an oversized junction by under-extruding
+                        // nominal-width paths; fall back when geometry cannot balance it.
+                        const bool balanced_volume = removed_volume > 0. &&
+                            connector_volume >= 0.85 * removed_volume && connector_volume <= 1.15 * removed_volume;
+                        const bool qualified = entry.length() > scaled<double>(0.05) &&
                             entry.length() <= 2. * max_transition_length && exit.length() <= 2. * max_transition_length &&
-                            !crossed && beads_fit &&
+                            !crossed && beads_fit && balanced_volume &&
                             !crosses_inner(entry, entry_inner) && !crosses_inner(exit, exit_inner) &&
                             !crosses_outer(entry, outer_start) && !crosses_outer(exit, paths.back().last_point()) &&
                             internal_seam_height_compatible(tail.back().last_point3().z(),
                                 paths.front().first_point3().z(), entry.length()) &&
                             internal_seam_height_compatible(paths.back().last_point3().z(),
                                 tail.front().first_point3().z(), exit.length());
+                        if (qualified) {
+                            joined_outer = std::move(paths);
+                            joined_entry = std::move(entry_arm);
+                            joined_finish = std::move(finish);
+                        }
+                        return qualified;
                     };
                     const ExtrusionPaths reservation = primer_paths;
                     bool joined = can_join(primer_paths);
@@ -10375,17 +10786,13 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
                         // Trim the future inner loop in its original direction,
                         // independently of the chosen connector direction.
                         if (!restore_reserved_gap)
-                            m_pending_inner_seam_primes.emplace_back(reservation);
+                            m_pending_inner_seam_primes.emplace(planned_inner, reservation);
+                        paths = std::move(joined_outer);
+                        outer_start = paths.front().first_point();
+                        primer_paths = std::move(joined_entry);
+                        inner_seam_finish = std::move(joined_finish);
                         inner_start = primer_paths.back().last_point();
                         transition_crosses_inner_wall = false;
-                        ExtrusionLoop tail(primer_paths);
-                        const double half_length = tail.length() * 0.5;
-                        tail.clip_end(half_length, &inner_seam_finish);
-                        tail.reverse();
-                        tail.clip_end(half_length, &primer_paths);
-                        std::reverse(primer_paths.begin(), primer_paths.end());
-                        for (ExtrusionPath &path : primer_paths)
-                            path.reverse();
                         ExtrusionPath connector = seam_connector(paths.back().last_point3(),
                             inner_seam_finish.front().first_point3(), paths.back(), inner_seam_finish.front());
                         inner_seam_finish.insert(inner_seam_finish.begin(), std::move(connector));
@@ -10439,6 +10846,14 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
     m_outer_overhang_tag_pending = description == "perimeter" && !m_config.spiral_mode &&
                                    paths.front().role() == erOverhangPerimeter && is_outer_wall(loop_ref);
 
+    bool reordered_brick_course = false;
+    if (!enable_seam_slope && m_nonplanar_transition_planning && m_nonplanar_clearance_active_this_layer && !m_writer.has_slice_frame()) {
+        ExtrusionPaths uphill = detail::uphill_brick_courses(paths, m_toolhead_clearance_geometry);
+        if (!uphill.empty()) {
+            paths = std::move(uphill);
+            reordered_brick_course = true;
+        }
+    }
     if (!enable_seam_slope) {
         for (const ExtrusionPath& path : paths) {
             gcode += this->_extrude(path, description, speed_for_path(path));
@@ -10480,8 +10895,30 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
         ExtrusionLoopSloped new_loop(paths, seam_gap, slope_min_length, slope_max_segment_length, start_slope_ratio, loop.loop_role());
         new_loop.clip_slope(seam_gap);
 
-        // Then extrude it
-        for (const ExtrusionPath* path : new_loop.get_all_paths()) {
+        // A scarf starts below its nominal layer. Decide before depositing
+        // any of the lap, while its complete original loop is still available.
+        // The ending lap is at nominal Z; the only scarf-specific approach
+        // into prior deposited material is the lowered starting lap.
+        const bool conventional_seam = m_nonplanar_transition_planning &&
+            (m_nonplanar_clearance_active_this_layer || m_writer.has_slice_frame()) &&
+            std::any_of(new_loop.starts.begin(), new_loop.starts.end(), [this](const ExtrusionPathSloped &p) {
+                return bool(toolpath_collision(p, true, true));
+            });
+        auto to_emit = new_loop.get_all_paths();
+        if (conventional_seam) {
+            const double gap = m_enable_loop_clipping && seam_gap < loop.length() ? seam_gap : 0.;
+            loop.clip_end(gap, &paths);
+            to_emit.clear();
+            for (ExtrusionPath &p : paths) {
+                p.inset_idx = loop.inset_idx;
+                toolpath_collision(p, true, true, true);
+                to_emit.push_back(&p);
+            }
+            gcode += "; Scarf seam replaced by conventional seam for toolhead clearance\n";
+            seam_scarf_distance_mm = 0.;
+            seam_gap_distance_mm = unscale_(gap);
+        }
+        for (const ExtrusionPath* path : to_emit) {
             gcode += this->_extrude(*path, description, speed_for_path(*path));
             // Orca: Adaptive PA - dont adapt PA after the first pultipath extrusion is completed
             // as we have already set the PA value to the average flow over the totality of the path
@@ -10490,7 +10927,7 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
         }
 
         // Fix path for wipe
-        if (!new_loop.ends.empty()) {
+        if (!conventional_seam && !new_loop.ends.empty()) {
             paths.clear();
             // The start slope part is ignored as it overlaps with the end part
             paths.reserve(new_loop.paths.size() + new_loop.ends.size());
@@ -10525,7 +10962,9 @@ std::string GCode::extrude_loop(const ExtrusionLoop&        loop_ref,
         wipe_on_loops_dest = wipe_on_loops_destination(paths, scale_(nozzle_diameter), is_ccw, is_hole);
 
     // Orca: store loop paths in print order because inward offsets use this orientation.
-    if (m_wipe.enable && FILAMENT_CONFIG(wipe)) {
+    if (reordered_brick_course)
+        m_wipe.reset_path(); // Noncontiguous strokes cannot be retraced as one loop.
+    else if (m_wipe.enable && FILAMENT_CONFIG(wipe)) {
         m_wipe.update_path(paths);
 
         // A loop's role is its first path's role. An overhanging start must
@@ -10614,7 +11053,9 @@ std::string GCode::extrude_multi_path(const ExtrusionMultiPath& multipath, const
         m_multi_flow_segment_path_average_mm3_per_mm = weighted_sum_mm3_per_mm / total_multipath_length;
     // Orca: end of multipath average mm3_per_mm value calculation
 
-    for (const ExtrusionPath &source_path : multipath.paths){
+    const ExtrusionPaths uphill = m_nonplanar_transition_planning && m_nonplanar_clearance_active_this_layer && !m_writer.has_slice_frame() ?
+        detail::uphill_brick_courses(multipath.paths, m_toolhead_clearance_geometry) : ExtrusionPaths{};
+    for (const ExtrusionPath &source_path : uphill.empty() ? multipath.paths : uphill) {
         ExtrusionPath path = source_path;
         path.inset_idx = multipath.inset_idx;
         gcode += this->_extrude(path, description, speed);
@@ -10625,7 +11066,9 @@ std::string GCode::extrude_multi_path(const ExtrusionMultiPath& multipath, const
     }
 
     // Orca: multipath wipes retrace the extrusion in reverse order.
-    if (m_wipe.enable && FILAMENT_CONFIG(wipe))
+    if (!uphill.empty())
+        m_wipe.reset_path();
+    else if (m_wipe.enable && FILAMENT_CONFIG(wipe))
         m_wipe.update_path(multipath.paths, true);
 
     return gcode;
@@ -10758,18 +11201,32 @@ std::string GCode::extrude_entity_nonplanar_filtered(
         // The shell producer groups one physical course into a collection of
         // paths. Preserve that course in preview without changing the owner's
         // nominal Z (all authored Z offsets remain relative to that owner).
-        if (nonplanar && !collection->entities.empty() &&
+        const bool shell_course = nonplanar && !collection->entities.empty() &&
             std::all_of(collection->entities.begin(), collection->entities.end(),
                 [&](const ExtrusionEntity *child) {
                     const auto *path = dynamic_cast<const ExtrusionPath *>(child);
                     return path && path->nonplanar_shell && path_is_in_requested_schedule(*path);
-                }))
-            gcode += ";" + GCodeProcessor::Nonplanar_Transition_Layer_Tag + "\n";
-        for (const ExtrusionEntity *child : collection->entities)
+                });
+        if (shell_course)
+            gcode += this->nonplanar_preview_layer_tag();
+        auto last_update = shell_course ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        size_t path_idx = 0;
+        for (const ExtrusionEntity *child : collection->entities) {
+            if (shell_course && m_print && (++path_idx % 16 == 0)) {
+                m_print->throw_if_canceled();
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last_update >= std::chrono::milliseconds(250)) {
+                    last_update = now;
+                    // TRN: Path number within the current curved course and its host layer.
+                    m_print->set_status(80, Slic3r::format(_(L("Checking curved travel and writing G-code: path %1% of %2%, layer %3%")),
+                        path_idx, collection->entities.size(), m_layer_index + 1));
+                }
+            }
             if (child != nullptr)
                 gcode += this->extrude_entity_nonplanar_filtered(
                     *child, description, nonplanar, region_perimeters,
                     before_current_layer, feature_transition, feature_course);
+        }
     }
     return gcode;
 }
@@ -10826,6 +11283,17 @@ std::string GCode::extrude_path(const ExtrusionPath& path, const std::string& de
     m_multi_flow_segment_path_pa_set = false;
     m_multi_flow_segment_path_average_mm3_per_mm = 0;
     //    description += ExtrusionEntity::role_to_string(path.role());
+    if (m_nonplanar_transition_planning && m_nonplanar_clearance_active_this_layer && !m_writer.has_slice_frame() &&
+        path.staggered_perimeter && path.can_reverse() && typeid(path) == typeid(ExtrusionPath)) {
+        const ExtrusionPaths uphill = detail::uphill_brick_courses({path}, m_toolhead_clearance_geometry);
+        if (!uphill.empty()) {
+            std::string gcode;
+            for (const ExtrusionPath &course : uphill)
+                gcode += this->_extrude(course, description, speed);
+            m_wipe.reset_path();
+            return gcode;
+        }
+    }
     if (path.nonplanar_shell)
         m_wipe.reset_path();
     std::string gcode = this->_extrude(path, description, speed);
@@ -10867,8 +11335,235 @@ static bool is_outer_wall(const ExtrusionEntity &wall)
     return std::any_of(paths->begin(), paths->end(), [](const ExtrusionPath &path) { return path.role() == erExternalPerimeter; });
 }
 
+double GCode::sparse_path_speed(const ExtrusionPath &path, double flow) const
+{
+    const double speed = FEATURE_SPEED(sparse_infill, flow);
+    if (!path.shrinkage_compensation ||
+        m_config.localized_shrinkage_strategy.value != LocalizedShrinkageStrategy::StrengthPreserving)
+        return speed;
+
+    // Added ties cross air between seats. Account for the same conservative
+    // feed in the wall scheduler and when emitting the actual moves.
+    const double bridge = feature_speed(NOZZLE_CONFIG(internal_bridge_speed).get_abs_value(NOZZLE_CONFIG(bridge_speed)),
+                                        m_config.internal_bridge_volumetric_flow, flow);
+    return bridge > 0. ? (speed > 0. ? std::min(speed, bridge) : bridge) : speed;
+}
+
+double GCode::wall_timing_speed(const ExtrusionPath &path) const
+{
+    const double flow = extrusion_mm3_per_mm(path, false);
+    double speed = 0.;
+    switch (path.role()) {
+    case erExternalPerimeter: speed = FEATURE_SPEED(outer_wall, flow); break;
+    case erPerimeter:         speed = FEATURE_SPEED(inner_wall, flow); break;
+    case erInternalInfill:    speed = sparse_path_speed(path, flow); break;
+    case erSolidInfill:       speed = FEATURE_SPEED(internal_solid_infill, flow); break;
+    case erGapFill:           speed = FEATURE_SPEED(gap_infill, flow); break;
+    case erInternalBridgeInfill:
+        speed = feature_speed(NOZZLE_CONFIG(internal_bridge_speed).get_abs_value(NOZZLE_CONFIG(bridge_speed)),
+                              m_config.internal_bridge_volumetric_flow, flow);
+        break;
+    default: return 0.;
+    }
+    const double limit = volumetric_speed_limit(path.role());
+    if (limit > 0. && flow > 0.)
+        speed = speed > 0. ? std::min(speed, limit / flow) : limit / flow;
+    return speed;
+}
+
+std::string GCode::extrude_timed_fill(const Print &print, std::vector<ObjectByExtruder::Island::Region> &regions,
+                                     size_t instance_id)
+{
+    // Different islands (including copies) contribute to elapsed time, but
+    // never interleave material regions inside a single island.
+    size_t id = regions.size();
+    for (size_t i = 0; i < regions.size(); ++i)
+        if (!regions[i].perimeters.empty() || !regions[i].infills.empty()) {
+            if (id != regions.size()) {
+                m_wall_timing.emplace();
+                return {};
+            }
+            id = i;
+        }
+    if (id == regions.size())
+        return {};
+    const auto &config = print.get_print_region(id).config();
+    // Retain a backing wall between early fill and the visible contour, and
+    // avoid first-layer speed ramps that the nominal feed estimate cannot see.
+    if (config.localized_shrinkage_strategy.value != LocalizedShrinkageStrategy::StrengthPreserving ||
+        !config.strength_wall_timing.value || config.is_infill_first.value || config.wall_loops.value < 2 ||
+        layer_id() < m_config.slow_down_layers.value || FILAMENT_CONFIG(filament_adaptive_volumetric_speed)) {
+        m_wall_timing.emplace();
+        return {};
+    }
+    m_config.apply(config);
+    auto &region = regions[id];
+    const bool has_backing = std::any_of(region.perimeters.begin(), region.perimeters.end(),
+        [](const ExtrusionEntity *wall) { return wall->role() == erPerimeter; });
+    // An ordinary fill role alone says nothing about how its endpoints
+    // are held. Never ask a strand to rely on a wall that now prints later.
+    const bool arcs = !m_nonplanar_transition_planning && !m_spiral_vase_layer &&
+                      m_config.enable_arc_fitting.value != ArcFittingMode::Disabled && !should_disable_arc_fitting();
+    const auto seated = [&](const ExtrusionEntity &fill) {
+        if (!has_backing) return false;
+        bool covered = true;
+        for_each_extrusion_path(fill, [&](const ExtrusionPath &path) {
+            covered = covered && m_bridge_support.fully_seated(*m_layer, path, m_writer.filament()->id(), arcs);
+        });
+        return covered;
+    };
+    // Nozzle targets follow the active variant, but chamber and cooling
+    // settings belong to the logical filament, just as in CoolingBuffer.
+    const unsigned filament = m_writer.filament()->id();
+    const double nozzle = FILAMENT_CONFIG(nozzle_temperature);
+    const double chamber = m_config.chamber_temperature.get_at(filament);
+    const double cooling_time = m_config.slow_down_layer_time.get_at(filament);
+    auto selected = m_wall_timing->plan(m_layer_index,
+        {size_t(m_layer->object()->get_id()), instance_id, size_t(m_writer.filament()->id()), id},
+        region.perimeters, region.infills, [this](const ExtrusionPath &path) { return wall_timing_speed(path); },
+        NOZZLE_CONFIG(travel_speed), config.strength_bridge_span.value > 0. ? config.strength_bridge_speed.value * 0.01 : 1.,
+        m_config.slow_down_for_layer_cooling.get_at(filament) ? cooling_time : 0., seated,
+        {nozzle > 0. && !on_first_layer() ? nozzle : double(FILAMENT_CONFIG(nozzle_temperature_initial_layer)),
+         chamber > 0. ? chamber : m_config.warp_ambient_temperature.value, cooling_time}, arcs);
+    if (selected.empty())
+        return {};
+
+    const std::set<const ExtrusionEntity *> moved(selected.begin(), selected.end());
+    region.infills.erase(std::remove_if(region.infills.begin(), region.infills.end(),
+        [&](const auto *fill) { return moved.count(fill) != 0; }), region.infills.end());
+    std::vector<ObjectByExtruder::Island::Region> early(regions.size());
+    early[id].infills = std::move(selected);
+    return extrude_infill(print, early, false);
+}
+
+// Move a nominal or lowered course immediately before the first raised brick that
+// obstructs it. Never split a wall or interchange walls across a protected
+// boundary (outer wall, overhang, shell or wall waiting for its infill).
+GCode::NativeBrickOrder GCode::plan_native_brick_order(const ObjectByExtruder::Island::Region &region, bool include_fills)
+{
+    NativeBrickOrder plan;
+    if (m_config.perimeter_layering.value != PerimeterLayeringMode::Brick) return plan;
+    std::vector<PrintedToolpathObstacle> obstacles;
+    std::vector<size_t> wall_indices;
+    std::vector<bool> inner(region.perimeters.size(), true), raised(region.perimeters.size(), false);
+    ToolheadClearanceGrid grid;
+    double max_top_z = m_nominal_z;
+    size_t steps = 0;
+    const auto check_cancel = [&] {
+        if ((++steps & 255u) == 0 && m_layer) m_layer->object()->print()->throw_if_canceled();
+    };
+    // The endpoints of a short transformed course can both lie at nominal
+    // Z. Its ownership/flow contract, not its sampled height, determines
+    // whether it can participate in native perimeter/infill ordering.
+    const auto owns_special_course = [](const ExtrusionPath &p, bool lowered_skin = false) {
+        return (p.contour_z_generated && !lowered_skin) || p.nonplanar_surface || p.nonplanar_shell || p.nonplanar_schedule_owned ||
+            p.nonplanar_replacement_remainder || p.nonplanar_transition || p.nonplanar_feature_transition ||
+            p.nonplanar_leveling_transition || p.nonplanar_infill || p.nonplanar_interlocking_wall ||
+            p.smooth_outer_wall || !p.np_flow.empty() || dynamic_cast<const ExtrusionPathSloped *>(&p) != nullptr;
+    };
+    for (size_t w = 0; w < region.perimeters.size(); ++w) {
+        const auto *wall = region.perimeters[w];
+        // These walls already follow infill, and scheduled shells are emitted
+        // independently. Neither is a future obstruction from this wall pass.
+        if ((wall->is_loop() && static_cast<const ExtrusionLoop *>(wall)->print_after_infill) || has_nonplanar_surface_path(*wall)) {
+            inner[w] = false;
+            continue;
+        }
+        if (wall->inset_idx == 0) inner[w] = false;
+        for_each_extrusion_path(*wall, [&](const ExtrusionPath &path) {
+            check_cancel();
+            if (path.role() != erPerimeter || path.is_force_no_extrusion() || path.inset_idx == 0 || owns_special_course(path))
+                inner[w] = false;
+            if ((!path.staggered_perimeter && !path.staggered_transition) || !path.z_contoured ||
+                path.is_force_no_extrusion() || path.width <= 0.) return;
+            const auto points = machine_points(path, false);
+            for (size_t i = 1; i < points.size(); ++i) {
+                check_cancel();
+                if (std::max(points[i-1].z(), points[i].z()) > m_nominal_z + 1e-4) {
+                    obstacles.emplace_back(make_printed_toolpath_obstacle({points[i-1], points[i]}, path.width));
+                    wall_indices.push_back(w);
+                    index_toolhead_clearance_obstacle(obstacles.back(), obstacles.size() - 1, grid);
+                    max_top_z = std::max(max_top_z, obstacles.back().top_z);
+                    raised[w] = true;
+                }
+            }
+        });
+    }
+    if (obstacles.empty()) return plan;
+    const auto first_blocker = [&](const ExtrusionEntity &entity, bool wall, size_t limit) {
+        size_t first_wall = limit;
+        bool native = true;
+        for_each_extrusion_path(entity, [&](const ExtrusionPath &path) {
+            check_cancel();
+            // Ordinary sparse fill (including combined layers) already supports
+            // infill-first ordering. Move the whole entity with its anchor hooks
+            // intact; bridges and paths with independent schedules are excluded.
+            const bool eligible_role = wall ? path.role() == erPerimeter :
+                (path.role() == erInternalInfill || path.role() == erSolidInfill ||
+                 path.role() == erTopSolidInfill || path.role() == erBottomSurface);
+            // A group of native top lines may also contain a lowered projection.
+            // It cannot raise the obstacle faced by a later wall. Check its real
+            // machine coordinates, never a flattened proxy, against the bricks.
+            const bool lowered_skin = !wall && path.role() == erTopSolidInfill && path.contour_z_generated &&
+                path.z_contoured && !path.staggered_perimeter && !path.staggered_transition &&
+                std::all_of(path.polyline.points.begin(), path.polyline.points.end(), [](const Point3 &p) { return p.z() <= 0; }) &&
+                std::any_of(path.polyline.points.begin(), path.polyline.points.end(), [](const Point3 &p) { return p.z() < 0; });
+            if (!eligible_role || (!lowered_skin && path.z_contoured && std::any_of(path.polyline.points.begin(), path.polyline.points.end(),
+                    [](const Point3 &p) { return p.z() != 0; })) ||
+                owns_special_course(path, lowered_skin) || path.is_force_no_extrusion()) {
+                native = false;
+                return;
+            }
+            if (!native || first_wall == 0) return;
+            const auto points = machine_points(path, !lowered_skin);
+            for (size_t i = 1; i < points.size() && first_wall != 0; ++i) {
+                check_cancel();
+                auto candidates = toolhead_clearance_candidates({points[i-1], points[i]}, obstacles, grid, max_top_z);
+                if (candidates.empty()) continue;
+                // The grid returns nearby beads in cell order. Restore deposition
+                // order so the first obstructing wall (not just any one) wins.
+                std::sort(candidates.begin(), candidates.end());
+                const auto hit = check_nonplanar_deposition_clearance(points[i-1], points[i],
+                    m_toolhead_clearance_geometry, candidates, path.height);
+                if (hit && hit.obstacle_index < candidates.size())
+                    first_wall = std::min(first_wall, wall_indices[size_t(candidates[hit.obstacle_index] - obstacles.data())]);
+            }
+        });
+        return native ? first_wall : limit;
+    };
+    // Moving only entirely nominal inner courses cannot place an elevated
+    // band into the route of a previously earlier wall. Keep their original
+    // relative order at each blocker and all other perimeter settings.
+    size_t barrier = 0;
+    std::map<size_t, std::vector<size_t>> walls_before;
+    std::vector<bool> moved(region.perimeters.size(), false);
+    for (size_t w = 0; w < region.perimeters.size(); ++w) {
+        if (!inner[w]) { barrier = w + 1; continue; }
+        if (raised[w] || w <= barrier) continue;
+        const size_t block = first_blocker(*region.perimeters[w], true, w);
+        if (block >= barrier && block < w) {
+            walls_before[block].push_back(w);
+            moved[w] = true;
+        }
+    }
+    if (!walls_before.empty()) {
+        plan.walls.reserve(region.perimeters.size());
+        for (size_t w = 0; w < region.perimeters.size(); ++w) {
+            if (const auto it = walls_before.find(w); it != walls_before.end())
+                for (const size_t early : it->second) plan.walls.push_back(region.perimeters[early]);
+            if (!moved[w]) plan.walls.push_back(region.perimeters[w]);
+        }
+    }
+    if (include_fills)
+        for (const auto *fill : region.infills) {
+            const size_t block = first_blocker(*fill, false, region.perimeters.size());
+            if (block < region.perimeters.size()) plan.fills_before[region.perimeters[block]].push_back(fill);
+        }
+    return plan;
+}
+
 // Extrude perimeters: Decide where to put seams (hide or align seams).
-std::string GCode::extrude_perimeters(const Print &print, const std::vector<ObjectByExtruder::Island::Region> &by_region, bool is_first_layer, bool is_infill_first, bool unsupported_loops_only, const ExPolygons *arc_anchor_mask)
+std::string GCode::extrude_perimeters(const Print &print, const std::vector<ObjectByExtruder::Island::Region> &by_region, bool is_first_layer, bool is_infill_first, bool unsupported_loops_only, const ExPolygons *arc_anchor_mask, std::set<const ExtrusionEntity *> *early_fills)
 {
     std::string gcode;
     for (const ObjectByExtruder::Island::Region &region : by_region)
@@ -10896,11 +11591,16 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
             const bool should_print = walls_first ? !is_infill_first : (m_config.is_infill_first == is_infill_first);
             if (!should_print) continue;
             const std::size_t provenance_begin = gcode.size();
+            // Keep both halves of an L-seam in one perimeter pass. A loop that
+            // waits for infill cannot reserve material in a wall printed earlier.
+            const bool defer_unsupported = !is_infill_first;
+            const auto waits_for_infill = [](const ExtrusionEntity *ee) {
+                return ee->is_loop() && static_cast<const ExtrusionLoop *>(ee)->print_after_infill;
+            };
 
             if (!replace_unsupported_perimeters) {
-                const bool brick_mode = m_config.perimeter_layering.value == PerimeterLayeringMode::Brick;
                 if (m_config.seam_start_on_inner_wall &&
-                    (m_config.perimeter_layering.value == PerimeterLayeringMode::Standard || brick_mode) &&
+                    m_config.perimeter_layering.value == PerimeterLayeringMode::Standard &&
                     !m_config.spiral_mode && !m_spiral_vase_layer) {
                     std::vector<const ExtrusionLoop *> inner_loops;
                     std::function<void(const ExtrusionEntity &)> plan_seams;
@@ -10914,10 +11614,7 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                             // actual paths, not the global surface-mode setting.
                             if (has_nonplanar_surface_path(*source) || std::any_of(
                                     source->paths.begin(), source->paths.end(),
-                                    [brick_mode](const ExtrusionPath &path) {
-                                        return path.z_contoured && !(brick_mode &&
-                                            (path.staggered_perimeter || path.staggered_transition));
-                                    }))
+                                    [](const ExtrusionPath &path) { return path.z_contoured; }))
                                 return;
                             if (source->role() == erPerimeter && source->inset_idx == 1)
                                 inner_loops.push_back(source);
@@ -10980,18 +11677,8 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                         }
                     };
                     for (const ExtrusionEntity *entity : region.perimeters)
-                        plan_seams(*entity);
-                    // Constant-height brick courses may have different Z.
-                    // Preserve their tails and qualify the joining ramp;
-                    // arbitrary surface-following loops need a separate plan.
-                    const auto course_z = [](const ExtrusionLoop &loop) -> std::optional<coord_t> {
-                        if (loop.paths.empty()) return std::nullopt;
-                        const coord_t z = loop.first_point3().z();
-                        for (const auto &path : loop.paths)
-                            for (const auto &point : path.polyline.points)
-                                if (point.z() != z) return std::nullopt;
-                        return z;
-                    };
+                        if (!defer_unsupported || waits_for_infill(entity) == unsupported_loops_only)
+                            plan_seams(*entity);
                     for (auto &entry : m_outer_seam_plans) {
                         if (entry.second.scarf)
                             continue;
@@ -11002,13 +11689,6 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                         for (const ExtrusionLoop *inner : inner_loops) {
                             const Point point = inner->get_closest_path_and_point(seam, false).foot_pt;
                             const double distance = (point - seam).cast<double>().squaredNorm();
-                            if (brick_mode) {
-                                const auto outer_z = course_z(entry.second.loop);
-                                const auto inner_z = course_z(*inner);
-                                if (!outer_z || !inner_z ||
-                                    !internal_seam_height_compatible(*inner_z, *outer_z, std::sqrt(distance)))
-                                    continue;
-                            }
                             if (distance < nearest_distance) {
                                 nearest = inner;
                                 nearest_distance = distance;
@@ -11023,57 +11703,27 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                 }
             }
             if (replace_unsupported_perimeters) {
-            if (unsupported_loops_only && arc_anchor_mask == nullptr)
-                continue;
-            const int wall_loops = std::max(0, m_config.wall_loops.value);
-            const int replaced_inset =
-                wall_loops > 1 ? wall_loops - 1 : -1;
-            std::function<void(const ExtrusionEntity &)> extrude_anchor_perimeters;
-            extrude_anchor_perimeters = [&](const ExtrusionEntity &entity) {
-                // The arc surface is expanded through the innermost configured
-                // wall footprint. Do not emit that wall, or any extra overhang
-                // walls nested inside it: the arc must begin on the broad
-                // lower-layer runway exposed behind the retained outer shell.
-                if (replaced_inset > 0 &&
-                    entity.inset_idx >= replaced_inset)
-                    return;
-                if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity)) {
-                    // Arc fill replaces every wall fragment that would itself
-                    // need bridge/overhang extrusion. Supported fragments remain
-                    // and are emitted first as the arc's physical anchor.
-                    if (path->role() != erOverhangPerimeter && !path->nonplanar_surface) {
-                        if (arc_anchor_mask == nullptr) {
-                            gcode += this->extrude_path(*path, "perimeter", -1.);
-                        } else {
-                            // Complementary clips emit each retained wall span
-                            // once. Keep deposited geometry/flow and Z metadata;
-                            // only the timing of non-anchor sections changes.
-                            ExtrusionEntityCollection pieces;
-                            if (unsupported_loops_only)
-                                path->subtract_expolygons(*arc_anchor_mask, &pieces);
-                            else
-                                path->intersect_expolygons(*arc_anchor_mask, &pieces);
-                            for (const ExtrusionEntity *piece : pieces.entities)
-                                gcode += this->extrude_path(static_cast<const ExtrusionPath &>(*piece), "perimeter", -1.);
-                        }
+                if (unsupported_loops_only && arc_anchor_mask == nullptr)
+                    continue;
+                const bool anchors_only = arc_anchor_mask && !unsupported_loops_only;
+                visit_arc_perimeters(region.perimeters, region.infills, m_config, anchors_only, [&](const ExtrusionPath &path) {
+                    // Unsupported fragments never anchor an arc. Print them
+                    // once, after the arcs, along with the remaining walls.
+                    if (arc_anchor_mask == nullptr || path.role() == erOverhangPerimeter) {
+                        gcode += this->extrude_path(path, "perimeter", -1.);
+                        return;
                     }
-                } else if (const auto *multipath = dynamic_cast<const ExtrusionMultiPath *>(&entity)) {
-                    for (const ExtrusionPath &path : multipath->paths)
-                        extrude_anchor_perimeters(path);
-                } else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity)) {
-                    // Removing an unsupported span opens the loop. Emit the
-                    // remaining anchors as paths rather than falsely closing it.
-                    for (const ExtrusionPath &path : loop->paths)
-                        extrude_anchor_perimeters(path);
-                } else if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity)) {
-                    for (const ExtrusionEntity *child : collection->entities)
-                        extrude_anchor_perimeters(*child);
-                }
-            };
-            for (const ExtrusionEntity *entity : region.perimeters)
-                extrude_anchor_perimeters(*entity);
-            wrap_deposition_region(gcode, provenance_begin, &region - &by_region.front());
-            continue;
+                    ExtrusionEntityCollection pieces;
+                    if (anchors_only)
+                        path.intersect_expolygons(*arc_anchor_mask, &pieces);
+                    else
+                        path.subtract_expolygons(*arc_anchor_mask, &pieces);
+                    for_each_extrusion_path(pieces, [&](const ExtrusionPath &piece) {
+                        gcode += this->extrude_path(piece, "perimeter", -1.);
+                    });
+                });
+                wrap_deposition_region(gcode, provenance_begin, &region - &by_region.front());
+                continue;
             }
             // Build the printed prefix once in emission order, scoped to this
             // region. Disabled or zero-length wipes need no support geometry.
@@ -11097,11 +11747,6 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
 
             // ORCA: loops flagged as extruded in mid air, out of reach of the layer below, are held back
             // for a second pass after the infill that anchors them. Infill already precedes infill first walls.
-            const bool defer_unsupported = !is_infill_first;
-            auto waits_for_infill = [](const ExtrusionEntity *ee) {
-                return ee->is_loop() && static_cast<const ExtrusionLoop *>(ee)->print_after_infill;
-            };
-
             // The deferred pass runs after the infill, so the loops the first pass emitted are
             // already down and belong in the prefix an inward wipe may land on.
             if (wipe_support && defer_unsupported && unsupported_loops_only)
@@ -11109,9 +11754,20 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                     if (!waits_for_infill(ee) && !has_nonplanar_surface_path(*ee))
                         wipe_support->append(*ee);
 
-            for (const ExtrusionEntity* ee : region.perimeters) {
+            NativeBrickOrder brick_order;
+            if (!is_first_layer && !unsupported_loops_only && arc_anchor_mask == nullptr &&
+                m_nonplanar_transition_planning && m_nonplanar_clearance_active_this_layer && !m_writer.has_slice_frame())
+                brick_order = plan_native_brick_order(region, early_fills != nullptr);
+            for (const ExtrusionEntity* ee : brick_order.walls.empty() ? region.perimeters : brick_order.walls) {
                 if (defer_unsupported && waits_for_infill(ee) != unsupported_loops_only)
                     continue;
+                if (const auto it = brick_order.fills_before.find(ee); it != brick_order.fills_before.end()) {
+                    std::vector<ObjectByExtruder::Island::Region> early(by_region.size());
+                    early[&region - &by_region.front()].infills = it->second;
+                    gcode += "; Infill before raised brick wall for toolhead clearance\n";
+                    gcode += extrude_infill(print, early, false);
+                    early_fills->insert(it->second.begin(), it->second.end());
+                }
                 if (has_nonplanar_surface_path(*ee)) {
                     gcode += this->extrude_entity_nonplanar_filtered(
                         *ee, "perimeter", false, region.perimeters);
@@ -11128,6 +11784,12 @@ std::string GCode::extrude_perimeters(const Print &print, const std::vector<Obje
                 if (wipe_support)
                     wipe_support->append(*ee);
             }
+            // A late geometric rejection or a deferred outer wall can leave
+            // an inner tail unclaimed. Restore it before leaving this region.
+            for (const auto &gap : m_inner_seam_prime_gaps)
+                for (const ExtrusionPath &path : gap.second)
+                    gcode += this->_extrude(path, "inner wall seam restore", -1.);
+            m_inner_seam_prime_gaps.clear();
             wrap_deposition_region(gcode, provenance_begin, &region - &by_region.front());
         }
     m_outer_seam_plans.clear();
@@ -11203,6 +11865,16 @@ std::string GCode::extrude_infill(const Print &print, const std::vector<ObjectBy
             }
         }
     return gcode;
+}
+
+std::string GCode::nonplanar_preview_layer_tag()
+{
+    if (m_group_nonplanar_preview_layers) {
+        if (m_nonplanar_preview_group_started)
+            return {};
+        m_nonplanar_preview_group_started = true;
+    }
+    return ";" + GCodeProcessor::Nonplanar_Transition_Layer_Tag + "\n";
 }
 
 std::string GCode::extrude_nonplanar_surface(
@@ -11331,7 +12003,27 @@ bool GCode::is_nonplanar_leveling_course(
     return false;
 }
 
-std::string GCode::extrude_support(const ExtrusionEntityCollection &support_fills, const ExtrusionRole support_extrusion_role)
+std::string GCode::extrude_support(const ObjectByExtruder &plan, bool print_ordinary, bool print_fins)
+{
+    std::string gcode;
+    const auto *layer = dynamic_cast<const SupportLayer *>(m_layer);
+    m_support_top_contact = layer && layer->has_top_interface_contact;
+    ScopeGuard reset_contact([this] { m_support_top_contact = false; });
+    const ExtrusionRole role = plan.support_extrusion_role;
+    if (print_ordinary && role != erNone)
+        gcode += extrude_support(*plan.support, role, plan.separate_fins);
+    if (print_fins && plan.print_fins) {
+        // Never chain the bound paths into ordinary supports or their purge pass.
+        m_printing_bound_fin = true;
+        ScopeGuard reset([this] { m_printing_bound_fin = false; });
+        gcode += extrude_support(*plan.support, erSupportMaterial, true);
+    }
+    if (print_ordinary && (role == erMixed || role == erSupportMaterialInterface))
+        gcode += extrude_support(*plan.support, erIroning, plan.separate_fins);
+    return gcode;
+}
+
+std::string GCode::extrude_support(const ExtrusionEntityCollection &support_fills, const ExtrusionRole support_extrusion_role, bool filter_fins)
 {
     static constexpr const char* support_label            = "support material";
     static constexpr const char* support_interface_label  = "support material interface";
@@ -11366,11 +12058,8 @@ std::string GCode::extrude_support(const ExtrusionEntityCollection &support_fill
 
     std::string gcode = restore_feature_temperature();
     if (!support_fills.entities.empty()) {
-        const SupportLayer *support_layer = dynamic_cast<const SupportLayer *>(m_layer);
         const int top_interface_temperature = m_config.support_interface_top_temperature.value;
-        const bool temperature_override_available = support_layer != nullptr &&
-                                                    support_layer->has_top_interface_contact &&
-                                                    top_interface_temperature > 0;
+        const bool temperature_override_available = m_support_top_contact && top_interface_temperature > 0;
         bool temperature_overridden = false;
         const auto set_top_interface_temperature = [&](bool enable) {
             if (!temperature_override_available || enable == temperature_overridden || m_writer.filament() == nullptr)
@@ -11392,6 +12081,10 @@ std::string GCode::extrude_support(const ExtrusionEntityCollection &support_fill
         std::vector<const ExtrusionEntity*> extrusions;
         extrusions.reserve(support_fills.entities.size());
         for (const ExtrusionEntity* ee : support_fills.entities) {
+            // FinPaths mark whole top-level collections. Nested children inherit
+            // their parent's assignment and are not themselves tagged.
+            if (filter_fins && is_support_fin_collection(*ee) != m_printing_bound_fin)
+                continue;
             const auto role = ee->role();
             if ((role == support_extrusion_role) || (support_extrusion_role == erMixed && role != erIroning)) {
                 extrusions.emplace_back(ee);
@@ -11436,7 +12129,12 @@ std::string GCode::extrude_support(const ExtrusionEntityCollection &support_fill
             }
             else if (collection) {
                 set_top_interface_temperature(false);
+                // Keep standard support TYPE and tool selection. Optional
+                // comments distinguish the fin from ordinary support for audits.
+                const bool mark_fin = m_config.gcode_comments.value && is_support_fin_collection(*collection);
+                if (mark_fin) gcode += ";STABILIZING_FIN_BEGIN\n";
                 gcode += extrude_support(*collection, support_extrusion_role);
+                if (mark_fin) gcode += ";STABILIZING_FIN_END\n";
             }
             else {
                 throw Slic3r::InvalidArgument("Unknown extrusion type");
@@ -12008,47 +12706,163 @@ ExtrusionPaths GCode::belt_cut_at_band_edges(const ExtrusionPath &path, std::vec
     return pieces;
 }
 
+Vec3d GCode::clearance_position(const Vec3d &point) const
+{
+    if (!m_nonplanar_transition_planning)
+        return point;
+    const auto serialized = m_writer.quantized_clearance_position(point);
+    if (!serialized)
+        throw SlicingError(_(L("Non-planar clearance requires finite Cartesian coordinates without axis remapping.")));
+    return *serialized;
+}
+
+std::vector<Vec3d> GCode::machine_points(const ExtrusionPath &candidate, bool planar, std::vector<double> *heights) const
+{
+    std::vector<Vec3d> points;
+    points.reserve(candidate.polyline.points.size());
+    const auto *scarf = !candidate.z_contoured ? dynamic_cast<const ExtrusionPathSloped *>(&candidate) : nullptr;
+    const double total_length = scarf ? candidate.polyline.length() : 0.;
+    double distance = 0.;
+    if (heights) heights->reserve(candidate.polyline.points.size());
+    for (size_t i = 0; i < candidate.polyline.points.size(); ++i) {
+        const Point3 &point = candidate.polyline.points[i];
+        if (i > 0)
+            distance += (point - candidate.polyline.points[i - 1]).cast<double>().norm();
+        double z = m_nominal_z + (planar ? 0. : unscale_(point.z()));
+        double height = candidate.height;
+        if (scarf) {
+            // Match the distance-based XYZ interpolation used by scarf
+            // emission, not the nominal planar polyline stored in it.
+            const auto slope = scarf->interpolate(total_length > 0. ? distance / total_length : 0.);
+            z = lerp(m_nominal_z - candidate.height, m_nominal_z, slope.z_ratio);
+            height *= slope.e_ratio;
+            if (!std::isfinite(height) || height < 0.)
+                throw SlicingError(_(L("The scarf seam contains invalid extrusion height values.")));
+        }
+        const Vec2d xy = this->point_to_gcode(point.to_point());
+        points.emplace_back(clearance_position(Vec3d(xy.x(), xy.y(), z)));
+        if (heights) heights->push_back(height);
+    }
+    return points;
+}
+
+ToolheadCollision GCode::toolpath_collision(const ExtrusionPath &candidate, bool planar, bool force_strict, bool fail_on_hit)
+{
+    std::vector<double> heights;
+    const std::vector<Vec3d> points = machine_points(candidate, planar, &heights);
+    for (size_t idx = 1; idx < points.size(); ++idx) {
+        const std::vector<Vec3d> segment{points[idx - 1], points[idx]};
+        const auto previous_candidates = toolhead_clearance_candidates(
+            segment, m_toolhead_clearance_previous_obstacles,
+            m_toolhead_clearance_previous_grid,
+            m_toolhead_clearance_previous_top_z);
+        double support_contact = std::max(1e-4, double(candidate.height));
+        const double xy_distance = (segment.back().head<2>() -
+            segment.front().head<2>()).norm();
+        const bool strict = force_strict || candidate.nonplanar_shell || m_writer.has_slice_frame() || m_nonplanar_clearance_active_this_layer;
+        if (xy_distance > EPSILON && !strict) {
+            const double local_slope = std::abs(
+                segment.back().z() - segment.front().z()) / xy_distance;
+            const double nozzle_tip_reach = m_toolhead_clearance_geometry.empty() ?
+                m_toolhead_clearance_fallback.radius :
+                m_toolhead_self_clearance->maximum_xy_reach(0.001);
+            const double lateral_reach = nozzle_tip_reach +
+                0.5 * double(candidate.width);
+            if (lateral_reach > 0.) {
+                // A draped bead intentionally rides on the planar
+                // staircase below it. Across the nozzle/bead radius that
+                // support rises with the local surface slope; treating the
+                // whole rise as a collision flattened every valid sloped
+                // move. This allowance applies to the nozzle-tip
+                // envelope. Detailed upper toolhead slices
+                // retain their geometry and height offsets.
+                support_contact += lateral_reach * local_slope;
+            }
+        }
+        const double contact_height = candidate.is_force_no_extrusion() ? 0. : std::min(heights[idx - 1], heights[idx]);
+        const auto checked_deposition = [&](const auto &obstacles) {
+            return contact_height > 0. ?
+                check_nonplanar_deposition_clearance(segment.front(), segment.back(),
+                    m_toolhead_clearance_geometry, obstacles, contact_height) :
+                check_toolpath_clearance(segment, m_toolhead_clearance_geometry, obstacles, m_toolhead_clearance_fallback);
+        };
+        ToolheadCollision collision = strict ?
+            checked_deposition(previous_candidates) : check_toolhead_clearance(
+            segment.front(), segment.back(), m_toolhead_clearance_geometry,
+            previous_candidates, m_toolhead_clearance_fallback,
+            support_contact);
+        const auto log_collision = [&](const char *scope, const auto &obstacles, const ToolheadCollision &hit) {
+            BOOST_LOG_TRIVIAL(warning) << "Non-planar extrusion rejected (" << scope << ") role="
+                << ExtrusionEntity::role_to_string(candidate.role()) << " shell=" << candidate.nonplanar_shell
+                << " layer=" << (m_layer ? m_layer->id() : size_t(-1)) << " height=" << candidate.height
+                << " nominal_z=" << m_nominal_z << " owner_z=" << (m_layer ? m_layer->print_z : -1.)
+                << " from=" << segment.front().transpose() << " to=" << segment.back().transpose()
+                << " obstacle=" << hit.obstacle_index << " band=" << hit.slice_index;
+            if (hit.obstacle_index < obstacles.size()) {
+                const auto &obstacle = *obstacles[hit.obstacle_index];
+                BOOST_LOG_TRIVIAL(warning) << "Non-planar obstacle top=" << obstacle.top_z
+                    << " width=" << obstacle.line_width;
+                if (!obstacle.centerline.points.empty())
+                    BOOST_LOG_TRIVIAL(warning) << "Non-planar obstacle endpoints="
+                        << unscale(obstacle.centerline.first_point()).transpose() << " -> "
+                        << unscale(obstacle.centerline.last_point()).transpose();
+                if (m_layer && candidate.nonplanar_shell) {
+                    Polygons local = obstacle.footprint();
+                    for (Polygon &polygon : local)
+                        for (Point &point : polygon.points)
+                            point = gcode_to_point(unscale(point));
+                    for (const Layer *owner : m_layer->object()->layers()) {
+                        if (std::abs(owner->print_z - obstacle.top_z) > 0.001) continue;
+                        const ExPolygons outside = diff_ex(local, owner->lslices);
+                        double area = 0.;
+                        for (const ExPolygon &polygon : outside) area += polygon.area();
+                        BOOST_LOG_TRIVIAL(warning) << "Non-planar obstacle outside retained slice: layer="
+                            << owner->id() << " area_mm2=" << area * SCALING_FACTOR * SCALING_FACTOR
+                            << " origin=" << m_origin.transpose();
+                    }
+                }
+            }
+            if (fail_on_hit) {
+                const auto message = _(L("The non-planar print would collide with previously printed material. Reduce its height or angle, or use planar slicing."));
+                if (hit.obstacle_index < obstacles.size())
+                    throw NonplanarCollisionError(message, m_layer ? m_layer->object()->id().id : 0,
+                        {segment.front(), segment.back(), m_toolhead_clearance_geometry, hit.slice_index, *obstacles[hit.obstacle_index]});
+                throw SlicingError(message);
+            }
+        };
+        if (collision) {
+            log_collision("previous", previous_candidates, collision);
+            return collision;
+        }
+
+        // Raster lines belonging to one generated surface are mutually
+        // adjacent by construction, just like ordinary planar infill.
+        // Recording one as a foreign obstacle made every subsequent line
+        // fail at its intended bead contact. Previous-layer/model geometry
+        // is still checked above, and non-surface Z paths retain the full
+        // same-layer obstacle check here.
+        if (!candidate.nonplanar_surface) {
+            const auto current_candidates = toolhead_clearance_candidates(
+                segment, m_toolhead_clearance_obstacles, m_toolhead_clearance_grid,
+                m_toolhead_clearance_top_z);
+            collision = strict ?
+                checked_deposition(current_candidates) : check_toolhead_clearance(
+                segment.front(), segment.back(), m_toolhead_clearance_geometry,
+                current_candidates, m_toolhead_clearance_fallback,
+                support_contact);
+            if (collision) {
+                log_collision("current", current_candidates, collision);
+                return collision;
+            }
+        }
+    }
+    return ToolheadCollision{};
+}
+
 std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::string &path_description, double speed,
                                  bool validate_nonplanar_clearance)
 {
     std::string gcode;
-    const auto clearance_position = [this](const Vec3d &point) {
-        if (!m_nonplanar_transition_planning)
-            return point;
-        const auto serialized = m_writer.quantized_clearance_position(point);
-        if (!serialized)
-            throw SlicingError(_(L("Non-planar clearance requires finite Cartesian coordinates without axis remapping.")));
-        return *serialized;
-    };
-    auto machine_points = [this, &clearance_position](const ExtrusionPath &candidate, bool planar,
-                                                     std::vector<double> *heights = nullptr) {
-        std::vector<Vec3d> points;
-        points.reserve(candidate.polyline.points.size());
-        const auto *scarf = !candidate.z_contoured ? dynamic_cast<const ExtrusionPathSloped *>(&candidate) : nullptr;
-        const double total_length = scarf ? candidate.polyline.length() : 0.;
-        double distance = 0.;
-        if (heights) heights->reserve(candidate.polyline.points.size());
-        for (size_t i = 0; i < candidate.polyline.points.size(); ++i) {
-            const Point3 &point = candidate.polyline.points[i];
-            if (i > 0)
-                distance += (point - candidate.polyline.points[i - 1]).cast<double>().norm();
-            double z = m_nominal_z + (planar ? 0. : unscale_(point.z()));
-            double height = candidate.height;
-            if (scarf) {
-                // Match the distance-based XYZ interpolation used by scarf
-                // emission, not the nominal planar polyline stored in it.
-                const auto slope = scarf->interpolate(total_length > 0. ? distance / total_length : 0.);
-                z = lerp(m_nominal_z - candidate.height, m_nominal_z, slope.z_ratio);
-                height *= slope.e_ratio;
-                if (!std::isfinite(height) || height < 0.)
-                    throw SlicingError(_(L("The scarf seam contains invalid extrusion height values.")));
-            }
-            const Vec2d xy = this->point_to_gcode(point.to_point());
-            points.emplace_back(clearance_position(Vec3d(xy.x(), xy.y(), z)));
-            if (heights) heights->push_back(height);
-        }
-        return points;
-    };
     const double nonplanar_max_z = m_config.nonplanar_virtual_max_z.value > 0. ?
         std::min(m_config.printable_height.value, m_config.nonplanar_virtual_max_z.value) :
         m_config.printable_height.value;
@@ -12058,12 +12872,20 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
         std::any_of(input_path.np_flow.begin(), input_path.np_flow.end(),
             [](float flow) { return !std::isfinite(flow) || flow <= 0.f; })))
         throw SlicingError(_(L("The curved shell contains invalid extrusion geometry or flow values.")));
+    const bool completed_window = !m_nonplanar_clearance_active_this_layer && m_nonplanar_handoff_z > 0.;
     if (input_path.nonplanar_surface || input_path.nonplanar_schedule_owned || input_path.nonplanar_shell ||
-        m_writer.has_slice_frame() || m_nonplanar_clearance_active_this_layer) {
+        m_writer.has_slice_frame() || m_nonplanar_clearance_active_this_layer ||
+        (completed_window && (input_path.z_contoured || m_nominal_z < m_nonplanar_handoff_z + m_config.z_offset.value))) {
         const auto points = machine_points(input_path, !input_path.z_contoured);
         for (const Vec3d &point : points)
             if (!point.allFinite() || point.z() < 0. || point.z() > nonplanar_max_z)
                 throw SlicingError(_(L("Non-planar toolpath exceeds the printer's vertical build limits. Reduce the selected region or its height.")));
+        // A later descending ordinary contour re-enters the protected
+        // volume just like a new shell. Re-arm before checking deposition.
+        if (completed_window && std::any_of(points.begin(), points.end(), [&](const Vec3d &point) {
+                return point.z() < m_nonplanar_handoff_z + m_config.z_offset.value;
+            }))
+            m_nonplanar_clearance_active_this_layer = true;
         // Physical XY bounds belong to the new machine-frame planner. Legacy
         // surface paths retain their existing vertical-only bounds validation.
         for (size_t i = 1; m_nonplanar_transition_planning && i < points.size(); ++i)
@@ -12074,110 +12896,6 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
                 throw SlicingError(_(L("Non-planar toolpath exceeds the printer's printable area. Move or reduce the selected region.")));
             }
     }
-    auto toolpath_collision = [this, &machine_points](const ExtrusionPath &candidate,
-                                                       bool planar, bool force_strict = false) {
-        std::vector<double> heights;
-        const std::vector<Vec3d> points = machine_points(candidate, planar, &heights);
-        for (size_t idx = 1; idx < points.size(); ++idx) {
-            const std::vector<Vec3d> segment{points[idx - 1], points[idx]};
-            const auto previous_candidates = toolhead_clearance_candidates(
-                segment, m_toolhead_clearance_previous_obstacles,
-                m_toolhead_clearance_previous_grid,
-                m_toolhead_clearance_previous_top_z);
-            double support_contact = std::max(1e-4, double(candidate.height));
-            const double xy_distance = (segment.back().head<2>() -
-                segment.front().head<2>()).norm();
-            if (xy_distance > EPSILON && !candidate.nonplanar_shell && !m_writer.has_slice_frame()) {
-                const double local_slope = std::abs(
-                    segment.back().z() - segment.front().z()) / xy_distance;
-                const double nozzle_tip_reach = m_toolhead_clearance_geometry.empty() ?
-                    m_toolhead_clearance_fallback.radius :
-                    m_toolhead_clearance_geometry.maximum_xy_reach(0.001);
-                const double lateral_reach = nozzle_tip_reach +
-                    0.5 * double(candidate.width);
-                if (lateral_reach > 0.) {
-                    // A draped bead intentionally rides on the planar
-                    // staircase below it. Across the nozzle/bead radius that
-                    // support rises with the local surface slope; treating the
-                    // whole rise as a collision flattened every valid sloped
-                    // move. This allowance applies to the nozzle-tip
-                    // envelope. Detailed upper toolhead slices
-                    // retain their geometry and height offsets.
-                    support_contact += lateral_reach * local_slope;
-                }
-            }
-            const double contact_height = candidate.is_force_no_extrusion() ? 0. : std::min(heights[idx - 1], heights[idx]);
-            const auto checked_deposition = [&](const auto &obstacles) {
-                return contact_height > 0. ?
-                    check_nonplanar_deposition_clearance(segment.front(), segment.back(),
-                        m_toolhead_clearance_geometry, obstacles, contact_height) :
-                    check_toolpath_clearance(segment, m_toolhead_clearance_geometry, obstacles, m_toolhead_clearance_fallback);
-            };
-            ToolheadCollision collision = force_strict || candidate.nonplanar_shell || m_writer.has_slice_frame() || m_nonplanar_clearance_active_this_layer ?
-                checked_deposition(previous_candidates) : check_toolhead_clearance(
-                segment.front(), segment.back(), m_toolhead_clearance_geometry,
-                previous_candidates, m_toolhead_clearance_fallback,
-                support_contact);
-            const auto log_collision = [&](const char *scope, const auto &obstacles, const ToolheadCollision &hit) {
-                BOOST_LOG_TRIVIAL(warning) << "Non-planar extrusion rejected (" << scope << ") role="
-                    << ExtrusionEntity::role_to_string(candidate.role()) << " shell=" << candidate.nonplanar_shell
-                    << " layer=" << (m_layer ? m_layer->id() : size_t(-1)) << " height=" << candidate.height
-                    << " nominal_z=" << m_nominal_z << " owner_z=" << (m_layer ? m_layer->print_z : -1.)
-                    << " from=" << segment.front().transpose() << " to=" << segment.back().transpose()
-                    << " obstacle=" << hit.obstacle_index << " band=" << hit.slice_index;
-                if (hit.obstacle_index < obstacles.size()) {
-                    const auto &obstacle = *obstacles[hit.obstacle_index];
-                    BOOST_LOG_TRIVIAL(warning) << "Non-planar obstacle top=" << obstacle.top_z
-                        << " width=" << obstacle.line_width;
-                    if (!obstacle.centerline.points.empty())
-                        BOOST_LOG_TRIVIAL(warning) << "Non-planar obstacle endpoints="
-                            << unscale(obstacle.centerline.first_point()).transpose() << " -> "
-                            << unscale(obstacle.centerline.last_point()).transpose();
-                    if (m_layer && candidate.nonplanar_shell) {
-                        Polygons local = obstacle.footprint();
-                        for (Polygon &polygon : local)
-                            for (Point &point : polygon.points)
-                                point = gcode_to_point(unscale(point));
-                        for (const Layer *owner : m_layer->object()->layers()) {
-                            if (std::abs(owner->print_z - obstacle.top_z) > 0.001) continue;
-                            const ExPolygons outside = diff_ex(local, owner->lslices);
-                            double area = 0.;
-                            for (const ExPolygon &polygon : outside) area += polygon.area();
-                            BOOST_LOG_TRIVIAL(warning) << "Non-planar obstacle outside retained slice: layer="
-                                << owner->id() << " area_mm2=" << area * SCALING_FACTOR * SCALING_FACTOR
-                                << " origin=" << m_origin.transpose();
-                        }
-                    }
-                }
-            };
-            if (collision) {
-                log_collision("previous", previous_candidates, collision);
-                return collision;
-            }
-
-            // Raster lines belonging to one generated surface are mutually
-            // adjacent by construction, just like ordinary planar infill.
-            // Recording one as a foreign obstacle made every subsequent line
-            // fail at its intended bead contact. Previous-layer/model geometry
-            // is still checked above, and non-surface Z paths retain the full
-            // same-layer obstacle check here.
-            if (!candidate.nonplanar_surface) {
-                const auto current_candidates = toolhead_clearance_candidates(
-                    segment, m_toolhead_clearance_obstacles, m_toolhead_clearance_grid,
-                    m_toolhead_clearance_top_z);
-                collision = force_strict || candidate.nonplanar_shell || m_writer.has_slice_frame() || m_nonplanar_clearance_active_this_layer ?
-                    checked_deposition(current_candidates) : check_toolhead_clearance(
-                    segment.front(), segment.back(), m_toolhead_clearance_geometry,
-                    current_candidates, m_toolhead_clearance_fallback,
-                    support_contact);
-                if (collision) {
-                    log_collision("current", current_candidates, collision);
-                    return collision;
-                }
-            }
-        }
-        return ToolheadCollision{};
-    };
     // Legacy contouring only changes Z and resamples XY; its stored bead
     // width, height and flow remain planar. Clearing its Z offsets restores
     // planar extrusion flow, rather than retaining the contour's varying
@@ -12185,21 +12903,24 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
     // beside a curved shell, restore unsafe contours to that nominal plane.
     // Other variable-Z generators own geometry/flow that cannot be restored
     // by clearing offsets, and must retain their strict failure behavior.
-    const bool ordinary_contour = m_nonplanar_transition_planning && input_path.contour_z_generated &&
+    const bool ordinary_contour = m_nonplanar_transition_planning &&
+        (m_nonplanar_shell_on_current_layer || m_nonplanar_clearance_active_this_layer || m_writer.has_slice_frame()) &&
+        input_path.contour_z_generated &&
         input_path.z_contoured && !input_path.nonplanar_shell && !input_path.nonplanar_surface &&
         !input_path.nonplanar_schedule_owned && !input_path.nonplanar_replacement_remainder && !input_path.nonplanar_transition &&
         !input_path.nonplanar_feature_transition && !input_path.nonplanar_leveling_transition &&
         !input_path.nonplanar_infill && !input_path.nonplanar_interlocking_wall &&
         !input_path.staggered_perimeter && !input_path.staggered_transition && !input_path.smooth_outer_wall &&
         input_path.np_flow.empty() && dynamic_cast<const ExtrusionPathSloped *>(&input_path) == nullptr;
-    if (ordinary_contour && toolpath_collision(input_path, false, true)) {
+    if (ordinary_contour && (toolpath_collision(input_path, false, true) ||
+        m_toolhead_self_clearance->check(machine_points(input_path, false), input_path.width, input_path.height, nullptr,
+            [this] { if (m_layer != nullptr) m_layer->object()->print()->throw_if_canceled(); }))) {
         ExtrusionPath planar = input_path;
         planar.z_contoured = false;
         planar.contour_z_generated = false;
         for (Point3 &point : planar.polyline.points) point.z() = 0;
         planar.polyline.fitting_result.clear();
-        if (toolpath_collision(planar, true, true))
-            throw SlicingError(_(L("The non-planar print would collide with previously printed material. Reduce its height or angle, or use planar slicing.")));
+        toolpath_collision(planar, true, true, true);
         return "; Ordinary Z contour restored to planar height for toolhead clearance\n" +
             _extrude_piece(planar, path_description, speed, validate_nonplanar_clearance);
     }
@@ -12207,22 +12928,42 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
     // discard a colliding shell here: that would silently leave a hole.
     const bool validate_ordered_deposition = input_path.nonplanar_shell || m_writer.has_slice_frame() ||
         m_nonplanar_clearance_active_this_layer;
-    if (validate_ordered_deposition && (input_path.nonplanar_shell || input_path.z_contoured) &&
+    // Ordinary contours already passed the same self-prefix check above (or
+    // returned their fully verified planar replacement).
+    if (!ordinary_contour && validate_ordered_deposition && (input_path.nonplanar_shell || input_path.z_contoured) &&
         !input_path.is_force_no_extrusion()) {
         size_t self_segment = 0;
-        const auto collision = check_toolpath_self_clearance(
-            machine_points(input_path, !input_path.z_contoured), input_path.width,
-            m_toolhead_clearance_geometry, input_path.height, &self_segment,
+        const auto self_points = machine_points(input_path, !input_path.z_contoured);
+        const auto collision = m_toolhead_self_clearance->check(
+            self_points, input_path.width, input_path.height, &self_segment,
             [this] { if (m_layer != nullptr) m_layer->object()->print()->throw_if_canceled(); });
         if (collision) {
             BOOST_LOG_TRIVIAL(warning) << "Non-planar extrusion intersects its own deposited prefix: segment="
-                << self_segment << " prefix_segment=" << collision.obstacle_index << " band=" << collision.slice_index;
-            throw SlicingError(_(L("The non-planar print would collide with previously printed material. Reduce its height or angle, or use planar slicing.")));
+                << self_segment << " prefix_segment=" << collision.obstacle_index << " band=" << collision.slice_index
+                << " object=" << (m_layer ? m_layer->object()->model_object()->name : std::string("<none>"))
+                << " layer=" << (m_layer ? int(m_layer->id()) : -1) << " nominal_z=" << m_nominal_z
+                << " role=" << ExtrusionEntity::role_to_string(input_path.role())
+                << " width=" << input_path.width << " height=" << input_path.height
+                << " shell=" << input_path.nonplanar_shell << " contoured=" << input_path.z_contoured
+                << " generated_contour=" << input_path.contour_z_generated << " points=" << self_points.size();
+            if (self_segment > 0 && self_segment < self_points.size() &&
+                collision.obstacle_index + 1 < self_points.size())
+                BOOST_LOG_TRIVIAL(warning) << "Non-planar self-collision machine segments: current "
+                    << self_points[self_segment - 1].transpose() << " -> " << self_points[self_segment].transpose()
+                    << "; prefix " << self_points[collision.obstacle_index].transpose() << " -> "
+                    << self_points[collision.obstacle_index + 1].transpose();
+            const auto message = _(L("The non-planar print would collide with previously printed material. Reduce its height or angle, or use planar slicing."));
+            if (self_segment > 0 && self_segment < self_points.size() && collision.obstacle_index < self_points.size() - 1) {
+                const auto hit = make_printed_toolpath_obstacle({self_points[collision.obstacle_index],
+                    self_points[collision.obstacle_index + 1]}, input_path.width);
+                throw NonplanarCollisionError(message, m_layer ? m_layer->object()->id().id : 0,
+                    {self_points[self_segment - 1], self_points[self_segment], m_toolhead_clearance_geometry, collision.slice_index, hit});
+            }
+            throw SlicingError(message);
         }
     }
-    if (validate_ordered_deposition &&
-        toolpath_collision(input_path, !input_path.z_contoured))
-        throw SlicingError(_(L("The non-planar print would collide with previously printed material. Reduce its height or angle, or use planar slicing.")));
+    if (validate_ordered_deposition)
+        toolpath_collision(input_path, !input_path.z_contoured, false, true);
 
     // Coherent non-planar surface paths have already been inset by the full
     // configured fallback cone during projected-domain generation. Rechecking
@@ -12323,7 +13064,8 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
     if (m_config.slow_down_layer_above_dissimilar_support_interface.value &&
         current_filament_id < m_config.filament_type.values.size() && is_support(path.role())) {
         if (const auto *support = dynamic_cast<const SupportLayer *>(m_layer)) {
-            m_support_contact_filaments[{support, path.role()}] = current_filament_id;
+            if (!m_printing_bound_fin)
+                m_support_contact_filaments[{support, path.role()}] = current_filament_id;
             const auto &layers = support->object()->support_layers();
             const auto previous = std::lower_bound(layers.begin(), layers.end(), support->bottom_z() + EPSILON,
                 [](const SupportLayer *layer, double z) { return layer->print_z < z; });
@@ -12336,15 +13078,22 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
                     auto footprint = m_dissimilar_support_footprints.find(key);
                     if (footprint == m_dissimilar_support_footprints.end()) {
                         Polygons coverage;
+                        const int fin_filament = below->object()->config().support_fin_filament.value;
                         std::function<void(const ExtrusionEntity &)> collect = [&](const ExtrusionEntity &entity) {
-                            if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity)) {
-                                for (const auto *child : collection->entities) collect(*child);
-                                return;
+                            unsigned int filament;
+                            if (fin_filament > 0 && is_support_fin_collection(entity)) {
+                                filament = fin_filament - 1;
+                            } else {
+                                if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity)) {
+                                    for (const auto *child : collection->entities) collect(*child);
+                                    return;
+                                }
+                                const auto slot = m_support_contact_filaments.find({below, entity.role()});
+                                if (slot == m_support_contact_filaments.end()) return;
+                                filament = slot->second;
                             }
-                            const auto slot = m_support_contact_filaments.find({below, entity.role()});
-                            if (slot == m_support_contact_filaments.end() ||
-                                slot->second >= m_config.filament_type.values.size()) return;
-                            const auto &material = m_config.filament_type.get_at(slot->second);
+                            if (filament >= m_config.filament_type.values.size()) return;
+                            const auto &material = m_config.filament_type.get_at(filament);
                             const auto &current_material = m_config.filament_type.get_at(current_filament_id);
                             if (!material.empty() && !current_material.empty() && material != current_material)
                                 entity.polygons_covered_by_width(coverage, float(SCALED_EPSILON));
@@ -12364,18 +13113,16 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
         current_filament_id != unsigned(-1)) {
         const int interface_filament = print_object->config().support_interface_filament.value - 1;
         const SupportLayer *support_layer = support_layer_below(*m_layer);
-        if (interface_filament >= 0 &&
-            size_t(interface_filament) < m_config.filament_type.values.size() &&
-            current_filament_id < m_config.filament_type.values.size() &&
-            support_layer != nullptr &&
-            support_layer->has_top_interface_contact) {
-            // support_interface_filament and Filament::id() address the filament slots
-            // directly. Do not pass the former through the dynamic nozzle-group mapping:
-            // doing so may resolve two distinct slots to the same physical nozzle.
+        if (support_layer && support_layer->has_top_interface_contact &&
+            current_filament_id < m_config.filament_type.values.size()) {
+            // Compare filament slots directly, even if they share a nozzle.
             const std::string &model_material = m_config.filament_type.get_at(current_filament_id);
-            const std::string &interface_material = m_config.filament_type.get_at(interface_filament);
-            if (!model_material.empty() && !interface_material.empty() &&
-                model_material != interface_material)
+            const auto dissimilar = [&](int id) {
+                if (id < 0 || size_t(id) >= m_config.filament_type.values.size()) return false;
+                const auto &material = m_config.filament_type.get_at(id);
+                return !model_material.empty() && !material.empty() && model_material != material;
+            };
+            if (dissimilar(interface_filament))
                 m_dissimilar_support_interface_start[dissimilar_interface_key] = layer_id();
         }
 
@@ -12434,6 +13181,10 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
     // Move to first point of extrusion path
     // path is 2D. But in slope lift case, lift z is done in travel_to function.
     // Add m_need_change_layer_lift_z when change_layer in case of no lift if m_last_pos is equal to path.first_point() by chance
+    // A previous shell has already been printed: the startup pose is no
+    // longer valid and unknown tool motion must not fall into ordinary travel.
+    if (m_nonplanar_transition_planning && m_nonplanar_clearance_active_this_layer && !m_last_pos_defined)
+        throw SlicingError(_(L("Tool changes near a printed curved shell require a known Cartesian position. Use explicit positioning in the printer scripts or keep this region planar.")));
     if ((m_writer.has_slice_frame() || input_path.nonplanar_shell) && !m_last_pos_defined) {
         if (!m_pending_start_gcode_position || !m_pending_start_gcode_position->has_known_z())
             throw SlicingError(_(L("Non-planar printing requires a known XYZ position after the printer start script. Add an explicit positioning move before printing.")));
@@ -12478,34 +13229,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
             // receive the full collision check below.
             constexpr double nonplanar_join_tolerance = 0.05;
             const Vec3d current_position = clearance_position(m_writer.get_position());
-            if (!m_nonplanar_validated_endpoint && m_nonplanar_pending_departure) {
-                const PendingNonplanarDeparture pending = *m_nonplanar_pending_departure;
-                m_nonplanar_pending_departure.reset();
-                // Ordinary contouring may precede the first curved shell.
-                // Prove the actual preceding deposition before allowing its
-                // bounded vertical departure contact; position alone is not
-                // evidence that the nozzle safely deposited this endpoint.
-                if ((current_position - pending.segment.back()).norm() <= 1e-6) {
-                    const std::vector<Vec3d> segment{pending.segment.front(), pending.segment.back()};
-                    const auto previous = toolhead_clearance_candidates(segment, m_toolhead_clearance_previous_obstacles,
-                        m_toolhead_clearance_previous_grid, m_toolhead_clearance_previous_top_z);
-                    const auto current = toolhead_clearance_candidates(segment, m_toolhead_clearance_obstacles,
-                        m_toolhead_clearance_grid, m_toolhead_clearance_top_z);
-                    const auto previous_hit = check_nonplanar_deposition_clearance(segment.front(), segment.back(),
-                        m_toolhead_clearance_geometry, previous, pending.contact_height);
-                    const auto current_hit = check_nonplanar_deposition_clearance(segment.front(), segment.back(),
-                        m_toolhead_clearance_geometry, current, pending.contact_height);
-                    if (!previous_hit && !current_hit)
-                        m_nonplanar_validated_endpoint = std::make_pair(current_position, pending.contact_height);
-                    else
-                        BOOST_LOG_TRIVIAL(debug) << "Pending non-planar departure deposition rejected: previous obstacle="
-                            << previous_hit.obstacle_index << " band=" << previous_hit.slice_index
-                            << ", current obstacle=" << current_hit.obstacle_index << " band=" << current_hit.slice_index;
-                } else {
-                    BOOST_LOG_TRIVIAL(debug) << "Pending non-planar departure pose mismatch: writer="
-                        << current_position.transpose() << " deposition=" << pending.segment.back().transpose();
-                }
-            }
+            validate_pending_nonplanar_departure(current_position);
             const bool nearby_nonplanar_continuation =
                 input_path.nonplanar_surface &&
                 (current_position.head<2>() - target_xy).norm() <=
@@ -12576,8 +13300,26 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
                 // Emit exactly the checked route. Ordinary travel planning may
                 // add a wipe, spiral hop or XY detour which was not validated.
                 m_wipe.reset_path();
-                gcode += m_writer.retract();
-                gcode += m_writer.reset_e();
+                // Avoid cycling pressure between adjacent rings or neighboring
+                // strokes on a curved skin. Measure the complete checked route
+                // including any lift, not just the distance between endpoints.
+                const bool adjacent_arc = is_arc_fill(path.role()) && m_last_processor_extrusion_role == path.role() &&
+                    !path.z_contoured && route.size() == 2 && current_position.z() == target_z;
+                const bool adjacent_shell = path.nonplanar_shell && m_last_processor_extrusion_role == erNonplanarSurface &&
+                    std::abs(current_position.z() - target_z) <= path.height;
+                const bool short_link = (adjacent_arc || adjacent_shell) && !m_retract_after_last_path &&
+                    !m_need_change_layer_lift_z && !m_writer.has_slice_frame() && m_nonplanar_validated_endpoint &&
+                    (m_nonplanar_validated_endpoint->first - current_position).norm() < EPSILON && m_writer.filament() &&
+                    [&] {
+                        double distance = 0.;
+                        for (size_t i = 1; i < route.size(); ++i)
+                            distance += (route[i] - route[i - 1]).norm();
+                        return distance < std::min(2. * path.width, double(FILAMENT_CONFIG(retraction_minimum_travel)));
+                    }();
+                if (!short_link) {
+                    gcode += m_writer.retract();
+                    gcode += m_writer.reset_e();
+                }
                 // Cancel existing lift bookkeeping without lowering the head.
                 gcode += m_writer.travel_to_clearance_position(current_position, "non-planar transition");
                 m_writer.add_object_change_labels(gcode);
@@ -12711,6 +13453,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
     double e_per_mm = _mm3_per_mm / m_writer.filament()->filament_crossection();
 
     // set speed
+    double nominal_bridge_speed = 0.;
     if (speed == -1) {
         if (path.role() == erPerimeter) {
             speed = FEATURE_SPEED(inner_wall, _mm3_per_mm);
@@ -12727,10 +13470,11 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
         } else if(path.role() == erInternalBridgeInfill) {
             speed = feature_speed(m_config.internal_bridge_speed.get_at(nozzle).get_abs_value(m_config.bridge_speed.get_at(nozzle)),
                                   m_config.internal_bridge_volumetric_flow, _mm3_per_mm);
+            nominal_bridge_speed = speed;
         } else if (path.role() == erOverhangPerimeter || path.role() == erSupportTransition || path.role() == erBridgeInfill) {
             speed = FEATURE_SPEED(bridge, _mm3_per_mm);
         } else if (path.role() == erInternalInfill) {
-            speed = FEATURE_SPEED(sparse_infill, _mm3_per_mm);
+            speed = sparse_path_speed(path, _mm3_per_mm);
         } else if (path.role() == erSolidInfill) {
             speed = FEATURE_SPEED(internal_solid_infill, _mm3_per_mm);
         } else if (path.role() == erTopSolidInfill) {
@@ -12817,11 +13561,11 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
     }
     // First-layer adhesion is separate from later thermal bow. Prusa's
     // first-layer troubleshooting guidance recommends 75% speed. Apply that
-    // precaution only to opted-in, geometry-screened ASA model extrusion on
+    // precaution only to opted-in, geometry-screened ABS/ASA model extrusion on
     // the bed; never alter support, prime structures, rafts or later layers.
     // This is not a calibrated adhesion margin or residual-stress prediction.
     if (path_on_first_layer && m_config.raft_layers == 0 && m_layer != nullptr &&
-        FILAMENT_CONFIG(filament_type) == "ASA" &&
+        (FILAMENT_CONFIG(filament_type) == "ASA" || FILAMENT_CONFIG(filament_type) == "ABS") &&
         (is_perimeter(path.role()) || path.role() == erBottomSurface || path.role() == erSolidInfill) &&
         m_warp_first_layer_objects.count(m_layer->object()->model_object()->id()) != 0) {
         const double first_layer_speed = is_perimeter(path.role()) ?
@@ -13221,18 +13965,32 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
     // Brick height is still present on a compensated or draped wall. Keep
     // that structural classification visible instead of masking it with an
     // additional modifier. Realignment caps clear staggered_perimeter.
-    const ExtrusionRole processor_role = path.staggered_perimeter ? erStaggeredPerimeter :
+    // Highlight only the deposited L-shaped entry/return, not a restored inner
+    // wall or a non-extruding fallback connector. Functional roles stay intact
+    // for speed, flow, cooling, and change_extrusion_role_gcode.
+    const bool l_seam = !path.is_force_no_extrusion() && path.mm3_per_mm > 0. &&
+        (path_description == "outer wall seam prime" || path_description == "outer wall seam transition" ||
+         path_description == "outer wall seam return" || path_description == "outer wall seam finish");
+    // Only ContourZ owns contour_z_generated. A variable Z alone could mean
+    // a brick, a scarf, a true shell, or a native wall, not a projected skin.
+    const ExtrusionRole top_role = path.contour_z_generated && path.z_contoured && path.role() == erTopSolidInfill ?
+        erZContouredTop : path.role();
+    const ExtrusionRole processor_role = l_seam ? erLSeam : path.staggered_perimeter ? erStaggeredPerimeter :
         (path.nonplanar_feature_transition || surface_following_support) ? path.role() :
         (path.nonplanar_transition ? erNonplanarSupport :
         ((path.nonplanar_surface && !planar_nonplanar_foundation) || path.nonplanar_shell ? erNonplanarSurface :
         (path.nonplanar_infill ? erNonplanarInfill :
         (path.shrinkage_compensation ? erShrinkageCompensation :
         (path.smooth_outer_wall ? erSmoothOuterWall :
-        (path.nonplanar_interlocking_wall ? erNonplanarInterlockingWall : path.role()))))));
-    if (processor_role != m_last_processor_extrusion_role) {
+        (path.nonplanar_interlocking_wall ? erNonplanarInterlockingWall : top_role))))));
+    const bool scarf_seam = sloped != nullptr && !path.is_force_no_extrusion() && path.mm3_per_mm > 0.;
+    if (processor_role != m_last_processor_extrusion_role || scarf_seam != m_last_processor_scarf_seam) {
         m_last_processor_extrusion_role = processor_role;
+        m_last_processor_scarf_seam = scarf_seam;
         sprintf(buf, ";%s%s\n", GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role, m_writer.is_bbl_printers()).c_str(), ExtrusionEntity::role_to_string(m_last_processor_extrusion_role).c_str());
         gcode += buf;
+        if (scarf_seam)
+            gcode += ";" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Scarf_Seam, m_writer.is_bbl_printers()) + "\n";
     }
 
     // Orca: must stay before the PA_CHANGE tag: Adaptive PA reads the line right after that tag.
@@ -13302,6 +14060,20 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
         gcode += buf;
     }
     
+    const bool emit_arcs = !m_nonplanar_transition_planning && m_config.enable_arc_fitting.value != ArcFittingMode::Disabled &&
+        !path.polyline.fitting_result.empty() && !m_config.spiral_mode && !m_spiral_vase_layer && !sloped &&
+        !path.z_contoured && !should_disable_arc_fitting();
+    const bool deck_cooling = m_enable_cooling_markers && m_layer && !path_on_first_layer &&
+        m_config.localized_shrinkage_strategy.value == LocalizedShrinkageStrategy::StrengthPreserving &&
+        m_config.strength_deck_cooling.value &&
+        (path.role() == erPerimeter || path.role() == erExternalPerimeter || path.role() == erSolidInfill) &&
+        // Do not pulse the fan for a fragment or a tiny island. The restore
+        // marker holds ordinary spin-up until this extrusion is complete.
+        speed > 0. && path.length() >= scale_(speed * (.5 + m_config.fan_kickstart.value)) &&
+        m_bridge_support.near_deck(*m_layer, path, m_config.top_shell_layers.value, emit_arcs);
+    if (deck_cooling)
+        gcode += ";_DECK_WALL_FAN_START\n";
+
     // Orca: Dynamic PA
     // Post processor flag generation code segment when option to emit only at role changes is enabled
     // Variables published to the post processor:
@@ -13363,16 +14135,20 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
     }
 
     // Change fan speed based on current extrusion role
-    auto append_role_based_fan_marker = [this, &gcode](const ExtrusionRole role, const std::string_view& marker_prefix, const bool fan_on) {
+    auto append_role_based_fan_marker = [this, &gcode](const ExtrusionRole role, const std::string_view& marker_prefix,
+                                                       const bool fan_on, bool supported_bridge = false) {
         assert(m_enable_cooling_markers);
 
         if (fan_on) {
             // Orca: CoolingBuffer consumes role fan markers per layer, so continuing
             // role-based fan regions need a fresh START marker on each new layer.
-            if (!m_is_role_based_fan_on[role] || m_role_based_fan_marker_layer[role] != m_layer_index) {
+            const bool bridge_change = role == erInternalBridgeInfill && supported_bridge != m_supported_bridge_fan;
+            if (!m_is_role_based_fan_on[role] || m_role_based_fan_marker_layer[role] != m_layer_index || bridge_change) {
                 gcode += ";";
                 gcode += marker_prefix;
-                gcode += "_FAN_START\n";
+                gcode += supported_bridge ? "_FAN_START_SUPPORTED\n" : "_FAN_START\n";
+                if (role == erInternalBridgeInfill)
+                    m_supported_bridge_fan = supported_bridge;
                 m_is_role_based_fan_on[role] = true;
                 m_role_based_fan_marker_layer[role] = m_layer_index;
             }
@@ -13447,7 +14223,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
                    FILAMENT_CONFIG(filament_reduce_support_interface_temperature) &&
                    m_config.support_interface_top_temperature.value == 0) {
             const auto *support = dynamic_cast<const SupportLayer *>(m_layer);
-            selected = support != nullptr && support->has_top_interface_contact;
+            selected = support != nullptr && m_support_top_contact;
             if (selected) {
                 const auto object_filaments = support->object()->object_extruders();
                 const int filament = int(m_writer.filament()->id());
@@ -13520,21 +14296,65 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
             // ORCA: End of adaptive PA code segment
         }
         
-        m_writer.set_speed(gcode, F, "", comment);
+        // Speed and cooling share the bearing scan, but a feed cap or a
+        // 100% speed setting must not disable support-aware cooling.
+        std::vector<BridgeSupport::Adjustment> bridge_plan;
+        double ceiling = speed;
+        if (path.role() == erInternalBridgeInfill && speed > 0. &&
+            m_config.localized_shrinkage_strategy.value == LocalizedShrinkageStrategy::StrengthPreserving &&
+            m_layer && !path_on_first_layer && !object_layer_over_raft() && !sloped &&
+            !m_config.belt_printer && !m_config.spiral_mode &&
+            !dissimilar_model_contact && !dissimilar_interface_speed_blend && !overhang_speed_blend && !bridge_speed_blend &&
+            m_sub_layer_flow_ratio <= 0. && !may_flush_into_infill(*m_layer->object()) &&
+            m_print->calib_mode() == CalibMode::Calib_None) {
+            if (speed == nominal_bridge_speed && !adaptive_pa && !m_config.enable_volumetric_speeds) {
+                ceiling = FEATURE_SPEED(internal_solid_infill, _mm3_per_mm);
+                if (max_volumetric_speed > 0. && _mm3_per_mm > 0.)
+                    ceiling = std::min(ceiling, max_volumetric_speed / _mm3_per_mm);
+            }
+            const bool ease_fan = m_enable_cooling_markers && enable_overhang_bridge_fan &&
+                m_config.strength_deck_cooling.value && m_config.internal_bridge_fan_speed.get_at(current_filament_id) < 0;
+            if (ceiling > speed || ease_fan) {
+                const bool arcs = !m_nonplanar_transition_planning && !m_spiral_vase_layer &&
+                                  m_config.enable_arc_fitting.value != ArcFittingMode::Disabled && !should_disable_arc_fitting();
+                // Leave at least a second of useful cooling relief after
+                // allowing for fan spin-up and the next full-speed request.
+                const double peak_speed = std::max(speed, std::min(ceiling, speed * m_config.strength_bridge_speed.value * 0.01));
+                const double min_run = peak_speed * (1. + std::abs(m_config.fan_speedup_time.value) + m_config.fan_kickstart.value);
+                bridge_plan = m_bridge_support.adjustments(*m_layer, path, current_filament_id, m_config, arcs, ease_fan ? min_run : 0.);
+            }
+        }
+        const auto bridge_feed = [&](size_t index) {
+            return bridge_plan.empty() || ceiling <= speed ? F :
+                std::min(ceiling, speed * bridge_plan[index].speed_factor) * 60.;
+        };
+        double current_feed = bridge_feed(0);
+        m_writer.set_speed(gcode, current_feed, "", comment);
+        const auto set_bridge_feed = [&](size_t index) {
+            if (bridge_plan.empty()) return;
+            const double feed = bridge_feed(index);
+            if (current_feed != feed) {
+                current_feed = feed;
+                m_writer.set_speed(gcode, current_feed, "", comment);
+            }
+            if (m_enable_cooling_markers && enable_overhang_bridge_fan)
+                append_role_based_fan_marker(erInternalBridgeInfill, "_INTERNAL_BRIDGE"sv, true, bridge_plan[index].ease_cooling);
+        };
         {
             if (m_enable_cooling_markers) {
                 if (enable_overhang_bridge_fan) {
                     append_role_based_fan_marker(erOverhangPerimeter, "_OVERHANG"sv, path_overhang_fan_active);
 
                     // ORCA: Add support for separate internal bridge fan speed control
-                    append_role_based_fan_marker(erInternalBridgeInfill, "_INTERNAL_BRIDGE"sv, path.role() == erInternalBridgeInfill);
+                    append_role_based_fan_marker(erInternalBridgeInfill, "_INTERNAL_BRIDGE"sv, path.role() == erInternalBridgeInfill,
+                                                 !bridge_plan.empty() && bridge_plan.front().ease_cooling);
                 }
 
                 apply_role_based_fan_speed();
             }
             // BBS: use G1 if not enable arc fitting or has no arc fitting result or in spiral_mode mode or we are doing sloped extrusion
             // Attention: G2 and G3 is not supported in spiral_mode mode
-            if (m_nonplanar_transition_planning || m_config.enable_arc_fitting.value == ArcFittingMode::Disabled || path.polyline.fitting_result.empty() || m_config.spiral_mode || m_spiral_vase_layer || sloped != nullptr || path.z_contoured || this->should_disable_arc_fitting()) {
+            if (!emit_arcs) {
                 double path_length = 0.;
                 double total_length = sloped == nullptr ? 0. : path.polyline.length() * SCALING_FACTOR;
                 double saved_z      = m_writer.get_position().z();
@@ -13548,6 +14368,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
                     const double line_length = line.length() * SCALING_FACTOR;
                     if (line_length < EPSILON)
                         continue;
+                    set_bridge_feed(line_idx - 1);
                     path_length += line_length;
                     auto dE = e_per_mm * (path.nonplanar_shell ?
                         (line.b.to_point() - line.a.to_point()).cast<double>().norm() * SCALING_FACTOR : line_length);
@@ -13642,6 +14463,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
                             const double line_length = line.length() * SCALING_FACTOR;
                             if (line_length < EPSILON)
                                 continue;
+                            set_bridge_feed(point_index - 1);
                             auto dE = e_per_mm * line_length;
                             if (_needSAFC(path)) {
                                 auto oldE = dE;
@@ -13670,6 +14492,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
                         const double arc_length = fitting_result[fitting_index].arc_data.length * SCALING_FACTOR;
                         if (arc_length < EPSILON)
                             continue;
+                        set_bridge_feed(fitting_result[fitting_index].start_point_index);
                         const Vec2d center_offset = this->point_to_gcode(arc.center) - this->point_to_gcode(arc.start_point);
                         auto dE = e_per_mm * arc_length;
                         if (_needSAFC(path)) {
@@ -13878,9 +14701,10 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
 
         }
     }
-    if (m_enable_cooling_markers) {
-            gcode += ";_EXTRUDE_END\n";
-    }
+    if (m_enable_cooling_markers)
+        gcode += ";_EXTRUDE_END\n";
+    if (deck_cooling)
+        gcode += ";_DECK_WALL_FAN_END\n";
 
     if (path.role() != ExtrusionRole::erGapFill) {
       m_last_notgapfill_extrusion_role = path.role();
@@ -13930,29 +14754,34 @@ std::string GCode::_extrude_piece(const ExtrusionPath &input_path, const std::st
             record_toolhead_clearance_obstacle(make_printed_toolpath_obstacle(points, path.width));
         }
     }
-    m_nonplanar_clearance_active_this_layer |= path.nonplanar_surface || path.nonplanar_shell || m_writer.has_slice_frame();
+    if (path.nonplanar_surface || path.nonplanar_shell || m_writer.has_slice_frame()) {
+        if (!m_nonplanar_clearance_active_this_layer || m_nonplanar_handoff_z > 0.) {
+            const double handoff = path.nonplanar_shell && !m_writer.has_slice_frame() &&
+                !m_writer.has_axis_remap() && m_layer && m_print ?
+                nonplanar_service_handoff_z(*m_layer->object(), m_print->tool_ordering(), m_layer) : 0.;
+            m_nonplanar_handoff_z = handoff > 0. ? std::max(m_nonplanar_handoff_z, handoff) : 0.;
+        }
+        m_nonplanar_clearance_active_this_layer = true;
+    }
 
     this->set_last_pos(path.last_point());
     return gcode;
+}
+
+void GCode::index_toolhead_clearance_obstacle(const PrintedToolpathObstacle &obstacle, size_t index, ToolheadClearanceGrid &grid)
+{
+    // Cover the entire bead bounding box (including width), not just the
+    // endpoint cells: long walls can cross an infill course mid-segment.
+    for (int x = toolhead_clearance_grid_coord(obstacle.bbox.min.x()); x <= toolhead_clearance_grid_coord(obstacle.bbox.max.x()); ++x)
+        for (int y = toolhead_clearance_grid_coord(obstacle.bbox.min.y()); y <= toolhead_clearance_grid_coord(obstacle.bbox.max.y()); ++y)
+            grid[toolhead_clearance_grid_key(x, y)].push_back(index);
 }
 
 void GCode::record_toolhead_clearance_obstacle(PrintedToolpathObstacle obstacle)
 {
     if (obstacle.empty())
         return;
-
-    // Variable-Z paths are recorded per segment so their local height remains
-    // exact. A coarse cell makes every short segment compare against hundreds
-    // of unrelated neighbors; 2 mm keeps the same conservative query envelope
-    // while sharply reducing the narrow-phase work.
-    constexpr double grid_cell_size = 2.;
-    const auto grid_coord = [](coord_t value) {
-        return int(std::floor(unscale_(value) / grid_cell_size));
-    };
-    const size_t obstacle_index = m_toolhead_clearance_obstacles.size();
-    for (int x = grid_coord(obstacle.bbox.min.x()); x <= grid_coord(obstacle.bbox.max.x()); ++x)
-        for (int y = grid_coord(obstacle.bbox.min.y()); y <= grid_coord(obstacle.bbox.max.y()); ++y)
-            m_toolhead_clearance_grid[toolhead_clearance_grid_key(x, y)].push_back(obstacle_index);
+    index_toolhead_clearance_obstacle(obstacle, m_toolhead_clearance_obstacles.size(), m_toolhead_clearance_grid);
     m_toolhead_clearance_top_z = std::max(m_toolhead_clearance_top_z, obstacle.top_z);
     m_toolhead_clearance_obstacles.emplace_back(std::move(obstacle));
 }
@@ -13979,7 +14808,7 @@ std::vector<const PrintedToolpathObstacle *> GCode::toolhead_clearance_candidate
         return candidates;
     double xy_reach = 0.;
     if (!m_toolhead_clearance_geometry.empty()) {
-        xy_reach = m_toolhead_clearance_geometry.maximum_xy_reach(relative_height);
+        xy_reach = m_toolhead_self_clearance->maximum_xy_reach(relative_height);
     } else {
         const double angle = std::clamp(m_toolhead_clearance_fallback.angle_degrees, 0., 89.) * PI / 180.;
         xy_reach = m_toolhead_clearance_fallback.radius +
@@ -13987,10 +14816,6 @@ std::vector<const PrintedToolpathObstacle *> GCode::toolhead_clearance_candidate
     }
     query_bbox.offset(scale_(xy_reach));
 
-    constexpr double grid_cell_size = 2.;
-    const auto grid_coord = [](coord_t value) {
-        return int(std::floor(unscale_(value) / grid_cell_size));
-    };
     if (m_toolhead_clearance_candidate_marks.size() < obstacles.size())
         m_toolhead_clearance_candidate_marks.resize(obstacles.size(), 0);
     if (++m_toolhead_clearance_candidate_generation == 0) {
@@ -14012,12 +14837,19 @@ std::vector<const PrintedToolpathObstacle *> GCode::toolhead_clearance_candidate
         lowest_band = std::min(lowest_band, slice.height);
     }
     const double minimum_toolhead_z = minimum_path_z + lowest_band;
-    for (int x = grid_coord(query_bbox.min.x()); x <= grid_coord(query_bbox.max.x()); ++x) {
-        for (int y = grid_coord(query_bbox.min.y()); y <= grid_coord(query_bbox.max.y()); ++y) {
+    const size_t first = &grid == &m_toolhead_clearance_previous_grid && m_nonplanar_transition_planning ?
+        m_toolhead_history.first_candidate(obstacles, minimum_toolhead_z) : 0;
+    if (first == obstacles.size()) return candidates;
+    for (int x = toolhead_clearance_grid_coord(query_bbox.min.x()); x <= toolhead_clearance_grid_coord(query_bbox.max.x()); ++x) {
+        for (int y = toolhead_clearance_grid_coord(query_bbox.min.y()); y <= toolhead_clearance_grid_coord(query_bbox.max.y()); ++y) {
             const auto found = grid.find(toolhead_clearance_grid_key(x, y));
             if (found == grid.end())
                 continue;
-            for (size_t index : found->second) {
+            // Cells are populated in append order, also across layers.
+            const auto &indices = found->second;
+            auto it = first ? std::lower_bound(indices.begin(), indices.end(), first) : indices.begin();
+            for (; it != indices.end(); ++it) {
+                const size_t index = *it;
                 if (m_toolhead_clearance_candidate_marks[index] == generation)
                     continue;
                 m_toolhead_clearance_candidate_marks[index] = generation;
@@ -14137,6 +14969,12 @@ std::string GCode::_encode_label_ids_to_base64(std::vector<size_t> ids)
 // This method accepts &point in print coordinates.
 std::string GCode::travel_to(const Point& point, ExtrusionRole role, std::string comment, double z/* = DBL_MAX*/)
 {
+    if (m_nonplanar_handoff_z > 0. && !m_nonplanar_clearance_active_this_layer &&
+        std::min(m_writer.get_position().z(), z == DBL_MAX ? m_nominal_z : z) < m_nonplanar_handoff_z + m_config.z_offset.value) {
+        if (!m_last_pos_defined)
+            throw SlicingError(_(L("No safe travel route is available around the printed curved shell.")));
+        m_nonplanar_clearance_active_this_layer = true;
+    }
     if (m_nonplanar_transition_planning && m_nonplanar_clearance_active_this_layer && m_last_pos_defined) {
         const Vec2d xy = point_to_gcode(point);
         const auto start = m_writer.quantized_clearance_position(m_writer.get_position());
@@ -14744,6 +15582,9 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
     int new_extruder_id = get_extruder_id(new_filament_id);
     if (!m_writer.need_toolchange(new_filament_id))
         return "";
+    // Bearing evidence belongs to the outgoing filament. A continuing
+    // bridge on the next tool must qualify independently.
+    m_supported_bridge_fan = false;
     // Orca: the tool that printed the outer wall retracts for the tool change; the next tool did not print it.
     m_retract_after_last_path = false;
 
@@ -15158,7 +15999,25 @@ std::string GCode::set_extruder(unsigned int new_filament_id, double print_z, bo
     // tool activation there). Mid-print T<n> emits normally; Print::validate blocks
     // multi-color setups where it wouldn't make sense.
     const bool suppress_imex_bare = imex_suppresses_bare_toolchange(m_imex_parallel_mode, m_toolchange_count);
-    if (!custom_gcode_changes_tool(toolchange_gcode_parsed, m_writer.toolchange_prefix(), new_filament_id)
+    bool explicit_klipper_selection = false;
+    if (m_nonplanar_transition_planning && !m_config.manual_filament_change.value &&
+        m_config.gcode_flavor == gcfKlipper && m_config.use_relative_e_distances.value) {
+        const std::string expected = next_nozzle_id == 0 ? "extruder" : "extruder" + std::to_string(next_nozzle_id);
+        size_t selections = 0;
+        GCodeReader reader;
+        reader.parse_buffer(toolchange_gcode_parsed, [&](GCodeReader &, const GCodeReader::GCodeLine &line) {
+            if (const auto extruder = nonplanar_klipper_extruder(line)) {
+                ++selections;
+                explicit_klipper_selection = *extruder == expected;
+            }
+        });
+        explicit_klipper_selection &= selections == 1;
+    }
+    if (explicit_klipper_selection) {
+        // Retain the logical filament for preview and time estimation without
+        // emitting a second physical tool-selection command.
+        gcode += ";VT" + std::to_string(new_filament_id) + " H" + std::to_string(next_nozzle_id) + "\n";
+    } else if (!custom_gcode_changes_tool(toolchange_gcode_parsed, m_writer.toolchange_prefix(), new_filament_id)
         && !suppress_imex_bare)
         gcode += toolchange_command;
     else {

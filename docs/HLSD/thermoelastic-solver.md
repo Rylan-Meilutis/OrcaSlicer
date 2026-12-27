@@ -2010,7 +2010,12 @@ actual deposited paths: the published ASA CTE endpoints, each with either
 uniform chamber temperature or a linear bed-to-chamber temperature gradient
 over each face-connected component's height. A taller disconnected object
 therefore does not change a shorter object's thermal load. The stress-free temperature is capped by Tg and the
-configured nozzle temperature. These prescribed temperatures are scenario
+configured nozzle temperature. The shared bed and chamber setpoints are
+taken independently from the last deposited move. Each channel without a
+command retains its per-slot profile fallback; an explicit heater-off
+command during deposition does not fall back to a hot profile. Shutdown
+commands after deposition are not part of the static scenario.
+These prescribed temperatures are scenario
 inputs, not a transient heat-transfer solution. Chamber and bed targets are not
 measurements of deposited-polymer temperature. The MPa preview is the maximum
 principal tensile stress across these scenarios, not a failure probability.

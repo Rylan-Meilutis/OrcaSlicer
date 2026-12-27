@@ -252,6 +252,84 @@ TEST_CASE("Equivalent ASA colors share cells only with identical thermal scenari
     config.set_deserialize_strict({{"chamber_temperature", "50,55"}});
     result = Thermoelastic::analyze_configured_gcode(gcode, config, limits);
     CHECK(result.state == Thermoelastic::AnalysisState::InvalidGeometry);
+    // A shared chamber command supersedes the differing profile values. With
+    // no bed command, the common configured sheet setting is still required.
+    gcode.temperature_targets.resize(1);
+    gcode.temperature_targets.front().chamber = 51.f;
+    result = Thermoelastic::analyze_configured_gcode(gcode, config, limits);
+    CHECK(result.state == Thermoelastic::AnalysisState::Unconverged);
+}
+
+TEST_CASE("Static stress uses shared operating targets at the last deposition for an elevated interface", "[ThermoelasticGCode]")
+{
+    using namespace Thermoelastic;
+    auto config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"filament_type", "ASA;ASA"}, {"chamber_temperature", "45,45"},
+        {"nozzle_temperature", "265,265"}, {"curr_bed_type", "Textured PEI Plate"},
+        {"textured_plate_temp", "85,85"}});
+    GCodeProcessorResult gcode;
+    gcode.moves.resize(5);
+    for (std::size_t i = 0; i < 4; ++i) {
+        auto &m = gcode.moves[i];
+        m.position = Eigen::Vector3f(i % 2 ? .4f : 0.f, 0.f, i < 2 ? .2f : .4f);
+        m.type = i % 2 ? EMoveType::Extrude : EMoveType::Travel;
+        m.extrusion_role = i < 2 ? erPerimeter : erSupportMaterialInterface;
+        m.extruder_id = i < 2 ? 0 : 1;
+        m.width = .4f;
+        m.height = .2f;
+    }
+    gcode.moves.back().type = EMoveType::Travel;
+    AnalysisLimits limits;
+    limits.max_subdivisions = 1; // Scenario identity does not require refinement.
+    const auto reference = analyze_configured_gcode(gcode, config, limits);
+    REQUIRE(reference.state == AnalysisState::Unconverged);
+    REQUIRE_FALSE(reference.scenario_parameters.empty());
+
+    gcode.temperature_targets.resize(3);
+    gcode.temperature_targets[0].bed = 100.f;
+    gcode.temperature_targets[0].chamber = 48.f;
+    auto &operating = gcode.temperature_targets[1];
+    operating.bed = 85.f;
+    operating.chamber = 45.f;
+    gcode.moves[3].temperature_targets_id = 1;
+    // Shutdown commands followed by travel must not replace printing targets.
+    gcode.temperature_targets[2].bed = 0.f;
+    gcode.temperature_targets[2].chamber = 0.f;
+    gcode.moves.back().temperature_targets_id = 2;
+
+    const auto check_reference = [&] {
+        const auto result = analyze_configured_gcode(gcode, config, limits);
+        REQUIRE(result.state == reference.state);
+        REQUIRE(result.scenario_parameters.size() == reference.scenario_parameters.size());
+        for (std::size_t i = 0; i < result.scenario_parameters.size(); ++i)
+            CHECK_THAT(result.scenario_parameters[i], WithinAbs(reference.scenario_parameters[i], 1.e-9));
+    };
+    SECTION("A hotter interface preset cannot raise the bed or chamber")
+    {
+        config.set_deserialize_strict({{"textured_plate_temp", "95,120"}, {"chamber_temperature", "50,65"}});
+        check_reference();
+    }
+    SECTION("An interface without a plate setting cannot invalidate a commanded bed")
+    {
+        config.set_deserialize_strict({{"textured_plate_temp", "95,0"}});
+        operating.chamber.reset();
+        check_reference();
+        operating.bed.reset();
+        CHECK(analyze_configured_gcode(gcode, config, limits).state == AnalysisState::InvalidThermalInputs);
+    }
+    SECTION("Heater off is not a missing command")
+    {
+        operating.bed = 0.f;
+        CHECK(analyze_configured_gcode(gcode, config, limits).state == AnalysisState::InvalidThermalInputs);
+        operating.bed = 85.f;
+        operating.chamber = 0.f;
+        CHECK(analyze_configured_gcode(gcode, config, limits).state == AnalysisState::InvalidThermalInputs);
+    }
+    SECTION("A missing temperature snapshot is not a valid fallback")
+    {
+        gcode.moves[3].temperature_targets_id = 3;
+        CHECK(analyze_configured_gcode(gcode, config, limits).state == AnalysisState::InvalidThermalInputs);
+    }
 }
 
 TEST_CASE("Explicit mixed-material studies require matching complete material scenarios", "[ThermoelasticGCode]")

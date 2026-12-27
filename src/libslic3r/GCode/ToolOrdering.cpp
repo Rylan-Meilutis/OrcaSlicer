@@ -6,6 +6,7 @@
 #include "libslic3r/FilamentGroup.hpp"
 #include "Print.hpp"
 #include "ToolOrdering.hpp"
+#include "Support/SupportFin.hpp"
 #include "Layer.hpp"
 #include "ClipperUtils.hpp"
 #include "ParameterUtils.hpp"
@@ -71,6 +72,21 @@ namespace Slic3r {
 
 const static bool g_wipe_into_objects = false;
 constexpr double similar_color_threshold_de2000 = 20.0;
+
+SupportLayerTools::SupportLayerTools(const ExtrusionEntityCollection &fills, int selected_fin_filament)
+    : ordinary_role(erNone)
+{
+    for (const ExtrusionEntity *entity : fills.entities) {
+        if (selected_fin_filament > 0 && is_support_fin_collection(*entity)) {
+            fin_filament = selected_fin_filament;
+            continue;
+        }
+        const ExtrusionRole role = entity->role();
+        has_support |= role == erSupportMaterial || role == erSupportTransition;
+        has_interface |= role == erSupportMaterialInterface;
+        ordinary_role = ordinary_role == erNone || ordinary_role == role ? role : erMixed;
+    }
+}
 
 static std::set<int>get_filament_by_type(const std::vector<unsigned int>& used_filaments, const PrintConfig* print_config, const std::string& type)
 {
@@ -965,21 +981,18 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
         this->tools_for_layer(object.layers().front()->print_z).extruders.push_back(object.selected_brim_filament());
 
     // Collect the support extruders.
+    const int selected_fin_filament = object.selected_fin_filament();
     for (auto support_layer : object.support_layers()) {
-        LayerTools   &layer_tools   = this->tools_for_layer(support_layer->print_z);
-        ExtrusionRole role          = support_layer->support_fills.role();
-        bool          has_support   = false;
-        bool          has_interface = false;
-        for (const ExtrusionEntity *ee : support_layer->support_fills.entities) {
-            ExtrusionRole er = ee->role();
-            if (er == erSupportMaterial || er == erSupportTransition) has_support = true;
-            if (er == erSupportMaterialInterface) has_interface = true;
-            if (has_support && has_interface) break;
+        LayerTools &layer_tools = this->tools_for_layer(support_layer->print_z);
+        const SupportLayerTools tools(support_layer->support_fills, selected_fin_filament);
+        if (tools.fin_filament > 0) {
+            layer_tools.extruders.push_back(tools.fin_filament);
+            layer_tools.has_support = true;
         }
         unsigned int extruder_support   = object.config().support_filament.value;
         unsigned int extruder_interface = object.config().support_interface_filament.value;
-        if (has_support) {
-            if (extruder_support > 0 || !has_interface || extruder_interface == 0 || layer_tools.has_object)
+        if (tools.has_support) {
+            if (extruder_support > 0 || !tools.has_interface || extruder_interface == 0 || layer_tools.has_object)
                 layer_tools.extruders.push_back(extruder_support);
             else {
                 auto all_extruders     = object.print()->extruders();
@@ -1006,10 +1019,10 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
                 layer_tools.extruders.push_back(get_next_extruder(interface_not_for_body ? extruder_interface - 1 : -1, all_extruders) + 1);
             }
         }
-        if (has_interface) layer_tools.extruders.push_back(extruder_interface);
-        if (has_support || has_interface) {
+        if (tools.has_interface) layer_tools.extruders.push_back(extruder_interface);
+        if (tools.has_support || tools.has_interface) {
             layer_tools.has_support = true;
-            layer_tools.wiping_extrusions().is_support_overriddable_and_mark(role, object);
+            layer_tools.wiping_extrusions().is_support_overriddable_and_mark(tools.ordinary_role, object);
         }
     }
 
@@ -1560,8 +1573,11 @@ static std::vector<FilamentUsageType> get_filament_usage_types(const Print& prin
     for (const PrintObject* obj : print.objects()) {
         for (unsigned int f : expand_mixed_filaments(obj->object_extruders(), is_mixed, comp_strs))
             model_filaments.insert((int)f);
-        for (int f : expand_mixed_filament_ids({obj->config().support_filament.value, obj->config().support_interface_filament.value},
-                                               print.config()))
+        const int fin = obj->selected_fin_filament();
+        const bool fin_only = !obj->has_support() && !obj->has_raft() && obj->has_support_material();
+        for (int f : expand_mixed_filament_ids({fin_only && fin > 0 ? 0 : obj->config().support_filament.value,
+                                               fin_only ? 0 : obj->config().support_interface_filament.value, fin},
+                                              print.config()))
             support_filaments.insert(f - 1);
     }
 
@@ -3697,6 +3713,11 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
 
                     bool support_overriddable = object_config.support_filament == 0;
                     bool support_intf_overriddable = object_config.support_interface_filament == 0;
+                    const SupportLayerTools tools(this_support_layer->support_fills, object_config.support_fin_filament.value);
+                    if (tools.fin_filament > 0) {
+                        support_overriddable &= tools.has_support;
+                        support_intf_overriddable &= tools.has_interface;
+                    }
                     if (!support_overriddable && !support_intf_overriddable)
                         break;
 
@@ -3704,6 +3725,7 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
                     if (support_overriddable && !is_support_overridden(object) && !(object_config.support_interface_not_for_body.value && !support_intf_overriddable &&(new_extruder==object_config.support_interface_filament-1||old_extruder==object_config.support_interface_filament-1))) {
                         set_support_extruder_override(object, copy, new_extruder, num_of_copies);
                         for (const ExtrusionEntity* ee : entities) {
+                            if (tools.fin_filament > 0 && is_support_fin_collection(*ee)) continue;
                             if (ee->role() == erSupportMaterial || ee->role() == erSupportTransition)
                                 volume_to_wipe -= ee->total_volume();
 
@@ -3715,6 +3737,7 @@ float WipingExtrusions::mark_wiping_extrusions(const Print& print, unsigned int 
                     if (support_intf_overriddable && !is_support_interface_overridden(object)) {
                         set_support_interface_extruder_override(object, copy, new_extruder, num_of_copies);
                         for (const ExtrusionEntity* ee : entities) {
+                            if (tools.fin_filament > 0 && is_support_fin_collection(*ee)) continue;
                             if (ee->role() == erSupportMaterialInterface)
                                 volume_to_wipe -= ee->total_volume();
 

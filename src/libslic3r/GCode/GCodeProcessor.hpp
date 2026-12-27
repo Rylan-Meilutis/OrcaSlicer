@@ -37,6 +37,7 @@
 #include <optional>
 
 namespace Slic3r {
+    namespace ThermalCurl { struct Result; }
 
 class Print;
 struct GCodeDispatchData;
@@ -348,6 +349,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             // Of an object instance, its model object's name and its index among that object's instances.
             std::string name;
             int         instance{ -1 };
+            // Length of deposited moves in the two curved top preview roles
+            // (mm). Reuse the instance locator, including outside object tags.
+            double curved_top_length = 0.;
+            double contoured_top_length = 0.;
 
             Sum  total() const { return printed_up_to_layer.empty() ? Sum{} : printed_up_to_layer.back(); }
             void add(const Sum &sum, const BoundingBoxf3 &extent, const BoundingBoxf3 &belt_extent, size_t layer);
@@ -387,10 +392,23 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             double tensile_force_n = 0.;
             double elastic_energy_j = 0.;
             unsigned scenario_count = 0;
+            std::shared_ptr<const ThermalCurl::Result> curl;
         } thermal_analysis;
         struct TemperatureTargets {
             std::optional<float> bed;
             std::map<unsigned int, float> tools;
+            // Commanded targets only. The meaning of the indexed fan
+            // channels is resolved by the printer profile, not by Marlin.
+            std::optional<float> chamber;
+            float fan_p2 = 0.f, fan_p3 = 0.f, fan_p6 = 0.f; // duty fraction
+            // Only interpreted on profiles with an INDX dock. A mode change
+            // is not an observation of the running fan.
+            bool dock_automatic = false;
+            bool dock_pwm_unknown = false;
+            // An explicit park under timed control is useful for a thermal
+            // scenario, but it is never feedback from the dock controller.
+            unsigned dock_cooldown_s = 0;
+            unsigned dock_park_id = 0;
         };
         std::vector<TemperatureTargets> temperature_targets;
         const TemperatureTargets* temperature_targets_at(unsigned int gcode_id) const;
@@ -731,6 +749,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             Total_Wipe_Tower_Cost_Placeholder,
             Total_Wipe_Tower_Filament_Placeholder,
             Outer_Overhang_Wall,
+            Scarf_Seam,
         };
 
         static const std::string& reserved_tag(ETags tag, bool bbl_tags) { return bbl_tags ? Reserved_Tags[static_cast<unsigned char>(tag)] : Reserved_Tags_compatible[static_cast<unsigned char>(tag)]; }
@@ -1331,7 +1350,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             int body{ -1 };
         };
         // For a support, the object instance only.
-        using MassLocator = std::function<MassLocation(const Vec3d &point, bool support)>;
+        using MassLocator = std::function<MassLocation(const Vec3d &point, ExtrusionRole role)>;
 
     private:
         CommandProcessor m_command_processor;
@@ -1461,6 +1480,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 // ORCA: Add Pressure Advance visualization support
         float m_pressure_advance;
         ExtrusionRole m_extrusion_role;
+        bool m_scarf_seam = false;
+        ExtrusionRole preview_extrusion_role() const { return m_scarf_seam ? erScarfSeam : m_extrusion_role; }
         std::vector<int> m_filament_maps;
         std::vector<unsigned char> m_last_filament_id;
         std::vector<unsigned char> m_filament_id;

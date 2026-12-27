@@ -129,6 +129,7 @@ public:
 
     void set_ebt_colors(const std::vector<ColorRGBA> ebt_colors) { m_ebt_colors = ebt_colors; }
     ColorRGBA state_color(size_t idx) const;
+    void highlight_unpainted_slopes(bool enabled) { m_highlight_unpainted_slopes = enabled; }
     void set_filter_state(bool is_filter_state);
 
     constexpr static float GapAreaMin = 0.f;
@@ -184,6 +185,7 @@ protected:
     std::vector<unsigned int>   m_triangle_indices_VBO_ids;
 
     std::vector<ColorRGBA> m_ebt_colors;
+    bool m_highlight_unpainted_slopes = false;
 
     bool                        m_filter_state = false;
 
@@ -362,6 +364,8 @@ protected:
 
     // True while a paint or erase stroke is under way.
     bool is_painting() const { return m_button_down != Button::None; }
+    // Keep one undoable stroke while stamping unconnected brush marks.
+    void break_brush_connector() { m_last_mouse_click = Vec2d::Zero(); }
 
 private:
     std::vector<std::vector<ProjectedMousePosition>> get_projected_mouse_positions(const Vec2d &mouse_position, double resolution, const std::vector<Transform3d> &trafo_matrices) const;

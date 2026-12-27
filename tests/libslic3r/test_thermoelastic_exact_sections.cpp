@@ -1828,22 +1828,33 @@ TEST_CASE("Native exact containment preserves boundary touching holes", "[Thermo
 
 TEST_CASE("Joint activation clipping shares rounded interface junctions", "[ThermoelasticExactSections]")
 {
-    // The partial upper material meets the diagonal at (501,166.833...).
-    // Integer clipping moves that point in only its polygon, into the lower one.
+    // Independently rounding the upper material to y=167 leaves a gap
+    // at x=501 (y=166.833) and an overlap at x=502 (y=167.166).
+    const coord_t cut=GENERATE(501,502);
+    CAPTURE(cut);
     const std::array<ExPolygons,2> reference{{
         {ExPolygon(Polygon{{0,0},{1000,333},{1000,1000},{0,1000}})},
         {ExPolygon(Polygon{{0,0},{1000,0},{1000,333}})}
     }};
-    const std::array<ExPolygons,2> deposited{{{box(0,501)},{box(0,1000)}}};
+    const std::array<ExPolygons,2> deposited{{{box(0,cut)},{box(0,1000)}}};
     const auto independent_first=intersection_ex(reference[0],deposited[0]);
     const auto independent_second=intersection_ex(reference[1],deposited[1]);
-    REQUIRE_FALSE(exact_section_empty(independent_first,independent_second,
-        ExactSectionOperation::Intersection).empty);
+    REQUIRE(independent_first.size()==1);
+    REQUIRE(independent_second.size()==1);
+    if (cut==501) {
+        REQUIRE_FALSE(exact_section_empty(deposited[0],{independent_first.front(),independent_second.front()},
+            ExactSectionOperation::Difference).empty);
+    } else {
+        REQUIRE_FALSE(exact_section_empty(independent_first,independent_second,
+            ExactSectionOperation::Intersection).empty);
+    }
     const auto clipped=exact_clip_reference_sections(reference,deposited);
     REQUIRE(clipped.sections[0].size()==1);
     REQUIRE(clipped.sections[1].size()==1);
     CHECK(exact_section_empty(clipped.sections[0],clipped.sections[1],
         ExactSectionOperation::Intersection).empty);
+    CHECK(exact_section_empty(deposited[0],{clipped.sections[0].front(),clipped.sections[1].front()},
+        ExactSectionOperation::Difference).empty);
     CHECK(clipped.representation_allowance_nm==1);
     // A remote unprinted strip is not activated by the shared rounding.
     CHECK(exact_section_empty(clipped.sections[0],{box(502,1000)},

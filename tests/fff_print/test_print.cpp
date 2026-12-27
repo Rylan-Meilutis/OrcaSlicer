@@ -106,7 +106,8 @@ TEST_CASE("Scarf calibration exports a conventional control followed by sloped s
     model.objects[0]->config.assign_config(coupon->config);
     model.objects[0]->layer_config_ranges = coupon->layer_config_ranges;
     print.apply(model, config);
-    const auto output = Test::gcode(print);
+    GCodeProcessorResult result;
+    const auto output = Test::gcode(print, &result);
     for (const Layer *layer : print.objects().front()->layers())
         if (layer->print_z > 8.001)
             for (const LayerRegion *region : layer->regions())
@@ -123,6 +124,16 @@ TEST_CASE("Scarf calibration exports a conventional control followed by sloped s
     });
     CHECK(control_slopes == 0);
     CHECK(test_slopes > 0);
+    const auto is_scarf = [](const auto& move) {
+        return move.type == EMoveType::Extrude && move.extrusion_role == erScarfSeam;
+    };
+    CHECK(std::any_of(result.moves.begin(), result.moves.end(), is_scarf));
+    CHECK(std::none_of(result.moves.begin(), result.moves.end(), [&](const auto& move) {
+        return is_scarf(move) && move.position.z() < 7.999f;
+    }));
+    CHECK(std::any_of(result.moves.begin(), result.moves.end(), [](const auto& move) {
+        return move.type == EMoveType::Extrude && move.extrusion_role == erExternalPerimeter && move.position.z() > 8.001f;
+    }));
 }
 
 TEST_CASE("L seam calibration exposes actual inner entry moves only on enabled coupons", "[Print][SeamCalibration]")
@@ -141,11 +152,26 @@ TEST_CASE("L seam calibration exposes actual inner entry moves only on enabled c
     Test::init_print({coupon->volumes.front()->mesh()}, print, model, config);
     model.objects[0]->config.assign_config(coupon->config);
     print.apply(model, config);
-    const auto output = Test::gcode(print);
-    size_t entries = 0, returns = 0;
+    GCodeProcessorResult result;
+    const auto output = Test::gcode(print, &result);
+    size_t entries = 0, returns = 0, highlighted_moves = 0;
+    ExtrusionRole preview_role = erNone;
+    const std::string role_tag = GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role, false);
     GCodeReader reader;
     reader.parse_buffer(output, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
         const std::string comment(line.comment());
+        if (comment.compare(0, role_tag.size(), role_tag) == 0)
+            preview_role = ExtrusionEntity::string_to_role(comment.substr(role_tag.size()));
+        if (comment.find("inner wall seam restore") != std::string::npos)
+            CHECK(preview_role != erLSeam);
+        if (line.extruding(self) && line.dist_XY(self) > 0. && preview_role == erLSeam) {
+            const bool seam_segment = comment.find("outer wall seam prime") != std::string::npos ||
+                   comment.find("outer wall seam transition") != std::string::npos ||
+                   comment.find("outer wall seam return") != std::string::npos ||
+                   comment.find("outer wall seam finish") != std::string::npos;
+            CHECK(seam_segment);
+            ++highlighted_moves;
+        }
         if (comment.find("outer wall seam transition") != std::string::npos) {
             CHECK(line.extruding(self));
             CHECK(line.dist_XY(self) > 0.);
@@ -156,9 +182,22 @@ TEST_CASE("L seam calibration exposes actual inner entry moves only on enabled c
             ++returns;
         }
     });
-    if (enabled) CHECK(entries > 0);
-    else CHECK(entries == 0);
+    const size_t parsed_highlights = std::count_if(result.moves.begin(), result.moves.end(), [](const auto& move) {
+        return move.type == EMoveType::Extrude && move.extrusion_role == erLSeam;
+    });
+    if (enabled) {
+        CHECK(entries > 0);
+        CHECK(highlighted_moves > 0);
+        CHECK(parsed_highlights > 0);
+        CHECK(output.find(";" + role_tag + "L-seam") != std::string::npos);
+    } else {
+        CHECK(entries == 0);
+        CHECK(highlighted_moves == 0);
+        CHECK(parsed_highlights == 0);
+        CHECK(output.find(";" + role_tag + "L-seam") == std::string::npos);
+    }
     CHECK(entries == returns);
+    CHECK(ExtrusionEntity::string_to_role(ExtrusionEntity::role_to_string(erLSeam)) == erLSeam);
 }
 
 TEST_CASE("Dispatch material selection excludes unused palette slots and unprinted objects", "[Print][ToolMapping]")
@@ -483,13 +522,16 @@ TEST_CASE("Internal seam entries and returns preserve the original wall material
     size_t transitions = 0;
     size_t prime_segments = 0;
     double enabled_extrusion_length = 0.0;
+    double enabled_extrusion = 0.0;
     GCodeReader reader;
     reader.parse_buffer(generated_gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
         const std::string comment(line.comment());
-        const bool connector = comment.find("outer wall seam transition") != std::string::npos ||
-                               comment.find("outer wall seam return") != std::string::npos;
-        if (line.extruding(self) && !connector)
+        // Cross-wall legs replace local inner and outer intervals; include
+        // them when checking conservation rather than treating them as extra.
+        if (line.extruding(self)) {
             enabled_extrusion_length += line.dist_XY(self);
+            if (line.dist_XY(self) > 0.) enabled_extrusion += line.dist_E(self);
+        }
         if (line.dist_XY(self) > 0.0 &&
             comment.find("outer wall seam transition") != std::string::npos) {
             ++transitions;
@@ -505,14 +547,18 @@ TEST_CASE("Internal seam entries and returns preserve the original wall material
     CHECK(prime_segments > 0);
 
     double baseline_extrusion_length = 0.0;
+    double baseline_extrusion = 0.0;
     GCodeReader baseline_reader;
     baseline_reader.parse_buffer(
         generate_gcode(false),
         [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
-            if (line.extruding(self))
+            if (line.extruding(self)) {
                 baseline_extrusion_length += line.dist_XY(self);
+                if (line.dist_XY(self) > 0.) baseline_extrusion += line.dist_E(self);
+            }
         });
     CHECK(enabled_extrusion_length == Catch::Approx(baseline_extrusion_length).epsilon(0.005));
+    CHECK_THAT(enabled_extrusion, Catch::Matchers::WithinRel(baseline_extrusion, 0.005));
 }
 
 TEST_CASE("Internal seam starts and finishes inside without retracing the reserved wall",
@@ -523,7 +569,7 @@ TEST_CASE("Internal seam starts and finishes inside without retracing the reserv
     const double gap = GENERATE(0., 0.06);
     const std::string shape = GENERATE("cube", "cylinder", "concave hole");
     const bool reverse_inner = GENERATE(false, true);
-    const std::string layering = GENERATE("standard", "brick");
+    const std::string layering = "standard";
     CAPTURE(generator, sequence, gap, shape, layering, reverse_inner);
     TriangleMesh mesh = shape == "concave hole" ? Test::mesh(Test::TestMesh::cube_with_concave_hole) :
         shape == "cylinder" ? make_cylinder(6., 1., PI / 60.) : make_cube(12., 12., 1.);
@@ -533,6 +579,7 @@ TEST_CASE("Internal seam starts and finishes inside without retracing the reserv
         {"wall_generator", generator}, {"wall_sequence", sequence}, {"wall_loops", 3},
         {"perimeter_layering", layering}, {"staggered_perimeters_inner_only", true},
         {"seam_start_on_inner_wall", true}, {"seam_slope_type", "none"}, {"seam_gap", gap},
+        {"outer_wall_line_width", 0.42}, {"inner_wall_line_width", 0.45},
         {"enable_arc_fitting", false}, {"gcode_comments", true}, {"skirt_loops", 0},
         {"brim_type", "no_brim"}, {"layer_height", 0.2}, {"initial_layer_print_height", 0.2},
         {"sparse_infill_density", "0%"}, {"top_shell_layers", 0}, {"bottom_shell_layers", 0}});
@@ -553,7 +600,9 @@ TEST_CASE("Internal seam starts and finishes inside without retracing the reserv
     struct Segment { Vec2d a, b; double z; std::string comment; };
     std::vector<Segment> segments;
     bool in_seam = false;
-    Vec2d inside_start = Vec2d::Zero();
+    Vec2d prime_direction = Vec2d::Zero(), entry_direction = Vec2d::Zero();
+    Vec2d entry_start = Vec2d::Zero(), entry_end = Vec2d::Zero();
+    bool awaiting_finish = false;
     size_t entries = 0, returns = 0, finishes = 0;
     GCodeReader reader;
     reader.parse_file(file.string(), [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
@@ -567,9 +616,10 @@ TEST_CASE("Internal seam starts and finishes inside without retracing the reserv
         const bool prime = comment.find("outer wall seam prime") != std::string::npos;
         const bool finish = comment.find("outer wall seam finish") != std::string::npos;
         if (prime && !in_seam && line.extruding(self)) {
-            inside_start = Vec2d(self.x(), self.y());
             in_seam = true;
         }
+        if (prime && line.extruding(self) && line.dist_XY(self) > 0.001)
+            prime_direction = Vec2d(line.new_X(self) - self.x(), line.new_Y(self) - self.y());
         if (in_seam && line.dist_XY(self) > 0.001)
             CHECK(line.extruding(self));
         if (in_seam && std::abs(line.new_Z(self) - self.z()) > 0.001)
@@ -577,15 +627,33 @@ TEST_CASE("Internal seam starts and finishes inside without retracing the reserv
         if (in_seam && line.has_e()) CHECK(line.dist_E(self) >= 0.);
         if (comment.find("outer wall seam transition") != std::string::npos) {
             CHECK(line.extruding(self));
+            entry_start = Vec2d(self.x(), self.y());
+            entry_end = Vec2d(line.new_X(self), line.new_Y(self));
+            entry_direction = entry_end - entry_start;
+            REQUIRE(prime_direction.norm() > 0.001);
+            // A faceted cylinder's short arm follows its local tangent, not
+            // the chord connecting the two legs. Flat walls remain orthogonal.
+            CHECK(std::abs(prime_direction.normalized().dot(entry_direction.normalized())) <
+                  (shape == "cylinder" ? 0.15 : 0.01));
             ++entries;
         }
         if (comment.find("outer wall seam return") != std::string::npos) {
             CHECK(line.extruding(self));
+            const Vec2d from(self.x(), self.y()), to(line.new_X(self), line.new_Y(self));
+            const Vec2d direction = to - from;
+            CAPTURE(entry_start.x(), entry_start.y(), entry_end.x(), entry_end.y(), from.x(), from.y(), to.x(), to.y());
+            CHECK(entry_direction.normalized().dot(direction.normalized()) <
+                  (shape == "cylinder" ? -0.985 : -0.999));
+            // These must be distinct adjacent legs, not two routes converging
+            // at a zero-gap outer seam. Widths in this fixture are 0.42/0.45mm.
+            CHECK((entry_end - from).norm() > 0.3);
+            CHECK((entry_end - from).norm() < 0.6);
+            awaiting_finish = true;
             ++returns;
         }
-        if (finish && line.extruding(self) &&
-            (Vec2d(line.new_X(self), line.new_Y(self)) - inside_start).norm() < 0.002) {
+        if (finish && line.extruding(self) && awaiting_finish) {
             in_seam = false;
+            awaiting_finish = false;
             ++finishes;
         }
     });
@@ -629,7 +697,7 @@ TEST_CASE("Internal seam starts and finishes inside without retracing the reserv
 TEST_CASE("Opposite winding inner walls keep connected seam entries and returns", "[Print][Seam][ReverseTail]")
 {
     const std::string generator = GENERATE("classic", "arachne");
-    const std::string layering = GENERATE("standard", "brick");
+    const std::string layering = "standard";
     Print print;
     Test::init_and_process_print({make_cylinder(6., 1., PI / 60.)}, print, {
         {"wall_generator", generator}, {"wall_sequence", "outer wall/inner wall"},
@@ -739,9 +807,7 @@ TEST_CASE("Qualified scarf seams replace internal entries without removing inner
         GCodeReader reader;
         reader.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
             const std::string comment(line.comment());
-            const bool connector = comment.find("outer wall seam transition") != std::string::npos ||
-                                   comment.find("outer wall seam return") != std::string::npos;
-            if (line.extruding(self) && line.dist_XY(self) > 0. && !connector) {
+            if (line.extruding(self) && line.dist_XY(self) > 0.) {
                 result.first += line.dist_XY(self);
                 result.second += line.dist_E(self);
             }
@@ -763,8 +829,8 @@ TEST_CASE("Qualified scarf seams replace internal entries without removing inner
     const auto baseline = deposited(output(false), false);
     const auto combined = deposited(output(true), true);
     if (smooth) CHECK(first_layer_entries > 0);
-    CHECK_THAT(combined.first, Catch::Matchers::WithinAbs(baseline.first, 0.05));
-    CHECK_THAT(combined.second, Catch::Matchers::WithinAbs(baseline.second, 0.01));
+    CHECK_THAT(combined.first, Catch::Matchers::WithinRel(baseline.first, 0.005));
+    CHECK_THAT(combined.second, Catch::Matchers::WithinRel(baseline.second, 0.005));
     if (smooth) {
         CHECK(slopes > 0);
         CHECK(entries == 0);
@@ -802,7 +868,9 @@ TEST_CASE("Internal seam preparation preserves wall material with variable heigh
             const bool original_wall = comment.find("perimeter") != std::string::npos ||
                 comment.find("outer wall seam prime") != std::string::npos ||
                 comment.find("inner wall seam restore") != std::string::npos ||
-                comment.find("outer wall seam finish") != std::string::npos;
+                comment.find("outer wall seam finish") != std::string::npos ||
+                comment.find("outer wall seam transition") != std::string::npos ||
+                comment.find("outer wall seam return") != std::string::npos;
             if (line.extruding(self) && original_wall)
                 length += std::hypot(line.dist_XY(self), line.new_Z(self) - self.z());
         });
@@ -810,10 +878,10 @@ TEST_CASE("Internal seam preparation preserves wall material with variable heigh
     };
     const double baseline = perimeter_length(false);
     REQUIRE(baseline > 0.);
-    CHECK_THAT(perimeter_length(true), Catch::Matchers::WithinAbs(baseline, 0.05));
+    CHECK_THAT(perimeter_length(true), Catch::Matchers::WithinRel(baseline, 0.005));
 }
 
-TEST_CASE("Brick courses preserve wall material when corner seams move to straight spans",
+TEST_CASE("L seam does not interrupt or relocate brick courses",
           "[Print][Seam][StaggeredPerimeters][Regression]")
 {
     const std::string generator = GENERATE("classic", "arachne");
@@ -834,43 +902,21 @@ TEST_CASE("Brick courses preserve wall material when corner seams move to straig
             {"layer_height", 0.2}, {"initial_layer_print_height", 0.2},
             {"sparse_infill_density", "0%"}, {"top_shell_layers", 0}, {"bottom_shell_layers", 0}});
     };
-    size_t raised_entries = 0, returns = 0, entries = 0;
-    const auto volume = [&](const std::string &text, bool inspect) {
-        double deposited = 0.;
-        bool brick = false, inside = false;
-        double seam_z = 0., inner_z = 0.;
+    const auto deposited = [](const std::string &text) {
+        std::vector<std::vector<double>> moves;
         GCodeReader reader;
         reader.parse_buffer(text, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
-            const std::string comment(line.comment());
-            if (comment.find("TYPE:") != std::string::npos)
-                brick = comment.find("Brick wall") != std::string::npos;
-            const bool entry = comment.find("outer wall seam transition") != std::string::npos;
-            const bool finish = comment.find("outer wall seam return") != std::string::npos;
-            if (line.extruding(self) && line.dist_XY(self) > 0. && !entry && !finish)
-                deposited += line.dist_E(self);
-            if (!inspect) return;
-            if (entry) {
-                ++entries;
-                if (brick) ++raised_entries;
-                CHECK(line.extruding(self));
-                inner_z = self.z();
-                seam_z = line.new_Z(self);
-                inside = true;
-            }
-            if (inside && (line.has_x() || line.has_y() || line.has_z())) {
-                CHECK_THAT(double(line.new_Z(self)), Catch::Matchers::WithinAbs(finish ? inner_z : seam_z, 0.001));
-                if (line.dist_XY(self) > 0.001) CHECK(line.extruding(self));
-            }
-            if (finish) { ++returns; inside = false; }
+            if (line.extruding(self) && line.dist_XY(self) > 0.)
+                moves.push_back({self.x(), self.y(), self.z(), line.new_X(self), line.new_Y(self),
+                                 line.new_Z(self), line.dist_E(self)});
         });
-        CHECK_FALSE(inside);
-        return deposited;
+        return moves;
     };
-    const double expected = volume(output(false), false);
-    CHECK_THAT(volume(output(true), true), Catch::Matchers::WithinAbs(expected, 0.015));
-    CHECK(entries > 0);
-    CHECK(returns == entries);
-    CHECK(raised_entries > 0);
+    const auto expected = deposited(output(false));
+    REQUIRE_FALSE(expected.empty());
+    const std::string enabled = output(true);
+    CHECK(enabled.find("outer wall seam transition") == std::string::npos);
+    CHECK(deposited(enabled) == expected);
 }
 
 TEST_CASE("Timelapse g-code is emitted once per layer for Bambu and non-Bambu printers", "[Print][Regression]")

@@ -35,6 +35,7 @@
 #include "libslic3r/Machine.hpp"
 #include "libslic3r/MachineTopology.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/Support/SupportFin.hpp"
 #include "libslic3r/LocalesUtils.hpp"
 #include <cstdlib>
 #include <limits>
@@ -97,6 +98,7 @@
 #include "2DBed.hpp"
 #include "3DBed.hpp"
 #include "PartPlate.hpp"
+#include "libslic3r/BedSurface.hpp"
 #include "Camera.hpp"
 #include "GUI_Colors.hpp"
 #include "GUI_ObjectList.hpp"
@@ -304,10 +306,11 @@ void PartPlate::set_bed_type(BedType bed_type)
         if (proj_cfg.has(bed_type_key))
             new_real_bed_type = proj_cfg.opt_enum<BedType>(bed_type_key);
     }
-    if (old_real_bed_type != new_real_bed_type) {
+    if (old_real_bed_type != new_real_bed_type || m_config.has(bed_surface_key)) {
         update_slice_result_valid_state(false);
     }
 
+    m_config.erase(bed_surface_key);
     if (bed_type == BedType::btDefault)
         m_config.erase(bed_type_key);
     else
@@ -316,7 +319,7 @@ void PartPlate::set_bed_type(BedType bed_type)
 
 void PartPlate::reset_bed_type()
 {
-    m_config.erase("curr_bed_type");
+    set_bed_type(btDefault);
 }
 
 void PartPlate::reset_skirt_start_angle()
@@ -3013,7 +3016,7 @@ int PartPlate::picking_id_component(int idx) const
     return this->m_plate_index * GRABBER_COUNT + idx;
 }
 
-static int filament_slot_count(const DynamicPrintConfig& config)
+static int filament_slot_count(const DynamicConfig& config)
 {
     const auto* colours = config.option<ConfigOptionStrings>("filament_colour");
     return colours != nullptr ? int(colours->values.size()) : std::numeric_limits<int>::max();
@@ -3030,6 +3033,40 @@ static int print_wide_filament(const DynamicPrintConfig& config, const char* key
     const ConfigOption* opt = config.option(key);
     const int filament_id = opt != nullptr ? opt->getInt() : 0;
     return filament_id <= filament_count ? filament_id : past_last_slot;
+}
+
+// Painted fins can be the only supports, even with Enable support off.
+// Keep the same material inventory for arrangement, tool mapping and CLI.
+static void append_support_filaments(const ModelObject &object, const DynamicPrintConfig &process, const DynamicConfig &project,
+                                     int count, int stale, std::vector<int> &filaments)
+{
+    const auto option = [&](const char *key) {
+        const ConfigOption *opt = object.config.option(key);
+        return opt ? opt : process.option(key);
+    };
+    const auto enabled = [&](const char *key) { const auto *opt = option(key); return opt && opt->getBool(); };
+    const auto number = [&](const char *key) { const auto *opt = option(key); return opt ? opt->getInt() : 0; };
+    const bool fin_only = number("support_type") == stFinAuto;
+    const bool fins = (fin_only ? enabled("enable_support") : enabled("support_stabilizing_fins")) || has_painted_support_fins(object);
+    const bool ordinary = (!fin_only && (enabled("enable_support") || number("enforce_support_layers") > 0)) || number("raft_layers") > 0;
+    if (!fins && !ordinary) return;
+    const auto slot = [&](const char *key) {
+        if (const auto *opt = object.config.option(key); opt && opt->getInt() >= 0)
+            return printed_filament(opt->getInt(), count);
+        const int id = print_wide_filament(process, key, count, stale);
+        if (id != -1) return id;
+        const auto &keys = project_filament_role_keys();
+        const auto idx = size_t(std::find(keys.begin(), keys.end(), key) - keys.begin());
+        const auto *slots = project.option<ConfigOptionInts>("project_filament_bindings");
+        const int selected = slots && idx < slots->values.size() ? slots->values[idx] : 0;
+        return selected > 0 && selected <= count ? selected : printed_filament(project_default_filament(*object.get_model()), count);
+    };
+    const int fin = fins ? slot("support_fin_filament") : 0;
+    if (fin > 0) filaments.push_back(fin);
+    if (ordinary || fin == 0)
+        if (const int id = slot("support_filament"); id > 0) filaments.push_back(id);
+    if (ordinary)
+        if (const int id = slot("support_interface_filament"); id > 0) filaments.push_back(id);
 }
 
 static void append_filament_setting(const ModelConfig& config, const char* key, int filament_count, std::vector<int>& filaments)
@@ -3091,8 +3128,6 @@ std::vector<int> PartPlate::get_extruders(bool conside_custom_gcode, const Dynam
 	// id at the last slot, while the slicer prints either with filament 1.
 	const int stale_feature_extr = reset_print_wide_ids ? 0 : 1;
 	const int stale_support_extr = reset_print_wide_ids ? filament_count : 1;
-	int glb_support_intf_extr = print_wide_filament(glb_config, "support_interface_filament", filament_count, stale_support_extr);
-	int glb_support_extr = print_wide_filament(glb_config, "support_filament", filament_count, stale_support_extr);
 	int glb_outer_wall_extr = print_wide_filament(glb_config, "outer_wall_filament_id", filament_count, stale_feature_extr);
 	int glb_inner_wall_extr = print_wide_filament(glb_config, "inner_wall_filament_id", filament_count, stale_feature_extr);
 	if (glb_outer_wall_extr == 0) glb_outer_wall_extr = glb_inner_wall_extr;
@@ -3104,8 +3139,6 @@ std::vector<int> PartPlate::get_extruders(bool conside_custom_gcode, const Dynam
 	// PresetBundle::full_config() and the slicer both reset a print-wide brim filament id past the last slot to the default.
 	const int glb_brim_extr = print_wide_filament(glb_config, "brim_filament_id", filament_count, 0);
 	const bool glb_brim = glb_config.option("brim_type")->getInt() != int(BrimType::btNoBrim);
-	bool glb_support = glb_config.opt_bool("enable_support");
-    glb_support |= glb_config.opt_int("raft_layers") > 0;
 
 	for (int obj_idx = 0; obj_idx < m_model->objects.size(); obj_idx++) {
 		// Any instance on the plate counts, as PrintApply does: after an arrange, instance 0
@@ -3116,37 +3149,7 @@ std::vector<int> PartPlate::get_extruders(bool conside_custom_gcode, const Dynam
 		ModelObject* mo = m_model->objects[obj_idx];
 		append_volume_and_layer_range_filaments(*mo, filament_count, plate_extruders);
 
-		bool obj_support = false;
-		const ConfigOption* obj_support_opt = mo->config.option("enable_support");
-        const ConfigOption *obj_raft_opt    = mo->config.option("raft_layers");
-		if (obj_support_opt != nullptr || obj_raft_opt != nullptr) {
-            if (obj_support_opt != nullptr)
-				obj_support = obj_support_opt->getBool();
-            if (obj_raft_opt != nullptr)
-				obj_support |= obj_raft_opt->getInt() > 0;
-        }
-		else
-			obj_support = glb_support;
-
-        if (obj_support) {
-            int                 obj_support_intf_extr = 0;
-            const ConfigOption* support_intf_extr_opt = mo->config.option("support_interface_filament");
-            if (support_intf_extr_opt != nullptr)
-                obj_support_intf_extr = support_intf_extr_opt->getInt();
-            if (obj_support_intf_extr != 0)
-                plate_extruders.push_back(printed_filament(obj_support_intf_extr, filament_count));
-            else if (glb_support_intf_extr != 0)
-                plate_extruders.push_back(glb_support_intf_extr);
-
-            int                 obj_support_extr = 0;
-            const ConfigOption* support_extr_opt = mo->config.option("support_filament");
-            if (support_extr_opt != nullptr)
-                obj_support_extr = support_extr_opt->getInt();
-            if (obj_support_extr != 0)
-                plate_extruders.push_back(printed_filament(obj_support_extr, filament_count));
-            else if (glb_support_extr != 0)
-                plate_extruders.push_back(glb_support_extr);
-        }
+        append_support_filaments(*mo, glb_config, project_config, filament_count, stale_support_extr, plate_extruders);
 
 		int obj_outer_wall_extr = 0;
 		if (const ConfigOption* wall_opt = mo->config.option("outer_wall_filament_id"); wall_opt != nullptr)
@@ -3257,8 +3260,6 @@ std::vector<int> PartPlate::get_extruders_under_cli(bool conside_custom_gcode, D
 
     // if 3mf file
     // The slicer prints a print-wide support or feature filament id past the last slot with filament 1.
-    int glb_support_intf_extr = print_wide_filament(full_config, "support_interface_filament", filament_count, 1);
-    int glb_support_extr = print_wide_filament(full_config, "support_filament", filament_count, 1);
 	int glb_outer_wall_extr = print_wide_filament(full_config, "outer_wall_filament_id", filament_count, 1);
 	int glb_inner_wall_extr = print_wide_filament(full_config, "inner_wall_filament_id", filament_count, 1);
 	if (glb_outer_wall_extr == 0) glb_outer_wall_extr = glb_inner_wall_extr;
@@ -3271,8 +3272,6 @@ std::vector<int> PartPlate::get_extruders_under_cli(bool conside_custom_gcode, D
 	const int glb_brim_extr = print_wide_filament(full_config, "brim_filament_id", filament_count, 0);
 	const bool glb_brim = full_config.option("brim_type")->getInt() != int(BrimType::btNoBrim);
 
-    bool glb_support = full_config.opt_bool("enable_support");
-    glb_support |= full_config.opt_int("raft_layers") > 0;
 
     for (std::set<std::pair<int, int>>::iterator it = obj_to_instance_set.begin(); it != obj_to_instance_set.end(); ++it)
     {
@@ -3289,37 +3288,7 @@ std::vector<int> PartPlate::get_extruders_under_cli(bool conside_custom_gcode, D
 
             append_volume_and_layer_range_filaments(*object, filament_count, plate_extruders);
 
-            bool obj_support = false;
-            const ConfigOption* obj_support_opt = object->config.option("enable_support");
-            const ConfigOption *obj_raft_opt    = object->config.option("raft_layers");
-            if (obj_support_opt != nullptr || obj_raft_opt != nullptr) {
-                if (obj_support_opt != nullptr)
-                    obj_support = obj_support_opt->getBool();
-                if (obj_raft_opt != nullptr)
-                    obj_support |= obj_raft_opt->getInt() > 0;
-            }
-            else
-                obj_support = glb_support;
-
-            if (obj_support) {
-                int obj_support_intf_extr = 0;
-                const ConfigOption* support_intf_extr_opt = object->config.option("support_interface_filament");
-                if (support_intf_extr_opt != nullptr)
-                    obj_support_intf_extr = support_intf_extr_opt->getInt();
-                if (obj_support_intf_extr != 0)
-                    plate_extruders.push_back(printed_filament(obj_support_intf_extr, filament_count));
-                else if (glb_support_intf_extr != 0)
-                    plate_extruders.push_back(glb_support_intf_extr);
-
-                int obj_support_extr = 0;
-                const ConfigOption* support_extr_opt = object->config.option("support_filament");
-                if (support_extr_opt != nullptr)
-                    obj_support_extr = support_extr_opt->getInt();
-                if (obj_support_extr != 0)
-                    plate_extruders.push_back(printed_filament(obj_support_extr, filament_count));
-                else if (glb_support_extr != 0)
-                    plate_extruders.push_back(glb_support_extr);
-            }
+            append_support_filaments(*object, full_config, full_config, filament_count, 1, plate_extruders);
 
 			int obj_outer_wall_extr = 0;
 			if (const ConfigOption* wall_opt = object->config.option("outer_wall_filament_id"); wall_opt != nullptr)
@@ -3581,10 +3550,6 @@ std::map<int, size_t> PartPlate::get_object_filament_extruders(
         const ConfigOption *option = effective_option(key);
         return option != nullptr ? option->getFloat() : 0.0;
     };
-    const auto effective_bool = [&effective_option](const char *key) {
-        const ConfigOption *option = effective_option(key);
-        return option != nullptr && option->getBool();
-    };
 
     const bool has_brim = effective_int("brim_type") != int(BrimType::btNoBrim) && effective_float("brim_width") > 0.0;
     const int wall_loops = effective_int("wall_loops");
@@ -3630,15 +3595,9 @@ std::map<int, size_t> PartPlate::get_object_filament_extruders(
     if (has_brim && effective_int("brim_filament_id") > 0)
         filament_ids.emplace(effective_int("brim_filament_id"));
 
-    const bool has_support = effective_bool("enable_support") || effective_int("raft_layers") > 0;
-    if (has_support) {
-        const int support_filament = effective_int("support_filament");
-        const int interface_filament = effective_int("support_interface_filament");
-        if (support_filament > 0)
-            filament_ids.emplace(support_filament);
-        if (interface_filament > 0)
-            filament_ids.emplace(interface_filament);
-    }
+    std::vector<int> supports;
+    append_support_filaments(object, process_config, wxGetApp().preset_bundle->project_config, filament_slot_count(g_config), 1, supports);
+    filament_ids.insert(supports.begin(), supports.end());
 
     // A mixed filament prints with its component filaments.
     std::vector<int> physical_filament_ids =

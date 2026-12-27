@@ -1,5 +1,8 @@
+#include "AABBTreeLines.hpp"
 #include "Exception.hpp"
 #include "ClipperUtils.hpp"
+#include "BoundingBox.hpp"
+#include "NonplanarSelfClearance.hpp"
 #include "NonplanarTopSlice.hpp"
 #include "NonplanarGantryGeometry.hpp"
 #include "SequentialGantryGeometry.hpp"
@@ -9,18 +12,24 @@
 #include "Layer.hpp"
 #include "Line.hpp"
 #include "Point.hpp"
+#include "Polygon.hpp"
 #include "Print.hpp"
 #include "PrintBase.hpp"
 #include "Utils.hpp"
 #include "SLA/IndexedMesh.hpp"
 #include "libslic3r.h"
 #include <Eigen/Core>
+#include <tbb/parallel_for.h>
+#include <atomic>
+#include <mutex>
+#include <optional>
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <initializer_list>
 #include <math.h>
 #include <string>
+#include <typeinfo>
 #include <utility>
 #include <algorithm>
 #include <map>
@@ -37,17 +46,60 @@ namespace {
 // shell footprint. Variable-width walls cannot grow it without bound.
 class ContourFootprintGuard {
 public:
-    explicit ContourFootprintGuard(const ExPolygons *footprint) : m_footprint(footprint) {}
+    ContourFootprintGuard(const ExPolygons *footprint, const AABBTreeLines::LinesDistancer<Line> *edges)
+        : m_footprint(footprint), m_edges(edges)
+    {
+        if (footprint)
+            for (const ExPolygon &part : *footprint)
+                m_bounds.push_back(get_extents(part.contour));
+    }
 
     bool intersects(const ExtrusionPath &path)
     {
         if (m_footprint == nullptr || m_footprint->empty()) return false;
+
+        const Polyline line = path.polyline.to_polyline();
+        if (std::isfinite(path.width) && path.width > 0. && line.points.size() >= 2) {
+            BoundingBox box = get_extents<true>(line.points);
+            // A miter can extend farther than the offset. Include a rounding
+            // margin and run the original polygon test at every possible hit.
+            box.offset(scaled<coord_t>((DefaultMiterLimit + 1.) * path.width + EPSILON));
+            if (std::none_of(m_bounds.begin(), m_bounds.end(), [&](const BoundingBox &b) { return b.overlap(box); }))
+                return false;
+            // The 3D clearance test comes later. Here we protect XY
+            // ownership. A point inside a shell alone disqualifies
+            // the path. Conversely, the entire path fits inside a disk around
+            // that point: a shell farther away than the disk plus the maximum
+            // miter reach cannot affect the clip. Keep every borderline case
+            // for the original exact offset, including paths inside holes.
+            const Point &mid = line.points[line.points.size() / 2];
+            // Variable-width walls can have a unique width on every short piece.
+            // The miter offset contains the width-radius disk around each edge,
+            // even at a clipped miter. Keep borderline cases for exact clipping.
+            const double edge_distance = m_edges ? m_edges->distance_from_lines<false>(mid) : 0.;
+            if (m_edges && edge_distance < scaled<double>(path.width - EPSILON)) return true;
+            double span_sq = 0.;
+            for (const Point &pt : line.points)
+                span_sq = std::max(span_sq, (pt - mid).cast<double>().squaredNorm());
+            const double reach = std::sqrt(span_sq) + scaled<double>((DefaultMiterLimit + 1.) * path.width + EPSILON);
+            bool near = false;
+            for (size_t i = 0; i < m_bounds.size(); ++i) {
+                if (!m_bounds[i].overlap(box)) continue;
+                const ExPolygon &part = (*m_footprint)[i];
+                if (part.contains(mid)) return true;
+                if (m_edges ? edge_distance <= reach :
+                    !part.holes.empty() || (part.point_projection(mid) - mid).cast<double>().squaredNorm() <= reach * reach)
+                    near = true;
+            }
+            if (!near) return false;
+        }
         if (std::isfinite(path.width))
             for (const auto &entry : m_buffers)
                 if (entry.first == path.width)
-                    return !intersection_pl(Polylines{path.polyline.to_polyline()}, entry.second).empty();
+                    return !intersection_pl(Polylines{line}, entry.second).empty();
         ExPolygons buffered = offset_ex(*m_footprint, float(scale_(path.width)));
-        const bool intersects = !intersection_pl(Polylines{path.polyline.to_polyline()}, buffered).empty();
+        const bool intersects = !intersection_pl(Polylines{line}, buffered).empty();
+
         // Preserve the uncached predicate for nonfinite widths or a full
         // cache; neither case may accidentally reuse another width's guard.
         if (std::isfinite(path.width) && m_buffers.size() < 8)
@@ -57,12 +109,11 @@ public:
 
 private:
     const ExPolygons *m_footprint;
+    const AABBTreeLines::LinesDistancer<Line> *m_edges;
+    std::vector<BoundingBox> m_bounds;
     std::vector<std::pair<float, ExPolygons>> m_buffers;
 };
-}
-
-static void contour_extrusion_entity(LayerRegion *region, const sla::IndexedMesh &mesh, ExtrusionEntity *extr,
-                                     ContourFootprintGuard &footprint_guard);
+} // namespace
 
 static double follow_slope_down(double angle_rad, double dist)
 {
@@ -92,8 +143,6 @@ static bool contour_extrusion_path(LayerRegion *region, const sla::IndexedMesh &
     if (path.role() != erTopSolidInfill && path.role() != erIroning && path.role() != erExternalPerimeter && path.role() != erPerimeter) {
 		return false;
 	}
-    if (footprint_guard.intersects(path)) return false;
-	
 	Layer *layer = region->layer();
 	coordf_t mesh_slice_z = layer->slice_z + mesh.ground_level();
 	coordf_t min_z = region->region().config().zaa_min_z;
@@ -218,7 +267,9 @@ static bool contour_extrusion_path(LayerRegion *region, const sla::IndexedMesh &
         }
     }
 
-    if (!was_contoured) {
+    // No contour, no ownership change. Test the unchanged source path
+    // before committing any candidate XYZ points to the layer.
+    if (!was_contoured || footprint_guard.intersects(path)) {
 		return false;
 	}
 
@@ -233,106 +284,34 @@ static bool contour_extrusion_path(LayerRegion *region, const sla::IndexedMesh &
 	return true;
 }
 
-static void contour_extrusion_multipath(LayerRegion *region, const sla::IndexedMesh &mesh, ExtrusionMultiPath &multipath,
-                                      ContourFootprintGuard &footprint_guard)
+static void collect_contour_paths(ExtrusionEntity &entity, std::vector<ExtrusionPath *> &paths, bool fitting = false)
 {
-	for (ExtrusionPath &path : multipath.paths) {
-		contour_extrusion_path(region, mesh, path, footprint_guard);
-	}
-}
-
-static void contour_extrusion_loop(LayerRegion *region, const sla::IndexedMesh &mesh, ExtrusionLoop &loop,
-                                 ContourFootprintGuard &footprint_guard)
-{
-	for (ExtrusionPath &path : loop.paths) {
-		contour_extrusion_path(region, mesh, path, footprint_guard);
-	}
-}
-
-static void contour_extrusion_entitiy_collection(LayerRegion *region, const sla::IndexedMesh &mesh, ExtrusionEntityCollection &collection,
-                                               ContourFootprintGuard &footprint_guard)
-{
-	for (ExtrusionEntity *entity : collection.entities) {
-		contour_extrusion_entity(region, mesh, entity, footprint_guard);
-	}
-}
-
-static void contour_extrusion_entity(LayerRegion *region, const sla::IndexedMesh &mesh, ExtrusionEntity *extr,
-                                    ContourFootprintGuard &footprint_guard)
-{
-	const ExtrusionPathSloped *sloped = dynamic_cast<const ExtrusionPathSloped*>(extr);
-	if (sloped != nullptr) {
-		throw RuntimeError("ExtrusionPathSloped not implemented");
-		return;
-	}
-
-	ExtrusionMultiPath *multipath = dynamic_cast<ExtrusionMultiPath*>(extr);
-	if (multipath != nullptr) {
-		contour_extrusion_multipath(region, mesh, *multipath, footprint_guard);
-		return;
-	}
-
-	ExtrusionPath *path = dynamic_cast<ExtrusionPath*>(extr);
-	if (path != nullptr) {
-		contour_extrusion_path(region, mesh, *path, footprint_guard);
-		return;
-	}
-
-	ExtrusionLoop *loop = dynamic_cast<ExtrusionLoop*>(extr);
-	if (loop != nullptr) {
-		contour_extrusion_loop(region, mesh, *loop, footprint_guard);
-		return;
-	}
-
-	const ExtrusionLoopSloped *loop_sloped = dynamic_cast<const ExtrusionLoopSloped*>(extr);
-	if (loop_sloped != nullptr) {
-		throw RuntimeError("ExtrusionLoopSloped not implemented");
-		return;
-	}
-
-	ExtrusionEntityCollection *collection = dynamic_cast<ExtrusionEntityCollection*>(extr);
-	if (collection != nullptr) {
-		contour_extrusion_entitiy_collection(region, mesh, *collection, footprint_guard);
-		return;
-	}
-
-	throw RuntimeError("ContourZ: ExtrusionEntity type not implemented: " + std::string(typeid(*extr).name()));
-	return;
-}
-
-static void handle_extrusion_collection(LayerRegion *region, const sla::IndexedMesh &mesh, ExtrusionEntityCollection &collection,
-                                       std::initializer_list<ExtrusionRole> roles, ContourFootprintGuard &footprint_guard) {
-    for (ExtrusionEntity* extr : collection.entities) {
-        if (!contains(roles, extr->role())) {
-			continue;
-		}
-
-		contour_extrusion_entity(region, mesh, extr, footprint_guard);
-    }
-}
-
-static void collect_contour_paths(ExtrusionEntity &entity, std::vector<ExtrusionPath *> &paths)
-{
+    if (fitting && dynamic_cast<const ExtrusionPathSloped *>(&entity))
+        throw RuntimeError("ExtrusionPathSloped not implemented");
     if (auto *path = dynamic_cast<ExtrusionPath *>(&entity)) paths.push_back(path);
     else if (auto *loop = dynamic_cast<ExtrusionLoop *>(&entity))
         for (auto &path : loop->paths) paths.push_back(&path);
     else if (auto *multi = dynamic_cast<ExtrusionMultiPath *>(&entity))
         for (auto &path : multi->paths) paths.push_back(&path);
     else if (auto *collection = dynamic_cast<ExtrusionEntityCollection *>(&entity))
-        for (auto *child : collection->entities) collect_contour_paths(*child, paths);
+        for (auto *child : collection->entities) collect_contour_paths(*child, paths, fitting);
+    else if (fitting)
+        throw RuntimeError("ContourZ: ExtrusionEntity type not implemented: " + std::string(typeid(entity).name()));
 }
 
 // Called only from the sequential curved-object contouring pass. The ordinary
 // layer is a transaction: a raised contour must not strand a later native
 // wall below it, nor may a depressed contour intersect an earlier bead.
 static bool contour_layer_clear(const Layer &layer, const std::vector<ExtrusionPath *> &paths,
-                                const std::vector<ExtrusionPath> &original)
+                                const std::vector<ExtrusionPath> &original, const Layer::ContourProgress &progress)
 {
     const auto check_cancel = [&layer] {
         if (layer.object()->print()->canceled()) throw CanceledException();
     };
     const auto gantry = load_nonplanar_gantry_geometry(layer.object()->print()->config());
     if (gantry.empty()) return false;
+    const NonplanarSelfClearance prepared(gantry);
+    if (prepared.bounds().empty()) return false;
     const auto points_at = [](const ExtrusionPath &path, double nominal_z) {
         std::vector<Vec3d> points;
         for (const Point3 &point : path.polyline.points)
@@ -366,7 +345,11 @@ static bool contour_layer_clear(const Layer &layer, const std::vector<ExtrusionP
     }
     constexpr double cell_size = 5.;
     const auto cell = [](coord_t coordinate) { return int(std::floor(unscale<double>(coordinate) / cell_size)); };
-    std::map<std::pair<int, int>, std::vector<size_t>> grid;
+    struct Cell {
+        std::vector<size_t> all;
+        std::vector<size_t> changed;
+    };
+    std::map<std::pair<int, int>, Cell> grid;
     double top_z = 0.;
     for (size_t i = 0; i < obstacles.size(); ++i) {
         if (i % 256 == 0) check_cancel();
@@ -374,10 +357,20 @@ static bool contour_layer_clear(const Layer &layer, const std::vector<ExtrusionP
         if (obstacle.empty()) continue;
         top_z = std::max(top_z, obstacle.top_z);
         for (int x = cell(obstacle.bbox.min.x()); x <= cell(obstacle.bbox.max.x()); ++x)
-            for (int y = cell(obstacle.bbox.min.y()); y <= cell(obstacle.bbox.max.y()); ++y)
-                grid[{x, y}].push_back(i);
+            for (int y = cell(obstacle.bbox.min.y()); y <= cell(obstacle.bbox.max.y()); ++y) {
+                Cell &bucket = grid[{x, y}];
+                bucket.all.push_back(i);
+                if (changed_obstacles[i]) bucket.changed.push_back(i);
+            }
     }
+    // A native wall only needs checking against new contours. Do not sort
+    // thousands of unrelated wall segments for every move along that wall.
+    // This transaction only needs a yes/no result, not an obstacle index.
+    std::vector<size_t> seen(obstacles.size(), 0);
+    std::vector<const PrintedToolpathObstacle *> candidates;
+    size_t query = 0;
     for (size_t p = 0; p < paths.size(); ++p) {
+        if (progress && p % 32 == 0) progress(Layer::ContourStage::Check, p + 1, paths.size());
         const ExtrusionPath *path = paths[p];
         const bool changed = path->contour_z_generated && !original[p].contour_z_generated;
         check_cancel();
@@ -385,23 +378,23 @@ static bool contour_layer_clear(const Layer &layer, const std::vector<ExtrusionP
         const auto points = points_at(*path, layer.print_z);
         for (size_t i = 1; i < points.size(); ++i) {
             const Vec3d &a = points[i-1], &b = points[i];
-            const double reach = gantry.maximum_xy_reach(std::max(0., top_z - std::min(a.z(), b.z())));
+            const double low = std::min(a.z(), b.z());
+            const double reach = prepared.maximum_xy_reach(std::max(0., top_z - low + EPSILON)) + 4. * SCALING_FACTOR;
             const int x0 = int(std::floor((std::min(a.x(), b.x()) - reach) / cell_size));
             const int x1 = int(std::floor((std::max(a.x(), b.x()) + reach) / cell_size));
             const int y0 = int(std::floor((std::min(a.y(), b.y()) - reach) / cell_size));
             const int y1 = int(std::floor((std::max(a.y(), b.y()) + reach) / cell_size));
-            std::vector<size_t> ids;
+            candidates.clear();
+            ++query;
             for (int x = x0; x <= x1; ++x)
                 for (int y = y0; y <= y1; ++y)
-                    if (const auto it = grid.find({x, y}); it != grid.end())
-                        ids.insert(ids.end(), it->second.begin(), it->second.end());
-            std::sort(ids.begin(), ids.end());
-            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-            std::vector<const PrintedToolpathObstacle *> candidates;
-            // Native brick/shell courses retain their own ordering proof.
-            // Only new contours can introduce a conflict for those paths.
-            for (size_t id : ids)
-                if (changed || changed_obstacles[id]) candidates.push_back(&obstacles[id]);
+                    if (const auto it = grid.find({x, y}); it != grid.end()) {
+                        for (size_t id : changed ? it->second.all : it->second.changed) {
+                            if (seen[id] == query) continue;
+                            seen[id] = query;
+                            if (!obstacles[id].is_below(low)) candidates.push_back(&obstacles[id]);
+                        }
+                    }
             if (check_nonplanar_deposition_clearance(a, b, gantry, candidates, path->height)) return false;
         }
     }
@@ -409,10 +402,19 @@ static bool contour_layer_clear(const Layer &layer, const std::vector<ExtrusionP
 }
 
 void Layer::make_contour_z(const sla::IndexedMesh &mesh,
-                           bool rejected_nonplanar_fallback)
+                           bool rejected_nonplanar_fallback, const ContourProgress &progress)
 {
     const auto footprint = nonplanar_top_footprint(*object());
-    ContourFootprintGuard footprint_guard(footprint.get());
+    struct Job { LayerRegion *region; ExtrusionPath *path; };
+    std::vector<Job> jobs;
+    std::vector<ExtrusionPath *> group;
+    const auto queue = [&](LayerRegion *region, ExtrusionEntityCollection &entities, std::initializer_list<ExtrusionRole> roles) {
+        group.clear();
+        for (ExtrusionEntity *entity : entities.entities)
+            if (contains(roles, entity->role()))
+                collect_contour_paths(*entity, group, true);
+        for (ExtrusionPath *path : group) jobs.push_back({region, path});
+    };
     const bool guarded = footprint && !footprint->empty();
     std::vector<ExtrusionPath *> paths;
     std::vector<ExtrusionPath> original;
@@ -443,14 +445,71 @@ void Layer::make_contour_z(const sla::IndexedMesh &mesh,
              (hybrid || nonplanar_perimeters_enabled(config))))
             continue;
 
-        handle_extrusion_collection(region, mesh, region->fills, {erTopSolidInfill, erIroning, erPerimeter, erExternalPerimeter, erMixed}, footprint_guard);
-        handle_extrusion_collection(region, mesh, region->perimeters, {erPerimeter, erExternalPerimeter, erMixed}, footprint_guard);
+        queue(region, region->fills, {erTopSolidInfill, erIroning, erPerimeter, erExternalPerimeter, erMixed});
+        queue(region, region->perimeters, {erPerimeter, erExternalPerimeter, erMixed});
     }
+
+    // The outer pass processes guarded layers in order. Fit independent
+    // centerlines within this layer concurrently, then validate and commit
+    // them together in their original order. Each worker has a bounded cache.
+    constexpr size_t batch = 32;
+    const size_t workers = guarded ? std::clamp<size_t>((jobs.size() + 255) / 256, 1, 4) : 1;
+    std::optional<AABBTreeLines::LinesDistancer<Line>> edges;
+    if (guarded && jobs.size() >= 128)
+        edges.emplace(to_lines(*footprint));
+    std::atomic<size_t> next{0};
+    size_t completed = 0;
+    std::mutex progress_mutex;
+    const auto fit = [&](size_t) {
+        ContourFootprintGuard guard(footprint.get(), edges ? &*edges : nullptr);
+        for (;;) {
+            const size_t first = next.fetch_add(batch, std::memory_order_relaxed);
+            if (first >= jobs.size()) break;
+            if (object()->print()->canceled()) throw CanceledException();
+            const size_t end = std::min(first + batch, jobs.size());
+            for (size_t i = first; i < end; ++i)
+                contour_extrusion_path(jobs[i].region, mesh, *jobs[i].path, guard);
+            if (progress) {
+                std::lock_guard<std::mutex> lock(progress_mutex);
+                completed += end - first;
+                progress(ContourStage::Fit, completed, jobs.size());
+            }
+        }
+    };
+    if (workers == 1) fit(0);
+    else tbb::parallel_for(size_t(0), workers, fit);
     if (guarded) {
         bool changed = false;
         for (size_t i = 0; i < paths.size(); ++i)
             changed |= paths[i]->contour_z_generated && !original[i].contour_z_generated;
-        keep_contours = !changed || contour_layer_clear(*this, paths, original);
+        keep_contours = !changed || contour_layer_clear(*this, paths, original, progress);
+        if (!keep_contours) {
+            // Restore walls as a unit so loops and brick returns keep their native
+            // joints. An unrelated wall conflict need not flatten the top skin.
+            bool have_skin = false;
+            for (size_t i = 0; i < paths.size(); ++i) {
+                if (!paths[i]->contour_z_generated || original[i].contour_z_generated) continue;
+                if (paths[i]->role() == erTopSolidInfill) have_skin = true;
+                else *paths[i] = original[i];
+            }
+            // Never reintroduce a raised obstacle beside a native wall. Keep
+            // only the downward part of the projection and reduce adjacent
+            // lines together. Verify the entire layer after each adjustment.
+            for (int attempt = 0; have_skin && !keep_contours && attempt < 3; ++attempt) {
+                have_skin = false;
+                for (size_t i = 0; i < paths.size(); ++i) {
+                    if (!paths[i]->contour_z_generated || original[i].contour_z_generated) continue;
+                    bool lowered = false;
+                    for (Point3 &point : paths[i]->polyline.points) {
+                        point.z() = std::min<coord_t>(0, point.z() / 2);
+                        lowered |= point.z() <= -scaled<coord_t>(0.001);
+                    }
+                    if (lowered) have_skin = true;
+                    else *paths[i] = original[i];
+                }
+                if (have_skin) keep_contours = contour_layer_clear(*this, paths, original, progress);
+            }
+        }
         if (!keep_contours)
             BOOST_LOG_TRIVIAL(info) << "Restored ordinary contours to native planar geometry for curved-job clearance at Z=" << print_z;
     }

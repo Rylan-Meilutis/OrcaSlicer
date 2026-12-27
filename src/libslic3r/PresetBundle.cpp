@@ -3,6 +3,7 @@
 #include <boost/filesystem/path.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/directory.hpp>
+#include <boost/system/error_code.hpp>
 #include <boost/filesystem/file_status.hpp>
 #include <boost/uuid/uuid.hpp>
 #include <boost/optional/optional.hpp>
@@ -33,6 +34,8 @@
 #include <sstream>
 
 #include "PresetBundle.hpp"
+#include "BedSurface.hpp"
+#include "MachineTopology.hpp"
 #include "PrinterBedAssets.hpp"
 
 #include "Config.hpp"
@@ -577,12 +580,16 @@ DynamicPrintConfig PresetBundle::construct_full_config(
     // BBS: add logic for settings check between different system presets
     out.erase("different_settings_to_system");
 
-    static const char *keys[] = {"support_filament", "support_interface_filament", "brim_filament"};
+    // Leave the per-project fin selection unresolved until the model is available.
+    static const char *keys[] = {"support_filament", "support_interface_filament", "support_fin_filament", "brim_filament"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
         std::string key = std::string(keys[i]);
         auto       *opt = dynamic_cast<ConfigOptionInt *>(out.option(key, false));
         assert(opt != nullptr);
-        opt->value = boost::algorithm::clamp<int>(opt->value, 0, int(num_filaments));
+        if (key == "support_fin_filament" && (opt->value < 0 || opt->value > int(num_filaments)))
+            opt->value = -1;
+        else
+            opt->value = boost::algorithm::clamp<int>(opt->value, 0, int(num_filaments));
     }
 
     std::vector<std::string> filamnet_preset_names;
@@ -1542,6 +1549,47 @@ void PresetBundle::reset_project_embedded_presets()
                 filament_presets[i] = this->filaments.first_visible().name;
         }
     }
+}
+
+std::string PresetBundle::get_cover_for_printer_model(const std::string &model_name, bool rme) const
+{
+    // A G-code or 3MF can refer to a printer that isn't enabled in this installation.
+    // Only resolve a leaf name under bundled resources; don't treat project text as a path.
+    const auto leaf = [](const std::string &s) {
+        return !s.empty() && s != "." && s != ".." && s.find_first_of("/\\:") == std::string::npos &&
+               s.find('\0') == std::string::npos;
+    };
+    if (!leaf(model_name)) return {};
+    const fs::path root = fs::path(resources_dir()) / "profiles";
+    boost::system::error_code ec;
+    const auto cover = [&](const fs::path &dir, const std::string &name) -> std::string {
+        if (!leaf(name)) return {};
+        const fs::path path = dir / (name + "_cover.png");
+        return fs::is_regular_file(path, ec) ? path.string() : std::string{};
+    };
+    for (const auto &[vendor, profile] : vendors) {
+        if (!leaf(vendor)) continue;
+        for (const auto &model : profile.models) {
+            if (model.id != model_name && model.name != model_name) continue;
+            if (auto path = cover(root / vendor, model.id); !path.empty()) return path;
+            if (model.id != model.name)
+                if (auto path = cover(root / vendor, model.name); !path.empty()) return path;
+        }
+    }
+    // Older INDX G-code predates the split into 4T, 8T and RME models.
+    // The script contract disambiguates its image only, not the hardware settings.
+    if (rme && boost::iequals(model_name, "Prusa CORE One INDX"))
+        if (auto path = cover(root / "Prusa", "Prusa CORE One INDX RME"); !path.empty()) return path;
+
+    std::string fallback;
+    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_directory(ec)) continue;
+        if (auto path = cover(it->path(), model_name); !path.empty()) return path;
+        if (fallback.empty() && rme && boost::ends_with(model_name, " RME"))
+            fallback = cover(it->path(), model_name.substr(0, model_name.size() - 4));
+    }
+    if (!fallback.empty()) return fallback;
+    return cover(fs::path(resources_dir()) / "web/image/printer", model_name);
 }
 
 //BBS: get bed texture for printer model
@@ -4615,12 +4663,19 @@ static bool uses_independent_tool_materials(const PresetBundle &bundle)
 }
 
 // BBS
-size_t PresetBundle::max_filament_colors() const
+size_t PresetBundle::max_filament_colors(const ReportedCapabilities *reported) const
 {
     const Preset& printer = printers.get_edited_preset();
     const auto* configured = printer.config.opt<ConfigOptionInt>("max_filament_colors");
-    if (uses_logical_filament_slots() && get_printer_extruder_count() > 1)
-        return size_t(get_printer_extruder_count());
+    if (uses_logical_filament_slots() && get_printer_extruder_count() > 1) {
+        // A mapping-capable changer can use each reported lane in addition
+        // to the external spools. A shared unit counts once, not per tool.
+        size_t capacity = get_printer_extruder_count();
+        if (reported && reported->takes_filament_mapping)
+            for (const auto &unit : reported->material_units)
+                capacity = std::min(MAXIMUM_EXTRUDER_NUMBER, capacity + size_t(std::max(0, unit.lane_count)));
+        return capacity;
+    }
     const bool single_extruder_multi_material =
         printer.config.opt_bool("single_extruder_multi_material") &&
         get_printer_extruder_count() == 1;
@@ -4653,10 +4708,11 @@ static std::string fixed_filament_slot_color(size_t index)
     return colors[index % std::size(colors)];
 }
 
-void PresetBundle::set_num_filaments(unsigned int n, std::string new_color)
+void PresetBundle::set_num_filaments(unsigned int n, std::string new_color, const ReportedCapabilities *reported)
 {
     const bool fixed_slots = has_fixed_filament_slots();
-    n = unsigned(fixed_slots ? max_filament_colors() : std::clamp<size_t>(n, 1, max_filament_colors()));
+    const size_t limit = max_filament_colors(reported);
+    n = unsigned(fixed_slots ? limit : std::clamp<size_t>(n, 1, limit));
     unsigned old_filament_count = this->filament_presets.size();
     if (n > old_filament_count && old_filament_count != 0) {
         // Copy the last physical filament: mixed slots sit after the physical ones.
@@ -5400,6 +5456,9 @@ unsigned int PresetBundle::sync_ams_list(std::vector<std::pair<DynamicPrintConfi
         if (auto *brim = print_config.option<ConfigOptionInt>("brim_filament");
             brim && brim->value > int(filament_color_type->values.size()))
             brim->value = 0;
+        if (auto *fin = print_config.option<ConfigOptionInt>("support_fin_filament");
+            fin && fin->value > int(filament_color_type->values.size()))
+            fin->value = -1;
         auto  support_filament_opt = print_config.option<ConfigOptionInt>("support_filament");
         auto support_interface_filament_opt = print_config.option<ConfigOptionInt>("support_interface_filament");
         if (support_filament_opt->value > int(filament_color_type->values.size()))
@@ -5986,6 +6045,13 @@ DynamicPrintConfig PresetBundle::tool_mapped_config(Model &job_model, const std:
     job.project_config.erase("project_filament_bindings");
     job.project_config.erase("project_filament_roles");
     DynamicPrintConfig result = job.full_config(false, identity);
+    // Project defaults are applied after the print preset. Restore the plate's
+    // actual surface before the remapped material slots are resolved by Print.
+    // apply_only creates absent keys with defaults. An invented empty
+    // surface makes an unmodified plate differ during dispatch preflight.
+    for (const char *key : {"curr_bed_type", bed_surface_key})
+        if (const ConfigOption *value = plate_config.option(key))
+            result.set_key_value(key, value->clone());
     for (const char *key : {"print_host", "print_host_webui", "printhost_apikey", "printhost_cafile",
                             "printhost_user", "printhost_password", "printhost_port"})
         result.erase(key);
@@ -6368,7 +6434,7 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
 
     capture_project_filament_roles(out);
     resolve_project_filament_bindings(out, project_default_filament_id);
-    static const char* keys[] = {"support_filament", "support_interface_filament", "wipe_tower_filament", "brim_filament"};
+    static const char* keys[] = {"support_filament", "support_interface_filament", "support_fin_filament", "wipe_tower_filament", "brim_filament"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++ i) {
         std::string key = std::string(keys[i]);
         auto *opt = dynamic_cast<ConfigOptionInt*>(out.option(key, false));

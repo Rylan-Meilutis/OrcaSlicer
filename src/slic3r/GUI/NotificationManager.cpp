@@ -2148,10 +2148,36 @@ void NotificationManager::push_slicing_warning_notification(const std::string& t
             if (volume->id() == volume_id) { link += " / " + volume->name; break; }
         link += "]";
     }
-	NotificationData data { NotificationType::SlicingWarning, level, 0,  _u8L("Warning:") + "\n" + text, link, callback };
+    const bool partial = warning_msg_id == PrintStateBase::SlicingNonplanarPartial;
+    if (partial)
+        level = NotificationLevel::RegularNotificationLevel;
+    NotificationData data { NotificationType::SlicingWarning, level, partial ? 10 : 0,
+                            partial ? text : _u8L("Warning:") + "\n" + text, link, callback };
 
 	data.sub_msg_id = warning_msg_id;
 	data.ori_text = text;
+
+    if (PrintStateBase::is_nonplanar_notice(warning_msg_id) && obj) {
+        for (auto &existing : m_pop_notifications) {
+            auto *group = dynamic_cast<GroupedSlicingWarningNotification*>(existing.get());
+            if (group && !group->is_finished() && group->warning_step == warning_step &&
+                group->get_data().level == level && group->get_data().ori_text == text) {
+                group->add_object(oid, volume_id, link, callback);
+                group->set_gray(gray);
+                if (m_initialized)
+                    wxGetApp().plater()->get_current_canvas3D()->schedule_extra_frame(0);
+                return;
+            }
+        }
+        auto group = std::make_unique<GroupedSlicingWarningNotification>(data, m_id_provider, m_evt_handler);
+        group->object_id = oid;
+        group->volume_id = volume_id;
+        group->warning_step = warning_step;
+        group->add_object(oid, volume_id, link, callback);
+        group->set_gray(gray);
+        push_notification_data(std::move(group), 0);
+        return;
+    }
 
 	auto notification = std::make_unique<NotificationManager::ObjectIDNotification>(data, m_id_provider, m_evt_handler);
 	notification->object_id = oid;
@@ -2160,6 +2186,68 @@ void NotificationManager::push_slicing_warning_notification(const std::string& t
 	if (push_notification_data(std::move(notification), 0)) {
 		m_pop_notifications.back()->set_gray(gray);
 	}
+}
+
+void NotificationManager::GroupedSlicingWarningNotification::refresh_objects()
+{
+    if (m_objects.empty()) {
+        PopNotification::close();
+        return;
+    }
+    // TRN %1% is the number of objects affected by the same slicing warning.
+    m_hypertext = GUI::format(_L_PLURAL("Show %1% affected object", "Show %1% affected objects", m_objects.size()),
+                             m_objects.size());
+    init(); // Does not change Hidden, so later warnings cannot undo a dismissal.
+}
+
+void NotificationManager::GroupedSlicingWarningNotification::add_object(
+    ObjectID oid, ObjectID vid, const std::string& label, const std::function<bool(wxEvtHandler*)>& callback)
+{
+    auto found = std::find_if(m_objects.begin(), m_objects.end(), [oid, vid](const AffectedObject& entry) {
+        return entry.object_id == oid && entry.volume_id == vid;
+    });
+    if (found == m_objects.end())
+        m_objects.push_back({oid, vid, label, callback});
+    else {
+        found->label = label;
+        found->callback = callback;
+    }
+    refresh_objects();
+}
+
+void NotificationManager::GroupedSlicingWarningNotification::remove_released_objects(const std::vector<ObjectID>& living_oids)
+{
+    m_objects.erase(std::remove_if(m_objects.begin(), m_objects.end(), [&](const AffectedObject& entry) {
+        return !std::binary_search(living_oids.begin(), living_oids.end(), entry.object_id);
+    }), m_objects.end());
+    refresh_objects();
+}
+
+bool NotificationManager::GroupedSlicingWarningNotification::on_text_click()
+{
+    ImGui::OpenPopup("##affected_slicing_objects");
+    return false;
+}
+
+void NotificationManager::GroupedSlicingWarningNotification::render_text(
+    ImGuiWrapper& imgui, float win_size_x, float win_size_y, float win_pos_x, float win_pos_y)
+{
+    PopNotification::render_text(imgui, win_size_x, win_size_y, win_pos_x, win_pos_y);
+    // Keep a large calibration's object list scrollable instead of filling the canvas.
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0.f, 0.f),
+        ImVec2(m_window_width, 12.f * ImGui::GetTextLineHeightWithSpacing()));
+    if (ImGui::BeginPopup("##affected_slicing_objects")) {
+        for (size_t i = 0; i < m_objects.size(); ++i) {
+            const auto &entry = m_objects[i];
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::Selectable(entry.label.c_str()) && entry.callback)
+                entry.callback(m_evt_handler);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s", entry.label.c_str());
+            ImGui::PopID();
+        }
+        ImGui::EndPopup();
+    }
 }
 void NotificationManager::push_plater_error_notification(const std::string& text)
 {
@@ -2278,7 +2366,8 @@ void NotificationManager::close_slicing_errors_and_warnings()
 {
 	for (std::unique_ptr<PopNotification> &notification : m_pop_notifications) {
 		if (notification->get_type() == NotificationType::SlicingError || notification->get_type() == NotificationType::SlicingWarning) {
-			notification->close();
+            // A new slice expires even the groups that the user dismissed.
+            notification->PopNotification::close();
 		}
 	}
 }
@@ -2301,7 +2390,12 @@ void NotificationManager::close_notification_of_type(const NotificationType type
 {
 	for (std::unique_ptr<PopNotification> &notification : m_pop_notifications) {
 		if (notification->get_type() == type) {
-			notification->close();
+            // Programmatic removal (for example replacing a project) expires a
+            // group; only its own close button retains a dismissed tombstone.
+            if (dynamic_cast<GroupedSlicingWarningNotification*>(notification.get()))
+                notification->PopNotification::close();
+            else
+                notification->close();
 		}
 	}
 }
@@ -2348,6 +2442,10 @@ void NotificationManager::remove_slicing_warnings_of_released_objects(const std:
 {
 	for (std::unique_ptr<PopNotification> &notification : m_pop_notifications)
 		if (notification->get_type() == NotificationType::SlicingWarning) {
+            if (auto *group = dynamic_cast<GroupedSlicingWarningNotification*>(notification.get())) {
+                if (!group->is_finished()) group->remove_released_objects(living_oids);
+                continue;
+            }
 			if (! std::binary_search(living_oids.begin(), living_oids.end(),
 				static_cast<ObjectIDNotification*>(notification.get())->object_id))
 				notification->close();
@@ -3410,6 +3508,10 @@ bool NotificationManager::activate_existing(const NotificationManager::PopNotifi
 				}
 			// multiple of one type allowed, but must have different text nad ObjectID
 			} else if (new_type == NotificationType::SlicingWarning) {
+				// Groups are merged explicitly by cause, never by their first object.
+                if (dynamic_cast<const GroupedSlicingWarningNotification*>(notification) ||
+                    dynamic_cast<const GroupedSlicingWarningNotification*>(it->get()))
+                    continue;
 				auto w1 = dynamic_cast<const ObjectIDNotification*>(notification);
 				auto w2 = dynamic_cast<const ObjectIDNotification*>(it->get());
 				if (w1 != nullptr && w2 != nullptr) {

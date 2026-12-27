@@ -66,6 +66,7 @@ namespace Slic3r { class ColorRGBA; }
 namespace Slic3r { class DynamicPrintConfig; }
 namespace Slic3r { class GLShaderProgram; }
 namespace Slic3r { struct GCodeProcessorResult; }
+namespace Slic3r { struct NonplanarCollision; }
 namespace Slic3r::GUI { class ImGuiWrapper; }
 namespace libvgcode { struct PathVertex; }
 struct ImVec2;
@@ -863,6 +864,16 @@ private:
 
     GLVolumeCollection m_volumes;
     GCodeViewer m_gcode_viewer;
+    struct ClearanceSample {
+        std::shared_ptr<const NonplanarCollision> witness;
+        Vec2d shift;
+        std::string object_name;
+    };
+    std::vector<ClearanceSample> m_clearance_samples;
+    ObjectID m_clearance_plate;
+    int m_clearance_sample = 0;
+    bool m_show_clearance_sample = false;
+    void render_clearance_inspection();
 
     RenderTimer m_render_timer;
 
@@ -1159,6 +1170,12 @@ private:
 public:
     //BBS
     GCodeViewer& get_gcode_viewer() { return m_gcode_viewer; }
+    void clear_clearance_samples();
+    bool has_clearance_samples() const;
+    bool inspecting_clearance_sample() const { return m_show_clearance_sample && has_clearance_samples(); }
+    void render_clearance_controls(float padding);
+    void add_clearance_sample(ObjectID plate, std::shared_ptr<const NonplanarCollision> witness,
+                              const Vec2d &shift, bool show, const std::string &object_name = {});
     // Hands the layers and moves sliders' positions to the toolpaths, which otherwise take them when the canvas next
     // draws. Returns whether either slider had moved.
     bool apply_gcode_sliders();

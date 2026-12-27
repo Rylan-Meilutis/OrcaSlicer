@@ -69,6 +69,7 @@
 #include <string_view>
 #include "slic3r/GUI/Selection.hpp"
 #include "GLCanvas3D.hpp"
+#include "libslic3r/NonplanarCollision.hpp"
 #include "libslic3r/SequentialGantryGeometry.hpp"
 #include "SequentialPrintClearance.hpp"
 #ifdef SLIC3R_CAD
@@ -3359,6 +3360,7 @@ void GLCanvas3D::_render_frame(bool scene_dirty, bool only_init)
         m_frame_profiler.mark("legend");
     }
 
+    render_clearance_inspection();
     // draw overlays
     _render_overlays();
     m_frame_profiler.mark("ui");
@@ -11200,6 +11202,123 @@ void GLCanvas3D::_render_selection()
 
     if (!m_gizmos.is_running())
         m_selection.render(scale_factor);
+}
+
+void GLCanvas3D::clear_clearance_samples()
+{
+    if (m_clearance_samples.empty()) return;
+    m_clearance_samples.clear();
+    m_show_clearance_sample = false;
+    m_clearance_sample = 0;
+    set_as_dirty();
+}
+
+void GLCanvas3D::add_clearance_sample(ObjectID plate, std::shared_ptr<const NonplanarCollision> witness,
+                                      const Vec2d &shift, bool show, const std::string &object_name)
+{
+    if (plate != m_clearance_plate) clear_clearance_samples();
+    m_clearance_plate = plate;
+    m_clearance_samples.push_back({std::move(witness), shift, object_name});
+    if (show) {
+        m_clearance_sample = int(m_clearance_samples.size()) - 1;
+        m_show_clearance_sample = true;
+    }
+    set_as_dirty();
+}
+
+bool GLCanvas3D::has_clearance_samples() const
+{
+    if (m_canvas_type != CanvasPreview || m_clearance_samples.empty()) return false;
+    const auto *plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
+    return plate && plate->id() == m_clearance_plate;
+}
+
+void GLCanvas3D::render_clearance_controls(float padding)
+{
+    if (!has_clearance_samples()) return;
+    auto &ui = *wxGetApp().imgui();
+    ImGui::Indent(padding);
+    ui.checkbox(_L("Inspect rejected non-planar moves"), m_show_clearance_sample);
+    if (m_show_clearance_sample) {
+        if (m_clearance_samples.size() > 1) {
+            int number = m_clearance_sample + 1;
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.f);
+            if (ImGui::SliderInt(_u8L("Rejected move").c_str(), &number, 1, int(m_clearance_samples.size()),
+                                 "%d", ImGuiSliderFlags_AlwaysClamp))
+                m_clearance_sample = number - 1;
+        }
+        const auto &sample = m_clearance_samples[m_clearance_sample];
+        const auto &hit = *sample.witness;
+        const Vec3d offset(sample.shift.x(), sample.shift.y(), 0.);
+        auto *plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
+        const Vec3d machine = hit.to + offset - plate->get_origin();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetFontSize() * 17.f);
+        if (!sample.object_name.empty())
+            ImGui::TextUnformatted(sample.object_name.c_str());
+        ui.text(_L("Red: rejected move and toolhead band. Orange: obstacle."));
+        ImGui::PopTextWrapPos();
+        ImGui::Text("X %.3f   Y %.3f   Z %.3f mm", machine.x(), machine.y(), machine.z());
+        ImGuiWrapper::push_confirm_button_style();
+        const bool zoom_requested = ui.button(_L("Zoom to rejected move"));
+        ImGuiWrapper::pop_confirm_button_style();
+        if (zoom_requested) {
+            BoundingBoxf3 bounds(hit.from.cwiseMin(hit.to) + offset - Vec3d::Constant(4.),
+                                 hit.from.cwiseMax(hit.to) + offset + Vec3d::Constant(4.));
+            zoom_to_box(bounds);
+            // Center the move in the exposed canvas, not underneath the
+            // legend on a narrow screen. Use the new target-plane zoom.
+            Camera &camera = wxGetApp().plater()->get_camera();
+            const double width = camera.get_viewport()[2];
+            const double shift = std::clamp(0.5 * (width - ImGui::GetWindowPos().x), 0., 0.25 * width);
+            camera.translate(shift * camera.get_inv_zoom() * camera.get_dir_right());
+            request_extra_frame();
+        }
+    }
+    ImGui::Unindent(padding);
+}
+
+// Keep the selected witness on the canvas even with the legend folded.
+void GLCanvas3D::render_clearance_inspection()
+{
+    if (!inspecting_clearance_sample()) return;
+    const auto &sample = m_clearance_samples[m_clearance_sample];
+    const auto &hit = *sample.witness;
+    const Vec3d offset(sample.shift.x(), sample.shift.y(), 0.);
+    const Camera &camera = wxGetApp().plater()->get_camera();
+    const auto screen = [&](const Vec3d &p) {
+        const Point point = CameraUtils::project(camera, Vec3d(p + offset));
+        return ImVec2(float(point.x()), float(point.y()));
+    };
+    auto *draw = ImGui::GetBackgroundDrawList();
+    const ImU32 red = IM_COL32(255, 65, 65, 255), amber = IM_COL32(255, 180, 35, 255);
+    const ImU32 outline = IM_COL32(20, 20, 20, 220);
+    const auto outlines = [&](const Polygons &contours, const Vec3d &origin, ImU32 color) {
+        for (const Polygon &contour : contours) {
+            if (contour.points.size() < 2) continue;
+            std::vector<Vec3d> world;
+            world.reserve(contour.points.size());
+            for (const Point &p : contour.points)
+                world.emplace_back(origin + offset + Vec3d(unscale_(p.x()), unscale_(p.y()), 0.));
+            const Points pixel = CameraUtils::project(camera, world);
+            const Point *prev = &pixel.back();
+            for (const Point &p : pixel) {
+                draw->AddLine(ImVec2(float(prev->x()), float(prev->y())), ImVec2(float(p.x()), float(p.y())), color, 2.f);
+                prev = &p;
+            }
+        }
+    };
+    outlines(hit.obstacle, Vec3d(0., 0., hit.obstacle_top), amber);
+    const Vec3d band_z(0., 0., hit.band_height);
+    outlines(hit.head_band, hit.from + band_z, red);
+    outlines(hit.head_band, hit.to + band_z, red);
+    // Ordinary top surfaces are red too. Keep the witness legible on those
+    // surfaces and on orange walls, even for sub-pixel moves.
+    const ImVec2 from = screen(hit.from), to = screen(hit.to);
+    const float radius = 0.55f * ImGui::GetFontSize();
+    draw->AddLine(from, to, outline, 7.f);
+    draw->AddCircle(to, radius, outline, 32, 6.f);
+    draw->AddLine(from, to, red, 3.f);
+    draw->AddCircle(to, radius, red, 32, 3.f);
 }
 
 void GLCanvas3D::_render_sequential_clearance()

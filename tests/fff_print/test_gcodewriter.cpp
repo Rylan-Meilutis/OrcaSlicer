@@ -2,6 +2,7 @@
 #include <boost/filesystem/path.hpp>
 #include <iterator>
 #include "libslic3r/PlaceholderParser.hpp"
+#include "libslic3r/BedSurface.hpp"
 #include <catch2/catch_all.hpp>
 #include <Eigen/Geometry>
 
@@ -225,10 +226,50 @@ TEST_CASE("RME startup plans use deposition temperatures and local bounds", "[GC
     });
 }
 
-TEST_CASE("Smart bed temperature ignores elevated interface material", "[GCodeWriter][BedTemperature]")
+TEST_CASE("The selected plate drives start commands without changing the other surfaces", "[GCodeWriter][BedTemperature][BedType]")
+{
+    auto config = multifilament_config(1, {
+        {"support_multi_bed_types", "1"}, {"curr_bed_type", "High Temp Plate"},
+        {"hot_plate_temp_initial_layer", "61"}, {"hot_plate_temp", "56"},
+        {"textured_plate_temp_initial_layer", "67"}, {"textured_plate_temp", "62"},
+        {"satin_plate_temp_initial_layer", "64"}, {"satin_plate_temp", "-1"}
+    });
+    config.set_key_value("machine_start_gcode", new ConfigOptionString(
+        "M190 S{bed_temperature_initial_layer_single}\n; SHEET {curr_bed_type} BED {bed_temperature[0]}\n"));
+    Print print;
+    Model model;
+    init_print({Test::cube(3.)}, print, model, config);
+    const auto check = [&](BedType bed, int first, int rest) {
+        auto local = config;
+        local.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(bed));
+        print.apply(model, local);
+        const auto output = gcode(print);
+        CHECK(output.find("M190 S" + std::to_string(first) + "\n") != std::string::npos);
+        CHECK(output.find("; SHEET " + local.option("curr_bed_type")->serialize() + " BED " + std::to_string(rest)) != std::string::npos);
+        CHECK(local.opt_int("satin_plate_temp", 0) == -1);
+    };
+    check(btPTE, 67, 62);
+    check(btSatin, 64, 56);
+    check(btPEI, 61, 56);
+    config.set_deserialize_strict("hot_plate_temp", "54");
+    check(btSatin, 64, 54);
+    BedSurface sheet;
+    sheet.name = "Custom cold sheet";
+    sheet.base = btSatin;
+    sheet.materials[config.opt_string("filament_type", 0u)] = {-10, 0.};
+    config.set_key_value(bed_surface_key, new ConfigOptionString(sheet.serialize()));
+    check(btSatin, 54, 44);
+    config.erase(bed_surface_key);
+    check(btSatin, 64, 54);
+    CHECK(config.opt_enum<BedType>("curr_bed_type") == btPEI);
+}
+
+TEST_CASE("Smart bed temperature ignores elevated interface material", "[GCodeWriter][BedTemperature][BedType]")
 {
     const std::string mode = GENERATE("by_highest_temp", "smart_bed_contact");
     const bool interface_on_bed = GENERATE(false, true);
+    const bool custom_sheet = GENERATE(false, true);
+    CAPTURE(mode, interface_on_bed, custom_sheet);
     auto config = multifilament_config(2, {
         {"bed_temperature_formula", mode}, {"enable_support", true},
         {"support_type", "normal(auto)"}, {"support_filament", interface_on_bed ? 2 : 1},
@@ -240,6 +281,14 @@ TEST_CASE("Smart bed temperature ignores elevated interface material", "[GCodeWr
     const BedType bed = config.opt_enum<BedType>("curr_bed_type");
     config.set_key_value(get_bed_temp_1st_layer_key(bed), new ConfigOptionInts{60, 85});
     config.set_key_value(get_bed_temp_key(bed), new ConfigOptionInts{55, 80});
+    if (custom_sheet) {
+        config.set_deserialize_strict("filament_type", "PLA;PETG");
+        BedSurface sheet;
+        sheet.name = "Mixed sheet";
+        sheet.materials["PLA"] = {-8, 0.};
+        sheet.materials["PETG"] = {-15, 0.};
+        config.set_key_value(bed_surface_key, new ConfigOptionString(sheet.serialize()));
+    }
     config.set_key_value("machine_start_gcode", new ConfigOptionString(
         "; BED_PLACEHOLDER {bed_temperature_initial_layer_single}\n"
         "; BED_VECTOR {first_layer_bed_temperature[1]} {bed_temperature[1]}\n"));
@@ -252,14 +301,14 @@ TEST_CASE("Smart bed temperature ignores elevated interface material", "[GCodeWr
     REQUIRE(std::find(all.begin(), all.end(), 1u) != all.end());
     const bool hotter_on_bed = std::find(first.begin(), first.end(), 1u) != first.end();
     REQUIRE(hotter_on_bed == interface_on_bed);
-    const int expected_first = hotter_on_bed ? 85 : 60;
-    const int expected_normal = hotter_on_bed ? 80 : 55;
+    const int expected_first = hotter_on_bed ? (custom_sheet ? 70 : 85) : (custom_sheet ? 52 : 60);
+    const int expected_normal = expected_first - 5;
     CHECK(output.find("; BED_PLACEHOLDER " + std::to_string(expected_first)) != std::string::npos);
     if (mode == "smart_bed_contact")
         CHECK(output.find("; BED_VECTOR " + std::to_string(expected_first) + " " +
             std::to_string(expected_normal)) != std::string::npos);
     else
-        CHECK(output.find("; BED_VECTOR 85 80") != std::string::npos);
+        CHECK(output.find(custom_sheet ? "; BED_VECTOR 70 65" : "; BED_VECTOR 85 80") != std::string::npos);
     std::vector<int> bed_commands;
     GCodeReader reader;
     reader.parse_buffer(output, [&](GCodeReader &, const GCodeReader::GCodeLine &line) {
@@ -270,6 +319,68 @@ TEST_CASE("Smart bed temperature ignores elevated interface material", "[GCodeWr
     REQUIRE_FALSE(bed_commands.empty());
     CHECK(bed_commands.front() == expected_first);
     CHECK(bed_commands.back() == expected_normal);
+}
+
+TEST_CASE("Automatic dock fan duty stays unknown until a new manual command", "[GCodeWriter][ThermalCurl]")
+{
+    GCodeProcessor processor;
+    processor.initialize("dock-preview.gcode");
+    processor.process_buffer("G90\nM106 P6 S255\nG1 X1 F600\nM979 S1 C300\nM106 P6 S0\nG1 X2\n"
+                             "M979 S0\nG1 X3\nM106 P6 S128\nG1 X4\n");
+    const auto &data = processor.get_result();
+    for (auto id : {3u, 6u, 8u, 10u}) {
+        const auto *targets = data.temperature_targets_at(id);
+        REQUIRE(targets);
+        CHECK(targets->dock_pwm_unknown == (id == 6 || id == 8));
+        if (id == 10) CHECK(targets->fan_p6 == 128.f / 255.f);
+    }
+}
+
+TEST_CASE("Explicit INDX parks retain timer metadata without synthesizing a fan command", "[GCodeWriter][ThermalCurl]")
+{
+    GCodeProcessor processor;
+    processor.initialize("timed-dock-preview.gcode");
+    processor.process_buffer("G90\nM979 S1 C60\nG1 X1 F600\n   P0 S1 L0 D0\nG1 X2\n"
+                             "M979 S1 C1.5\nM106 P6 S0\nG1 X3\nP0\nG1 X4\nM979 S0\nG1 X5\n");
+    const auto &data = processor.get_result();
+    for (auto id : {3u, 5u, 8u, 10u, 12u}) {
+        const auto *targets = data.temperature_targets_at(id);
+        REQUIRE(targets);
+        CHECK(targets->dock_pwm_unknown);
+        CHECK(targets->dock_cooldown_s == (id == 12 ? 0u : 60u));
+        CHECK(targets->dock_park_id == (id == 3 ? 0u : id < 10 ? 1u : 2u));
+    }
+}
+
+TEST_CASE("Chamber and circulation commands are independent of the part fan", "[GCodeWriter][TemperaturePreview][ThermalCurl]")
+{
+    GCodeProcessor processor;
+    processor.initialize("chamber-preview.gcode");
+    processor.process_buffer("G90\nM106 S128\nM191 S40\nG1 X1 F600\nM141 S55\nM106 P6 S255\n"
+                             "M106 P3 S128\nM106 P2 S64\nG1 X2\nM107 P2\nM106 P6 S0\nG1 X3\n"
+                             "M107\nM141 S0\nG1 X4\n");
+    const auto &data = processor.get_result();
+    const auto *warm = data.temperature_targets_at(4);
+    const auto *active = data.temperature_targets_at(9);
+    const auto *stop = data.temperature_targets_at(12);
+    const auto *off = data.temperature_targets_at(15);
+    REQUIRE(warm);
+    REQUIRE_FALSE(warm->chamber);
+    REQUIRE(active);
+    CHECK(active->chamber == 55.f);
+    CHECK(active->fan_p6 == 1.f);
+    CHECK(active->fan_p3 == 128.f / 255.f);
+    CHECK(active->fan_p2 == 64.f / 255.f);
+    REQUIRE(stop);
+    CHECK(stop->fan_p2 == 0.f);
+    CHECK(stop->fan_p6 == 0.f);
+    CHECK(stop->fan_p3 == active->fan_p3);
+    REQUIRE(off);
+    CHECK(off->chamber == 0.f);
+    CHECK(off->fan_p3 == active->fan_p3);
+    REQUIRE(data.moves.size() >= 4);
+    CHECK_THAT(data.moves[data.moves.size() - 2].fan_speed, Catch::Matchers::WithinAbs(50.196, .001));
+    CHECK(data.moves.back().fan_speed == 0.f);
 }
 
 TEST_CASE("Preview heater targets preserve inactive tool temperatures and bed cooldown", "[GCodeWriter][TemperaturePreview]")

@@ -672,6 +672,38 @@ static ExPolygons make_brim_ears(const PrintObject* object)
     return mouse_ears_ex;
 }
 
+// A selected brim has an explicit owner. Automatic and combined brims
+// may be emitted on the first tool visiting the object, not the map entry.
+// Require every possible first-layer tool to agree in that case. Tools
+// introduced above layer one do not change the material at the joint.
+static bool anchor_warp_brim(const PrintObject &object, unsigned owner,
+                             const std::vector<unsigned> &first_layer_tools)
+{
+    const auto &cfg = object.config();
+    const auto &print = object.print()->config();
+    if (!cfg.warp_anchor_brim || !print.automatic_warp_mitigation || cfg.raft_layers.value ||
+        (cfg.brim_type != btOuterOnly && cfg.brim_type != btOuterAndInner) ||
+        object.layers().empty())
+        return false;
+    const auto &types = print.filament_type.values;
+    if (!owner || owner > types.size()) return false;
+    const auto &type = types[owner - 1];
+    if (type != "ABS" && type != "ASA") return false;
+    const unsigned chosen = object.selected_brim_filament();
+    if (chosen != 0 && chosen != owner) return false;
+    if (!chosen && std::any_of(first_layer_tools.begin(), first_layer_tools.end(),
+            [&](unsigned tool) { return tool >= types.size() || types[tool] != type; }))
+        return false;
+    bool found = false;
+    for (const LayerRegion *region : object.layers().front()->regions()) {
+        if (!region->has_extrusions()) continue;
+        const unsigned wall = region->region().extruder(frExternalPerimeter);
+        if (!wall || wall > types.size() || types[wall - 1] != type) return false;
+        found = true;
+    }
+    return found;
+}
+
 //BBS: create all brims
 static ExPolygons outer_inner_brim_area(const Print& print,
     const float no_brim_offset, std::map<ObjectInstanceID, ExPolygons>& brimAreaMap,
@@ -694,6 +726,7 @@ static ExPolygons outer_inner_brim_area(const Print& print,
 
     ExPolygons brim_area;
     ExPolygons no_brim_area;
+    std::map<ObjectID, ExPolygons> neighbor_gaps;
     Polygons   holes;
 
     struct brimWritten {
@@ -710,13 +743,27 @@ static ExPolygons outer_inner_brim_area(const Print& print,
         for (const auto& objectWithExtruder : objPrintVec) {
             const PrintObject* object = print.get_object(objectWithExtruder.first);
             const BrimType     brim_type = object->config().brim_type.value;
-            float              brim_offset = scale_(object->config().brim_object_gap.value);
+            const float        brim_offset = scale_(object->config().brim_object_gap.value);
+            const bool anchor = objectWithExtruder.second == extruderNo && brimToWrite.at(object->id()).obj &&
+                                anchor_warp_brim(*object, extruderNo, printExtruders);
+            const float outer_offset = anchor ? 0.f : brim_offset;
             double             flowWidth = print.brim_flow().scaled_spacing() * SCALING_FACTOR;
             float              brim_width = scale_(floor(object->config().brim_width.value / flowWidth / 2) * flowWidth * 2);
             const float        scaled_flow_width = print.brim_flow().scaled_spacing();
             const float        scaled_additional_brim_width = scale_(floor(5 / flowWidth / 2) * flowWidth * 2);
             const float        scaled_half_min_adh_length = scale_(1.1);
             bool               has_brim_auto = object->config().brim_type == btAutoBrim;
+            const bool petg_auto_brim = has_brim_auto && [&] {
+                const auto &types = print.config().filament_type.values;
+                bool found = false;
+                for (const LayerRegion *region : object->layers().front()->regions()) {
+                    if (!region->has_extrusions()) continue;
+                    const auto filament = region->region().extruder(frExternalPerimeter);
+                    if (filament == 0 || filament > types.size() || types[filament - 1] != "PETG") return false;
+                    found = true;
+                }
+                return found;
+            }();
             const bool         use_auto_brim_ears = object->config().brim_type == btEar;
             const bool         use_brim_ears = object->config().brim_type == btPainted;
             const ExPolygons extra_ears = print.config().automatic_warp_mitigation && !use_brim_ears ?
@@ -729,7 +776,9 @@ static ExPolygons outer_inner_brim_area(const Print& print,
             coord_t            ear_detection_length = scale_(object->config().brim_ears_detection_length.value);
             coordf_t           brim_ears_max_angle = object->config().brim_ears_max_angle.value;
             //ORCA: Select brim base slices from EFC-compensated outline when enabled.
-            const bool         use_efc_outline = use_brim_efc_outline(*object);
+            const bool         use_efc_outline = use_brim_efc_outline(*object) ||
+                (anchor && object->config().elefant_foot_compensation.value > 0. &&
+                 object->config().elefant_foot_compensation_layers.value > 0);
             ExPolygons         brim_slices_storage;
             const ExPolygons*  brim_slices = nullptr;
             //ORCA: Select EFC-adjusted bottom outline when enabled.
@@ -791,6 +840,13 @@ static ExPolygons outer_inner_brim_area(const Print& print,
                             //BBS: brim width should be limited to the 1.5*boundingboxSize of a single polygon.
                             if (has_brim_auto) {
                                 BoundingBox bbox2 = ex_poly.contour.bounding_box();
+                                // A squat PETG part with a compact contact patch doesn't
+                                // need the heuristic brim. Keep the user minimum below,
+                                // and retain the heuristic for tall or narrow contacts.
+                                if (petg_auto_brim && bbox2.size().maxCoeff() <= scale_(20.) &&
+                                    groupHeight <= std::min(10., unscale<double>(bbox2.size().minCoeff())) &&
+                                    ex_poly.area() >= scale_(0.5) * ex_poly.contour.length())
+                                    brim_width_mod = 0.f;
                                 brim_width_mod = std::min(brim_width_mod, float(std::max(bbox2.size()(0), bbox2.size()(1))));
                                 // Limit only the heuristic, never a deliberately larger user width.
                                 brim_width_mod = std::max(brim_width_mod, float(scale_(object->config().brim_width.value)));
@@ -802,7 +858,7 @@ static ExPolygons outer_inner_brim_area(const Print& print,
 
                             if (has_outer_brim) {
                                 // BBS: inner and outer boundary are offset from the same polygon incase of round off error.
-                                auto innerExpoly = offset_ex(ex_poly.contour, brim_offset, jtRound, SCALED_RESOLUTION);
+                                auto innerExpoly = offset_ex(ex_poly.contour, outer_offset, jtRound, SCALED_RESOLUTION);
                                 ExPolygons outerExpoly;
                                 if (use_brim_ears) {
                                     outerExpoly = make_brim_ears(object);
@@ -842,6 +898,15 @@ static ExPolygons outer_inner_brim_area(const Print& print,
                         }
                     }
                 auto objectIsland = offset_ex(*brim_slices, brim_offset, jtRound, SCALED_RESOLUTION);
+                if (anchor && brim_offset > 0.f) {
+                    // Retain the requested clearance inside holes and for every
+                    // other object's brim, even on a shared first layer.
+                    for (const PrintInstance &instance : object->instances())
+                        append_and_translate(neighbor_gaps[object->id()], objectIsland, instance);
+                    Polygons outlines;
+                    for (const ExPolygon &island : *brim_slices) outlines.push_back(island.contour);
+                    objectIsland = intersection_ex(objectIsland, outlines);
+                }
                 append(no_brim_area_object, objectIsland);
 
                 brimToWrite.at(object->id()).obj = false;
@@ -913,6 +978,8 @@ static ExPolygons outer_inner_brim_area(const Print& print,
 
     for (const PrintObject* object : print.objects()) {
         ExPolygons extruder_no_brim_area = no_brim_area;
+        for (const auto &[owner, gap] : neighbor_gaps)
+            if (owner != object->id()) append(extruder_no_brim_area, gap);
         auto iter = std::find_if(objPrintVec.begin(), objPrintVec.end(), [object](const std::pair<ObjectID, unsigned int>& item) {
             return item.first == object->id();
         });

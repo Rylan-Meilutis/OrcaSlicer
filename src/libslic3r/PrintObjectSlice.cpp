@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <string>
 #include <boost/log/trivial.hpp>
 #include <limits>
@@ -47,11 +48,13 @@
 #include "TriangleMeshSlicer.hpp"
 #include "TriangleMesh.hpp"
 #include "Slicing.hpp"
+#include "SlicePreparationProgress.hpp"
 #include "Surface.hpp"
 #include "Utils.hpp"
 #include "libslic3r/Feature/Interlocking/InterlockingGenerator.hpp"
 #include "libslic3r/Feature/Interlocking/Rooting.hpp"
 #include "Config.hpp"
+#include "format.hpp"
 #include "SurfaceCollection.hpp"
 
 //! macro used to mark string used at localization, return same string
@@ -59,19 +62,52 @@
 
 namespace Slic3r {
 
+namespace {
+struct SliceMilestone { double phase = 0.; bool curved = false; };
+std::mutex slice_progress_mutex;
+std::map<const Print *, std::map<const PrintObject *, SliceMilestone>> slice_progress_jobs;
+}
+
+SlicePreparationProgress::SlicePreparationProgress(const Print &print, const std::set<PrintObject *> &pending) : m_print(print)
+{
+    std::lock_guard lock(slice_progress_mutex);
+    auto &jobs = slice_progress_jobs[&print];
+    for (const PrintObject *object : pending)
+        if (!object->is_step_done(posSlice))
+            jobs.emplace(object, SliceMilestone{0., nonplanar_top_requested(*object)});
+}
+
+SlicePreparationProgress::~SlicePreparationProgress()
+{
+    std::lock_guard lock(slice_progress_mutex);
+    slice_progress_jobs.erase(&m_print);
+}
+
 // Slice preparation owns 5..15% of the pipeline. These are completed phase /
 // object milestones, not an elapsed-time estimate. Counters name real work units.
 static void report_slice_progress(const PrintObject &object, double phase, const std::string &message,
-                                  size_t completed = 0, size_t total = 0, unsigned flags = PrintBase::SlicingStatus::DEFAULT)
+                                  size_t completed = 0, size_t total = 0, unsigned flags = PrintBase::SlicingStatus::DEFAULT,
+                                  bool curved_work = false)
 {
-    const auto &objects = object.print()->objects();
-    const auto it = std::find(objects.begin(), objects.end(), &object);
-    const size_t index = size_t(it - objects.begin());
-    const size_t count = std::max(size_t(1), objects.size());
     std::string text = object.model_object()->name + ": " + message;
     if (total > 0)
         text += " (" + std::to_string(completed) + "/" + std::to_string(total) + ")";
-    object.print()->set_status(5 + int((10. * std::min(index, count - 1) + phase) / count), text, flags);
+    std::lock_guard lock(slice_progress_mutex);
+    auto plate = slice_progress_jobs.find(object.print());
+    if (plate != slice_progress_jobs.end() && !plate->second.empty()) {
+        auto &jobs = plate->second;
+        auto found = jobs.find(&object);
+        if (found == jobs.end()) return;
+        // On a curved job reserve most of the object's work for the expensive
+        // planning stage; ordinary meshes retain their original milestones.
+        if (found->second.curved && !curved_work && phase < 10.) phase *= .4;
+        found->second.phase = std::max(found->second.phase, phase);
+        double sum = 0.;
+        for (const auto &entry : jobs) sum += entry.second.phase;
+        phase = sum / double(jobs.size());
+    } else if (!curved_work && phase < 10. && nonplanar_top_requested(object))
+        phase *= .4; // Direct single-object slice outside Print::process().
+    object.print()->set_status(5 + int(phase), text, flags);
 }
 
 // Serialize reports from layer workers and limit event traffic to ~100 updates
@@ -1163,9 +1199,55 @@ void PrintObject::slice()
     }
 
     size_t skipped_curved_tops = 0;
-    if (nonplanar_top_requested(*this))
-        report_slice_progress(*this, 9., L("Generating curved top layers"), 0, m_layers.size());
-    const std::string nonplanar_skip = nonplanar_top_clip_slices(*this, &skipped_curved_tops);
+    size_t curved_pass = 0;
+    CurvedTopPhase last_phase = CurvedTopPhase::Generate;
+    auto last_report = std::chrono::steady_clock::time_point{};
+    double curved_milestone = 0.;
+    const std::string nonplanar_skip = nonplanar_top_clip_slices(*this, &skipped_curved_tops,
+        [&](CurvedTopPhase phase, size_t completed, size_t total) {
+            const auto now = std::chrono::steady_clock::now();
+            if (phase == CurvedTopPhase::Generate) ++curved_pass;
+            else if (phase == last_phase && completed != total && now - last_report < std::chrono::milliseconds(250))
+                return;
+            last_phase = phase;
+            last_report = now;
+            std::string message;
+            switch (phase) {
+            case CurvedTopPhase::Generate:
+                message = format(L("Curved tops, pass %1%: sampling the surface"), curved_pass);
+                break;
+            case CurvedTopPhase::Analyze:
+                message = format(L("Curved tops, pass %1%: finding eligible areas (round %2%)"), curved_pass, completed);
+                break;
+            case CurvedTopPhase::BuildFootprints:
+                message = format(L("Curved tops, pass %1%: building patch boundaries"), curved_pass);
+                break;
+            case CurvedTopPhase::BuildShells:
+                message = format(L("Curved tops, pass %1%: generating patch toolpaths"), curved_pass);
+                break;
+            case CurvedTopPhase::PrepareClearance:
+                message = format(L("Curved tops, pass %1%: preparing transition layers"), curved_pass);
+                break;
+            case CurvedTopPhase::RepairCourses:
+                message = format(L("Curved tops, pass %1%: checking course order"), curved_pass);
+                break;
+            case CurvedTopPhase::NativeWalls:
+                message = format(L("Curved tops, pass %1%: checking underlying wall layers"), curved_pass);
+                break;
+            case CurvedTopPhase::CheckClearance:
+                message = format(L("Curved tops, pass %1%: checking toolpath clearance"), curved_pass);
+                break;
+            }
+            // A retry starts new work; it cannot undo the stage already
+            // reached. Do not present the retry ceiling as a promised total.
+            const double fraction = total ? double(completed) / total : 0.;
+            const double stage = (int(phase) + fraction) / (int(CurvedTopPhase::CheckClearance) + 1.);
+            // The number of retreats is unknown. Give the first pass most of
+            // the available progress range and leave room for further work.
+            curved_milestone = std::max(curved_milestone, 1. - std::ldexp(1. - .5 * stage, 1 - int(curved_pass)));
+            report_slice_progress(*this, 4. + 5.99 * curved_milestone, message, completed, total,
+                                  PrintBase::SlicingStatus::DEFAULT, true);
+        });
     if (!nonplanar_skip.empty()) {
         BOOST_LOG_TRIVIAL(warning) << "Curved top kept planar: " << nonplanar_skip;
         bool depth_limited = false;
@@ -1193,6 +1275,9 @@ void PrintObject::slice()
             case NonplanarTopFailure::Geometry:
                 message = L("Curved top boundaries could not be processed safely by the wall generator. This object retains its planar layers.");
                 break;
+            case NonplanarTopFailure::SupportToolChange:
+                message = L("Curved top areas were left planar because the toolhead parking path for a later support material change cannot be verified.");
+                break;
             case NonplanarTopFailure::None:
                 message = L("Curved top layers could not be generated within the configured geometry and clearance limits. This object retains its planar layers.");
                 break;
@@ -1203,7 +1288,7 @@ void PrintObject::slice()
     } else if (skipped_curved_tops > 0) {
         this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
             L("Some curved top areas could not be filled safely and retain their planar layers."),
-            PrintStateBase::SlicingNonplanarFallback);
+            PrintStateBase::SlicingNonplanarPartial);
     }
     // BBS
     this->set_done(posSlice);

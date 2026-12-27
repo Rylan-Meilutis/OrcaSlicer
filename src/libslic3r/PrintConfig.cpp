@@ -98,7 +98,8 @@ const std::vector<std::string> &project_filament_role_keys()
     static const std::vector<std::string> keys{
         "support_filament", "support_interface_filament", "outer_wall_filament_id",
         "inner_wall_filament_id", "sparse_infill_filament_id", "internal_solid_filament_id",
-        "top_surface_filament_id", "bottom_surface_filament_id"};
+        // Append only: projects persist the slot vector in this order.
+        "top_surface_filament_id", "bottom_surface_filament_id", "support_fin_filament"};
     return keys;
 }
 
@@ -538,6 +539,7 @@ static t_config_enum_values s_keys_map_LocalizedShrinkageStrategy {
     { "full_wall_decoupling",     int(LocalizedShrinkageStrategy::FullWallDecoupling) },
     { "sectioned_solid_infill",   int(LocalizedShrinkageStrategy::SectionedSolidInfill) },
     { "perforated_wall_relief",   int(LocalizedShrinkageStrategy::PerforatedWallRelief) },
+    { "strength_preserving",      int(LocalizedShrinkageStrategy::StrengthPreserving) },
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(LocalizedShrinkageStrategy)
 
@@ -747,7 +749,8 @@ static t_config_enum_values s_keys_map_SupportType{
     { "normal(auto)",   stNormalAuto },
     { "tree(auto)", stTreeAuto },
     { "normal(manual)", stNormal },
-    { "tree(manual)", stTree }
+    { "tree(manual)", stTree },
+    { "fin(auto)", stFinAuto }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(SupportType)
 
@@ -882,9 +885,48 @@ static const t_config_enum_values s_keys_map_BedType = {
     { "Engineering Plate",  btEP  },
     { "High Temp Plate",    btPEI  },
     { "Textured PEI Plate", btPTE },
-    { "Textured Cool Plate", btPCT }
+    { "Textured Cool Plate", btPCT },
+    { "Satin PEI Plate",     btSatin }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(BedType)
+
+ConfigOptionInts bed_temperatures(const ConfigOptionResolver &config, BedType type, bool first_layer)
+{
+    const auto temperatures = [&](BedType bed) {
+        return config.option<ConfigOptionInts>(first_layer ? get_bed_temp_1st_layer_key(bed) : get_bed_temp_key(bed));
+    };
+    const auto *values = temperatures(type);
+    if (type != btSatin)
+        return values ? *values : ConfigOptionInts{};
+
+    // Older projects have no satin temperatures. Inherit each slot separately;
+    // zero is explicitly unsupported, not a request to use another sheet.
+    const auto *smooth = temperatures(btPEI);
+    ConfigOptionInts result;
+    const size_t count = std::max(values ? values->values.size() : 0, smooth ? smooth->values.size() : 0);
+    result.values.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        int temp = values && !values->values.empty() ? values->get_at(i) : -1;
+        if (temp == -1)
+            temp = smooth && !smooth->values.empty() ? smooth->get_at(i) : 0;
+        result.values.push_back(temp);
+    }
+    return result;
+}
+
+static const t_config_enum_values s_keys_map_WarpSurface = {
+    {"unspecified",    int(WarpSurface::Unspecified)},
+    {"prusa_smooth",   int(WarpSurface::PrusaSmooth)},
+    {"prusa_satin",    int(WarpSurface::PrusaSatin)},
+    {"prusa_textured", int(WarpSurface::PrusaTextured)},
+    {"bambu_smooth",   int(WarpSurface::BambuSmooth)},
+    {"bambu_textured", int(WarpSurface::BambuTextured)},
+    {"bambu_supertack",int(WarpSurface::BambuSuperTack)},
+    {"biqu_glacier",   int(WarpSurface::BiquGlacier)},
+    {"biqu_frostbite", int(WarpSurface::BiquFrostbite)},
+    {"goldgrip",       int(WarpSurface::GoldGrip)}
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(WarpSurface)
 
 // BBS
 static const t_config_enum_values s_keys_map_LayerSeq = {
@@ -2166,6 +2208,17 @@ void PrintConfigDef::init_fff_params()
     def->max = 300;
     def->set_default_value(new ConfigOptionInts{45});
 
+    for (bool first : {true, false}) {
+        def = this->add(first ? "satin_plate_temp_initial_layer" : "satin_plate_temp", coInts);
+        def->label = first ? L("First layer") : L("Other layers");
+        def->full_label = first ? L("First layer bed temperature") : L("Bed temperature");
+        def->tooltip = L("Bed temperature for Satin PEI. Set to -1 to use this filament's corresponding Smooth High Temp Plate temperature, or 0 if the filament does not support Satin PEI.");
+        def->sidetext = L(u8"\u2103");
+        def->min = -1;
+        def->max = 300;
+        def->set_default_value(new ConfigOptionInts{-1});
+    }
+
     def = this->add("curr_bed_type", coEnum);
     def->label = L("Bed type");
     def->tooltip = L("Plate types supported by the printer");
@@ -2178,13 +2231,29 @@ void PrintConfigDef::init_fff_params()
     def->enum_values.emplace_back("Textured PEI Plate");
     def->enum_values.emplace_back("Textured Cool Plate");
     def->enum_values.emplace_back("Supertack Plate");
+    def->enum_values.emplace_back("Satin PEI Plate");
     def->enum_labels.emplace_back(L("Smooth Cool Plate"));
     def->enum_labels.emplace_back(L("Engineering Plate"));
     def->enum_labels.emplace_back(L("Smooth High Temp Plate"));
     def->enum_labels.emplace_back(L("Textured PEI Plate"));
     def->enum_labels.emplace_back(L("Textured Cool Plate"));
     def->enum_labels.emplace_back(L("Cool Plate (SuperTack)"));
+    def->enum_labels.emplace_back(L("Satin PEI Plate"));
     def->set_default_value(new ConfigOptionEnum<BedType>(btPC));
+
+    // Per-plate metadata, not a printer/filament preset value. The companion
+    // curr_bed_type is the compatibility fallback in older 3MF readers.
+    def = this->add("plate_surface_profile", coString);
+    def->label = L("Custom build surface");
+    def->mode = comDevelop;
+    def->set_default_value(new ConfigOptionString(""));
+
+    // Derived from the saved plate snapshot, not an editable filament option.
+    def = this->add("plate_surface_work", coFloats);
+    def->label = L("Measured work of separation");
+    def->mode = comDevelop;
+    def->min = 0;
+    def->set_default_value(new ConfigOptionFloats{0.});
 
     // Orca: allow profile maker to set default bed type in machine profile
     // This option won't be shown in the UI
@@ -2444,9 +2513,132 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Automatic warp and curl mitigation");
     def->category = L("Quality");
     // xgettext:no-c-format, no-boost-format
-    def->tooltip = L("Estimate thermal base bow from connected contact geometry, solid base thickness and print temperatures using published material properties. When the estimate exceeds one layer, apply a continuous outer brim and curled-overhang slowdown. Cooling follows the filament profile; review ASA cooling recommendations in the filament editor. On affected ASA objects, limit first-layer model extrusion on the bed to 75% of the configured first-layer speed as an adhesion precaution. Unknown materials are not assumed safe and do not trigger automatic changes. This reduced-order model cannot predict bed detachment or measure actual deformation. Existing inner brims, rafts, belt-printer adhesion and object overrides are preserved. Temperatures and structural geometry are not changed.");
+    def->tooltip = L("Estimate thermal base bow from connected contact geometry, solid base thickness and print temperatures using published material properties. When the estimate exceeds one layer, apply a continuous outer brim and curled-overhang slowdown. Cooling follows the filament profile; review ABS and ASA cooling recommendations in the filament editor. On affected ABS and ASA objects, limit first-layer model extrusion on the bed to 75% of the configured first-layer speed as an adhesion precaution. Unknown materials do not trigger bow-based changes. Optional buried infill planning can still use geometry. This reduced-order model cannot predict bed detachment or measure actual deformation. Existing inner brims, rafts, belt-printer adhesion and object overrides are preserved. Temperatures and structural geometry are not changed.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("warp_anchor_brim", coBool);
+    def->label = L("Anchor automatic ABS and ASA brims");
+    def->category = L("Quality");
+    def->tooltip = L("On parts at elevated risk of bowing, close the outer brim gap when the first layer and brim use the same ABS or ASA material. Follow the compensated first-layer outline. This can make removal harder. Manual object brim settings and inner gaps are preserved.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("warp_balance_solid_infill", coBool);
+    def->label = L("Shorten buried solid infill runs");
+    def->category = L("Quality");
+    def->tooltip = L("With automatic warp mitigation, compare crossed fill directions for buried solid regions of any filament. Prefer shorter uninterrupted runs, using geometry alone when thermal data is unavailable. This does not guarantee lower curl loads. Skins, bridges and sparse infill are unchanged. Leave off for parts with specified load directions.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("warp_long_layer_fan_limit", coPercent);
+    def->label = L("ABS and ASA long-layer fan limit");
+    def->category = L("Quality");
+    // xgettext:no-c-format, no-boost-format
+    def->tooltip = L("Limit normal part and auxiliary cooling on long ABS and ASA layers to reduce uneven cooling and corner lift. "
+                     "The limit eases on shorter layers. Explicit cooling for bridges, overhangs and support interfaces takes priority. "
+                     "This can reduce detail on small features. Set to 100% to use the filament settings without a limit.");
+    def->sidetext = "%";
+    def->min = 0;
+    def->max = 100;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(100.));
+
+    def = this->add("warp_fan_feature_lead_time", coFloat);
+    def->label = L("ABS and ASA feature fan lead time");
+    def->category = L("Quality");
+    def->tooltip = L("Limit how early the part fan starts before a feature needs extra cooling on long ABS and ASA layers. "
+                     "Use the measured spin-up time of your fan. Too short a lead time can cause sagging. "
+                     "This does not lengthen the configured lead time or shorten fan kick-start. Set to -1 to keep the original timing.");
+    def->sidetext = "s";
+    def->min = -1;
+    def->max = 30;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(-1.));
+
+    def = this->add("warp_surface_reference", coEnum);
+    def->label = L("Build sheet reference");
+    def->category = L("Quality");
+    def->tooltip = L("Select the installed surface to compare your ABS and ASA settings with published guidance in View warp assessment. This does not change the active plate, temperatures, or assumed bond strength.");
+    def->enum_keys_map = &ConfigOptionEnum<WarpSurface>::get_enum_values();
+    def->enum_values = {"unspecified", "prusa_smooth", "prusa_satin", "prusa_textured",
+                        "bambu_smooth", "bambu_textured", "bambu_supertack",
+                        "biqu_glacier", "biqu_frostbite", "goldgrip"};
+    def->enum_labels = {L("Unspecified"), L("Prusa smooth PEI"), L("Prusa satin PEI"), L("Prusa textured PEI"),
+                        L("Bambu smooth PEI"), L("Bambu textured PEI"), L("Bambu Cool Plate SuperTack"),
+                        L("BIQU CryoGrip Pro Glacier"), L("BIQU CryoGrip Pro Frostbite"), L("Fabreeko GoldGrip smooth PEI")};
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<WarpSurface>(WarpSurface::Unspecified));
+
+    def = this->add("warp_ambient_temperature", coFloat);
+    def->label = L("Room temperature");
+    def->category = L("Quality");
+    def->tooltip = L("Room air temperature used in the thermal estimate when the chamber is unheated and as the final temperature after shutdown. This does not set the printer temperature.");
+    def->sidetext = u8"°C";
+    def->min = 0;
+    def->max = 60;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(20.));
+
+    def = this->add("warp_chamber_convection", coFloat);
+    def->label = L("Enclosure heat transfer");
+    def->category = L("Quality");
+    def->tooltip = L("Background heat transfer to chamber air, including any continuous or firmware-controlled circulation. The default represents still air. Part cooling is modeled separately.");
+    def->sidetext = u8"W/(m²·K)";
+    def->min = 1;
+    def->max = 100;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(10.));
+
+    def = this->add("warp_fan_convection", coFloat);
+    def->label = L("Enclosure heat transfer with fans");
+    def->category = L("Quality");
+    def->tooltip = L("Estimated heat transfer at full auxiliary, exhaust or dock fan speed. The model scales between the background and this value using the highest commanded duty on recognized channels. This is a scenario, not measured airflow. Set it equal to the background to ignore fan changes. Fan commands are unchanged.");
+    def->sidetext = u8"W/(m²·K)";
+    def->min = 1;
+    def->max = 100;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(20.));
+
+    def = this->add("warp_part_fan_radius", coFloat);
+    def->label = L("Part cooling footprint radius");
+    def->category = L("Quality");
+    def->tooltip = L("Estimated reach of the part cooling fan around the nozzle during extrusion, including when another material prints nearby. The default is an illustrative airflow scenario, not a measured duct size. Zero omits local part cooling from the estimate. Fan commands are unchanged.");
+    def->sidetext = "mm";
+    def->min = 0;
+    def->max = 30;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(6.));
+
+    def = this->add("warp_cooldown_minutes", coFloat);
+    def->label = L("Cooling time after printing");
+    def->category = L("Quality");
+    def->tooltip = L("Continue the curl estimate with the part still attached to the sheet for this many minutes. Zero ends the estimate at the last printed layer. This setting does not change heater or fan commands.");
+    def->sidetext = u8"min";
+    def->min = 0;
+    def->max = 240;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(10.));
+
+    def = this->add("warp_bed_half_time", coFloat);
+    def->label = L("Bed cooling half-time");
+    def->category = L("Quality");
+    def->tooltip = L("Estimated minutes for the temperature difference between the bed and the room to halve after printing. Set to zero to model the bed held at its printing temperature.");
+    def->sidetext = u8"min";
+    def->min = 0;
+    def->max = 240;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(10.));
+
+    def = this->add("warp_chamber_half_time", coFloat);
+    def->label = L("Chamber cooling half-time");
+    def->category = L("Quality");
+    def->tooltip = L("Estimated minutes for the temperature difference between the heated chamber and the room to halve after printing. Set to zero to model a chamber held at its printing temperature.");
+    def->sidetext = u8"min";
+    def->min = 0;
+    def->max = 240;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(20.));
 
     def = this->add("localized_shrinkage_strategy", coEnum);
     def->label = L("Localized shrinkage strategy");
@@ -2459,23 +2651,88 @@ void PrintConfigDef::init_fff_params()
                      " - Balanced combines modest compensation, reinforcement, and relief.\n"
                      " - Full wall decoupling creates a narrow continuous air break at the detected interface. It provides the strongest isolation, but substantially reduces local strength.\n"
                      " - Sectioned solid infill divides only the buried solid region into shorter contracting spans while restoring top surfaces over the relief channels.\n"
-                     " - Perforated wall relief places small, spaced air pockets at the buried solid/wall interface. Material between pockets preserves periodic bonding while interrupting long stress-transfer paths.");
+                     " - Perforated wall relief places small, spaced air pockets at the buried solid/wall interface. Material between pockets preserves periodic bonding while interrupting long stress-transfer paths.\n"
+                     " - Strength-preserving adapts solid infill, internal bridges, cooling and wall timing for any filament without cutting gaps or reducing wall overlap. It can add infill below decks and reinforce walls. Verify bonding and strength with your material before using structural parts.");
     def->enum_keys_map = &ConfigOptionEnum<LocalizedShrinkageStrategy>::get_enum_values();
     def->enum_values = {"custom", "disabled", "dimensional_compensation", "reinforced_walls",
                         "reduced_wall_coupling", "balanced", "full_wall_decoupling",
-                        "sectioned_solid_infill", "perforated_wall_relief"};
+                        "sectioned_solid_infill", "perforated_wall_relief", "strength_preserving"};
     def->enum_labels = {L("Manual tuning"), L("Disabled"), L("Dimensional compensation"),
                         L("Reinforced walls"), L("Reduced wall coupling"), L("Balanced"),
                         L("Full wall decoupling"), L("Sectioned solid infill"),
-                        L("Perforated wall relief")};
+                        L("Perforated wall relief"), L("Strength-preserving")};
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<LocalizedShrinkageStrategy>(LocalizedShrinkageStrategy::Custom));
+
+    def = this->add("strength_bridge_span", coFloat);
+    def->label = L("Short internal bridge span");
+    def->category = L("Quality");
+    def->tooltip = L("Maximum gap between supporting extrusions for adapting internal bridge speed and cooling. The slicer checks the paths underneath, not just the length of the bridge. Set to 0 to keep the normal internal bridge speed and cooling.");
+    def->sidetext = L("mm");
+    def->min = 0.;
+    def->max = 20.;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(8.));
+
+    def = this->add("strength_bridge_speed", coPercent);
+    def->label = L("Short internal bridge speed limit");
+    def->category = L("Quality");
+    def->tooltip = L("Maximum speed as a percentage of the normal internal bridge speed. Longer unsupported spans receive less speed increase. Flow and cooling limits still apply. Reduce this if the underside sags.");
+    def->sidetext = L("%");
+    def->min = 100.;
+    def->max = 200.;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(135.));
+
+    def = this->add("strength_deck_density", coBool);
+    def->label = L("Gradually support solid decks");
+    def->category = L("Quality");
+    def->tooltip = L("Add supported infill below broad decks where there is space between existing lines. This can use more material and increase print time.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("strength_solid_direction", coBool);
+    def->label = L("Adapt solid infill direction below decks");
+    def->category = L("Quality");
+    def->tooltip = L("Choose a direction for buried solid infill that reduces long runs pulling on walls as they cool. Keep alternating layers and respect custom rotation templates. The direction of exposed surfaces and bridges is unchanged.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("strength_solid_zones", coBool);
+    def->label = L("Stagger solid infill below decks");
+    def->category = L("Quality");
+    def->tooltip = L("Print buried solid infill in spaced bands to spread heat across the deck without cutting gaps. Monotonic order is kept within each band. This may add travel moves.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("strength_wall_timing", coBool);
+    def->label = L("Balance wall cooling intervals");
+    def->category = L("Quality");
+    def->tooltip = L("Schedule independent paths to reduce long pauses between wall passes and uneven heating near walls. The estimate uses deposition times, extrusion volumes, nozzle and chamber temperatures. Wall order and bridge support are preserved.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("strength_deck_cooling", coBool);
+    def->label = L("Adapt deck and internal bridge cooling");
+    def->category = L("Quality");
+    def->tooltip = L("Reduce part cooling near deck transitions on long layers. Ease inherited cooling on well-supported internal bridges. Keep explicit internal bridge fan speeds and cooling for long spans, overhangs, support interfaces and short layers.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("hull_line_taper_overlap", coBool);
+    def->label = L("Taper infill overlap below decks");
+    def->category = L("Quality");
+    def->tooltip = L("Gradually reduce the overlap between buried solid infill and walls below a broad floor or deck that narrows into walls. "
+                     "This can reduce a visible hull line without leaving a gap. The outside walls and exposed surfaces are unchanged. "
+                     "Less overlap can weaken the joint. Test before using on load-bearing parts.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("hull_line_extra_perimeters", coInt);
     def->label = L("Shrinkage reinforcement walls");
     def->category = L("Quality");
     def->tooltip = L("Adds inner walls on automatically detected layers where a broad solid region changes into walls, a cavity, or a deck. "
-                     "This preserves local strength while reducing inward movement of the outside surface. Set to 0 to disable reinforcement in Custom mode.");
+                     "Strength-preserving mode increases the extra wall count gradually over three layers. Set to 0 to disable reinforcement in Manual tuning or Strength-preserving mode.");
     def->sidetext = L("walls");
     def->min = 0;
     def->max = 5;
@@ -2649,7 +2906,7 @@ void PrintConfigDef::init_fff_params()
     // xgettext:no-c-format, no-boost-format
     def->tooltip = L("Reduces spacing between straight external bridge lines to provide more contact between neighboring strands. "
                      "When nonzero, replaces External bridge density: 20% overlap is equivalent to 125% density. "
-                     "Does not change strand flow or arc-overhang spacing. More overlap uses more material and can increase bulging; it does not guarantee a sag-free bridge. Zero uses External bridge density.");
+                     "The slicer still fits strand widths to the bridge. Arc-overhang spacing is unchanged. More overlap uses more material and can increase bulging; it does not guarantee a sag-free bridge. Zero uses External bridge density.");
     def->sidetext = "%";
     def->min = 0;
     def->max = 20;
@@ -4571,6 +4828,15 @@ void PrintConfigDef::init_fff_params()
     def->max = 89;
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("nonplanar_service_z_drop", coFloat);
+    def->label = L("Maximum tool-change Z excursion");
+    def->category = L("Extruder Clearance");
+    def->tooltip = L("Leave at -1 unless the stock parking and cleaning moves and their calibration are known. Enter a verified bound on extra Z travel in either direction throughout the sequence, including transitions through the no-tool state, every tool mapping and bed leveling. Purging must stay in the cleaning station. Do not enable for custom macros.");
+    def->sidetext = L("mm");
+    def->min = -1;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(-1.));
 
     def = this->add("sequential_print_gantry_geometry", coString);
     def->label = L("Gantry collision geometry");
@@ -7323,13 +7589,7 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Maximum curved surface angle");
     def->category = L("Quality");
     def->tooltip = L("Automatic evaluates candidate surfaces up to 30 degrees and checks their generated paths against the configured toolhead, gantry and deposited material. Only surfaces that pass these clearance checks are used. A numeric value imposes a tighter candidate limit, measured from horizontal. Existing saved numeric limits are retained.");
-    def->gui_type = ConfigOptionDef::GUIType::f_enum_open;
-    def->enum_values.push_back("0");
-    def->enum_labels.push_back(L("Automatic (toolhead model)"));
-    for (const char *angle : {"5", "10", "15", "20", "25", "30"}) {
-        def->enum_values.emplace_back(angle);
-        def->enum_labels.emplace_back(angle);
-    }
+    def->gui_type = ConfigOptionDef::GUIType::f_auto;
     def->sidetext = u8"°";
     def->min = 0;
     def->max = 30;
@@ -8777,8 +9037,7 @@ void PrintConfigDef::init_fff_params()
                      "segment, without printing that segment twice. The selected wall sequence is preserved. "
                      "Unpainted seams near sharp corners may move slightly onto a nearby straight wall to make room for the connections. "
                      "If the connections would cross another wall, use a non-extruding approach instead. "
-                     "Brick courses keep their original heights and use sloped entry and exit connections where "
-                     "the local slope and wall intersections permit. Surface-following walls do not use this internal seam. "
+                     "Brick courses and surface-following walls keep their original paths and do not use this internal seam. "
                      "When scarf joints are enabled, qualified outer walls use scarf seams instead; this internal entry "
                      "is the fallback for walls that do not qualify. The adjacent inner-wall tail reserved for a fallback "
                      "is printed at normal height rather than scarfed.");
@@ -9262,7 +9521,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("rme_indx_dock_fan_cooldown_time", coInt);
     def->label = L("Dock-fan minimum cooldown time");
     def->category = L("Accessory");
-    def->tooltip = L("Minimum cooling time after the most recent tool parking event. Firmware must keep cooling longer when its thermal safety checks require it. This does not add a pause to the print.");
+    def->tooltip = L("Time to run the dock fan after the most recent tool park. The timer restarts on each park without pausing the print. It does not measure the temperature of a parked nozzle.");
     def->sidetext = L("s");
     def->min = 30;
     def->max = 1800;
@@ -9631,17 +9890,18 @@ void PrintConfigDef::init_fff_params()
     def = this->add("support_type", coEnum);
     def->label = L("Type");
     def->category = L("Support");
-    def->tooltip = L("Normal (auto) and Tree (auto) are used to generate support automatically. "
-                     "If Normal (manual) or Tree (manual) is selected, only support enforcers are generated.");
+    def->tooltip = L("Normal (auto) and Tree (auto) generate overhang supports. Their manual modes use only enforcers. Fin (auto) places only breakaway stabilizing fins; it does not support all overhangs. Fin paint controls their placement when present.");
     def->enum_keys_map = &ConfigOptionEnum<SupportType>::get_enum_values();
     def->enum_values.push_back("normal(auto)");
     def->enum_values.push_back("tree(auto)");
     def->enum_values.push_back("normal(manual)");
     def->enum_values.push_back("tree(manual)");
+    def->enum_values.push_back("fin(auto)");
     def->enum_labels.push_back(L("Normal (auto)"));
     def->enum_labels.push_back(L("Tree (auto)"));
     def->enum_labels.push_back(L("Normal (manual)"));
     def->enum_labels.push_back(L("Tree (manual)"));
+    def->enum_labels.push_back(L("Fin (auto)"));
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionEnum<SupportType>(stNormalAuto));
 
@@ -9796,6 +10056,14 @@ void PrintConfigDef::init_fff_params()
     // BBS
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionInt(0));
+
+    def = this->add("support_fin_filament", coInt);
+    def->gui_type = ConfigOptionDef::GUIType::i_enum_open;
+    def->label = L("Fin filament");
+    def->category = L("Support");
+    def->tooltip = L("Select a filament for the whole fin, including the base and contacts. Choose \"Per print\" to set it in Filament Bindings, or \"Use support base filament\" to follow the support/raft base. Fins never use support interfaces.");
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionInt(-1));
 
     auto support_interface_top_layers = def = this->add("support_interface_top_layers", coInt);
     def->gui_type = ConfigOptionDef::GUIType::i_enum_open;
@@ -10052,7 +10320,7 @@ void PrintConfigDef::init_fff_params()
     def->enum_values.push_back("tree_slim");
     def->enum_values.push_back("tree_strong");
     def->enum_values.push_back("tree_hybrid");
-    def->enum_labels.push_back(L("Default (Grid/Organic)"));
+    def->enum_labels.push_back(L("Default"));
     def->enum_labels.push_back(L("Grid"));
     def->enum_labels.push_back(L("Snug"));
     def->enum_labels.push_back(L("Organic"));
@@ -10066,9 +10334,52 @@ void PrintConfigDef::init_fff_params()
     def = this->add("support_tree_arc_shelves", coBool);
     def->label = L("Arc-grown support shelves");
     def->category = L("Support");
-    def->tooltip = L("Experimental: replace eligible tree-support starts above the model with sacrificial arc-grown shelves anchored to existing support. Requires Slim, Strong or Hybrid trees, matching support and interface filaments and line widths, and a positive bottom contact gap. Model contact gaps remain unchanged. Unsupported or obstructed shelves retain ordinary supports. Not available for belt printers.");
+    def->tooltip = L("Experimental: replace eligible tree-support starts above the model with sacrificial arc-grown shelves anchored to existing support. Requires Slim, Strong or Hybrid trees, On build plate only disabled, matching support and interface filaments and line widths, and a positive bottom contact gap. Model contact gaps remain unchanged. Unsupported or obstructed shelves retain ordinary supports. Not available for belt printers.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("support_stabilizing_fins", coBool);
+    // Legacy additive setting: a saved normal/tree job with automatic fins must
+    // not be migrated to fin-only supports. New jobs use the support type.
+    def->label = L("Automatic stabilizing fins");
+    def->tooltip = L("Automatically place thin bed-anchored fins with small breakaway tabs on objects without fin paint. Painted fin attachments are generated independently of this setting. Fins use the model filament and require flat-bed printing without a raft or spiral vase. Fin and tab dimensions must suit the nozzle. Obstructed fins are omitted.");
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    const auto fin_dimension = [this](const char *key, const char *label, const char *tooltip,
+                                      double value, double minimum, double maximum) {
+        ConfigOptionDef *option = this->add(key, coFloat);
+        option->label = label;
+        option->tooltip = tooltip;
+        option->category = L("Support");
+        option->sidetext = L("mm");
+        option->min = minimum;
+        option->max = maximum;
+        option->mode = comAdvanced;
+        option->set_default_value(new ConfigOptionFloat(value));
+    };
+    fin_dimension("support_fin_thickness", L("Fin thickness"),
+        L("Total width of the fin body. Widths of at least two nozzle diameters are printed with two lines."), 0.85, 0.1, 3.);
+    fin_dimension("support_fin_base_width", L("Fin base width per side"),
+        L("Extra width on each side of the fin at the build plate. Only the first layer is widened. The base uses whole lines and stops at obstructions. Set to 0 for no extra lines."), 2., 0., 15.);
+    fin_dimension("support_fin_length", L("Automatic fin reach"),
+        L("Radial reach for automatically placed fins. Painted fins derive their reach from the marked geometry."), 8., 2., 20.);
+    fin_dimension("support_fin_spacing", L("Fin spacing"),
+        L("Target distance between contact bridges along a painted underside fin, or between separate automatic fins."), 30., 5., 100.);
+    fin_dimension("support_fin_gap", L("Fin separation gap"),
+        L("Clearance from the object except at the breakaway tabs. Limited to two nozzle diameters and 1 mm."), 0.3, 0.1, 1.);
+    fin_dimension("support_fin_bridge_gap", L("Fin bridge contact gap"),
+        L("Clearance above each fin contact. The gap rounds up to a printable layer. Zero lets the fin touch the part without merging the fin and model toolpaths. The gap cannot exceed the fin separation gap."), 0.2, 0., 1.);
+    fin_dimension("support_fin_bridge_length", L("Fin contact length"),
+        L("Target length of each contact patch along the painted fin. The fin lines extend to follow the underside within each patch. Fin spacing and available support limit the length. Set to 0 for a single narrow contact."), 3., 0., 15.);
+    fin_dimension("support_fin_bridge_height", L("Fin contact height"),
+        L("Minimum height of the narrow connections under a painted underside, including the contact bead. The fin body stops lower to make room for complete layers. The contact gap above each connection is unchanged. Set to 0 to use only the fin separation gap."), 0., 0., 3.);
+    fin_dimension("support_fin_tab_width", L("Fin tab width"),
+        L("Extrusion width of the narrow breakaway neck. Must be at least one nozzle diameter and no wider than the fin."), 0.45, 0.1, 3.);
+    fin_dimension("support_fin_tab_height", L("Fin tab height"),
+        L("Maximum vertical thickness of a side-wall tab. At least one complete print layer must fit within this height. For contacts under the part, use Fin contact height."), 0.2, 0.05, 1.);
+    fin_dimension("support_fin_tab_spacing", L("Fin tab vertical spacing"),
+        L("Vertical distance between breakaway tab bands. Fins stop at their highest printable tab."), 8., 1., 50.);
 
     def = this->add("support_tree_arc_shelf_max_span", coFloat);
     def->label = L("Maximum support shelf span");

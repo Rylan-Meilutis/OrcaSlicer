@@ -133,6 +133,9 @@ Slic3r::ExtrusionRole convert(EGCodeExtrusionRole role)
     case EGCodeExtrusionRole::SmoothOuterWall:          { return Slic3r::ExtrusionRole::erSmoothOuterWall; }
     case EGCodeExtrusionRole::NonplanarInterlockingWall:{ return Slic3r::ExtrusionRole::erNonplanarInterlockingWall; }
     case EGCodeExtrusionRole::ShrinkageCompensation:    { return Slic3r::ExtrusionRole::erShrinkageCompensation; }
+    case EGCodeExtrusionRole::LSeam:                   { return Slic3r::ExtrusionRole::erLSeam; }
+    case EGCodeExtrusionRole::ScarfSeam:               { return Slic3r::ExtrusionRole::erScarfSeam; }
+    case EGCodeExtrusionRole::ZContouredTop:           { return Slic3r::ExtrusionRole::erZContouredTop; }
     default:                                            { return Slic3r::ExtrusionRole::erNone; }
     }
 }
@@ -171,6 +174,9 @@ EGCodeExtrusionRole convert(Slic3r::ExtrusionRole role)
     case Slic3r::ExtrusionRole::erSmoothOuterWall:             { return EGCodeExtrusionRole::SmoothOuterWall; }
     case Slic3r::ExtrusionRole::erNonplanarInterlockingWall:   { return EGCodeExtrusionRole::NonplanarInterlockingWall; }
     case Slic3r::ExtrusionRole::erShrinkageCompensation:       { return EGCodeExtrusionRole::ShrinkageCompensation; }
+    case Slic3r::ExtrusionRole::erLSeam:                      { return EGCodeExtrusionRole::LSeam; }
+    case Slic3r::ExtrusionRole::erScarfSeam:                  { return EGCodeExtrusionRole::ScarfSeam; }
+    case Slic3r::ExtrusionRole::erZContouredTop:              { return EGCodeExtrusionRole::ZContouredTop; }
     default:                                                   { return EGCodeExtrusionRole::None; }
     }
 }
@@ -275,6 +281,7 @@ void LayersClosedByInfill::add(uint32_t layer_id, int object_id, EGCodeExtrusion
     }
     case EGCodeExtrusionRole::SolidInfill:
     case EGCodeExtrusionRole::TopSolidInfill:
+    case EGCodeExtrusionRole::ZContouredTop:
     case EGCodeExtrusionRole::Ironing:
     case EGCodeExtrusionRole::BridgeInfill:
     case EGCodeExtrusionRole::BottomSurface:
@@ -350,9 +357,26 @@ GCodeInputData convert(const Slic3r::GCodeProcessorResult& result, const std::ve
     uint32_t src_layer_id = std::numeric_limits<uint32_t>::max();
     uint32_t layer_id     = 0;
     LayersClosedByInfill closed_layers;
+    size_t physical_move = 0;
     for (size_t i = 1; i < moves.size(); ++i) {
         const Slic3r::GCodeProcessorResult::MoveVertex& curr = moves[i];
         const Slic3r::GCodeProcessorResult::MoveVertex& prev = moves[i - 1];
+        // The speed planner inserts display vertices *before* the processor
+        // endpoint. They belong to the very same bead, not separate deposits.
+        // Keep real arc chords distinct even if they share a G-code line.
+        if (physical_move < i) {
+            physical_move = i;
+            while (physical_move + 1 < moves.size() && moves[physical_move].internal_only)
+                ++physical_move;
+        }
+        const auto &owner = moves[physical_move];
+        const size_t source = curr.internal_only && !owner.internal_only && curr.gcode_id == owner.gcode_id &&
+                              curr.type == owner.type && curr.extruder_id == owner.extruder_id ? physical_move : i;
+        auto set_source = [&](libvgcode::PathVertex &v) {
+            v.source_move_id = source;
+            if (result.thermal_stress_mpa.size() == moves.size())
+                v.thermal_stress_mpa = result.thermal_stress_mpa[source];
+        };
         const EMoveType curr_type = convert(curr.type);
         const EGCodeExtrusionRole curr_role = convert(curr.extrusion_role);
         if (curr.layer_id != src_layer_id) {
@@ -383,9 +407,7 @@ GCodeInputData convert(const Slic3r::GCodeProcessorResult& result, const std::ve
                 /* ORCA: Add Jerk visualization support */ curr.jerk };
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
             ret.vertices.emplace_back(vertex);
-            ret.vertices.back().source_move_id = i;
-            if (result.thermal_stress_mpa.size() == moves.size())
-                ret.vertices.back().thermal_stress_mpa = result.thermal_stress_mpa[i];
+            set_source(ret.vertices.back());
         }
 
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
@@ -407,9 +429,7 @@ GCodeInputData convert(const Slic3r::GCodeProcessorResult& result, const std::ve
             /* ORCA: Add Jerk visualization support */ curr.jerk };
 #endif // VGCODE_ENABLE_COG_AND_TOOL_MARKERS
         ret.vertices.emplace_back(vertex);
-        ret.vertices.back().source_move_id = i;
-        if (result.thermal_stress_mpa.size() == moves.size())
-            ret.vertices.back().thermal_stress_mpa = result.thermal_stress_mpa[i];
+        set_source(ret.vertices.back());
     }
     assert(ret.vertices.size() == vertices_count);
     // A no-op when the count above is exact; restores the exact fit if the count ever drifts.

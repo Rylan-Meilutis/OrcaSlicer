@@ -8046,6 +8046,34 @@ bool any_filename_contains(const fs::path &root, const std::string &needle)
 
 } // namespace
 
+TEST_CASE("Project printer covers also resolve with no enabled printer vendor", "[PresetBundle][PrinterImage]")
+{
+    ScopedTemporaryDir temp_dir;
+    ScopedResourcesDir resources(temp_dir.path());
+    const fs::path profiles = temp_dir.path() / "profiles";
+    fs::create_directories(profiles / "Prusa");
+    const auto indx = profiles / "Prusa" / "Prusa CORE One INDX RME_cover.png";
+    std::ofstream(indx.string()) << "image";
+
+    PresetBundle bundle;
+    REQUIRE(bundle.vendors.empty());
+    CHECK(bundle.get_cover_for_printer_model("Prusa CORE One INDX RME", true) == indx.string());
+    CHECK(bundle.get_cover_for_printer_model("Prusa Core One Indx", true) == indx.string());
+    CHECK(bundle.get_cover_for_printer_model("Prusa Core One Indx", false).empty());
+    CHECK(bundle.get_cover_for_printer_model("../Prusa/Prusa CORE One INDX RME", false).empty());
+
+    const auto base = profiles / "Prusa" / "Example_cover.png";
+    std::ofstream(base.string()) << "image";
+    CHECK(bundle.get_cover_for_printer_model("Example RME", true) == base.string());
+    auto &printer = bundle.vendors["Prusa"].models.emplace_back();
+    printer.id = "Example";
+    printer.name = "Display name";
+    CHECK(bundle.get_cover_for_printer_model("Display name", false) == base.string());
+    CHECK(bundle.get_cover_for_printer_model("Example", false) == base.string());
+    CHECK(bundle.get_cover_for_printer_model("Unknown", false).empty());
+    CHECK(bundle.vendors.size() == 1);
+}
+
 TEST_CASE("Config import confines zip entries, preset names and bundle ids to the preset directory", "[Preset][Bundle][Regression]")
 {
     ScopedTemporaryDir temp_dir;

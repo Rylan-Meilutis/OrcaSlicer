@@ -4,6 +4,7 @@
 #include "libslic3r/SVG.hpp"
 #include "libslic3r/MTUtils.hpp"
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/Model.hpp"
 #include "libslic3r/ModelArrange.hpp"
 #include "libslic3r/SequentialGantryGeometry.hpp"
 #include "libslic3r/IMEXArrange.hpp"
@@ -53,6 +54,63 @@
 
 namespace Slic3r { namespace GUI {
     using ArrangePolygon = arrangement::ArrangePolygon;
+
+static bool has_curved_roof(const DynamicPrintConfig &config, const Model &model, PartPlateList &plates, bool current_only)
+{
+    // Most jobs opt out. Don't sample any geometry unless a printable part
+    // on a participating plate can actually request curved layers.
+    PartPlate *current = plates.get_curr_plate();
+    for (size_t oi = 0; oi < model.objects.size(); ++oi) {
+        ModelObject *object = model.objects[oi];
+        const auto *enabled = object->get_config_value<ConfigOptionBool>(config, "nonplanar_layers");
+        if (std::none_of(object->volumes.begin(), object->volumes.end(), [enabled](const ModelVolume *volume) {
+                const auto *option = volume->config.option("nonplanar_layers");
+                return volume->is_model_part() && (option ? option->getBool() : enabled && enabled->value);
+            })) continue;
+        for (size_t ii = 0; ii < object->instances.size(); ++ii) {
+            ModelInstance *instance = object->instances[ii];
+            if (!instance->printable) continue;
+            if (current_only) {
+                if (!current->contain_instance(oi, ii) && !current->intersect_instance(oi, ii)) continue;
+            } else if (const int bed = plates.find_instance(oi, ii); bed >= 0 && plates.is_locked(bed))
+                continue;
+            if (get_instance_arrange_poly(instance, config).curved_depth > 0.) return true;
+        }
+    }
+    return false;
+}
+
+bool resolve_curved_arrange_config(DynamicPrintConfig &config, const Model &model, PartPlateList &plates,
+                                   ArrangeScope scope, const arrangement::ArrangeParams &params)
+{
+    if (params.is_seq_print || params.is_belt) return false;
+    if (const auto *belt = config.option<ConfigOptionBool>("belt_printer"); belt && belt->value) return false;
+
+    // Support footprint and tool assignment are needed before packing. In
+    // Arrange all the destination is unknown: don't borrow one plate's
+    // overrides for other plates that use a different support setup.
+    static const t_config_option_keys keys{"enable_support", "support_type", "support_filament", "support_interface_filament"};
+    DynamicPrintConfig profile;
+    profile.apply_only(config, keys);
+    std::optional<DynamicPrintConfig> common;
+    const bool current_only = scope != ArrangeScope::AllPlates;
+    const int first = current_only ? plates.get_curr_plate_index() : 0;
+    const int end = current_only ? first + 1 : plates.get_plate_count();
+    for (int i = first; i < end; ++i) {
+        PartPlate *plate = plates.get_plate(i);
+        if (!plate || plate->is_locked()) continue;
+        DynamicPrintConfig support = profile;
+        support.apply_only(*plate->config(), keys);
+        if (common && *common != support)
+            return false;
+        common = std::move(support);
+    }
+    const bool override_support = common && *common != profile;
+    if (!override_support && scope != ArrangeScope::FillBed) return false;
+    if (!has_curved_roof(config, model, plates, current_only)) return false;
+    if (override_support) config.apply(*common);
+    return true;
+}
 
 void set_arrange_polygon_bed_exclusion_extruders(ArrangePolygon &polygon, const ModelObject &object,
                                                   const PartPlate &plate, const DynamicPrintConfig &config)
@@ -297,22 +355,14 @@ void ArrangeJob::clear_input()
     current_plate_index = 0;
 }
 
-ArrangePolygon ArrangeJob::prepare_arrange_polygon(void *model_instance, const PartPlate *mapping_plate)
-{
-    ModelInstance* instance = (ModelInstance*)model_instance;
-    const Slic3r::DynamicPrintConfig& config = wxGetApp().preset_bundle->full_config();
-    ArrangePolygon polygon = get_instance_arrange_poly(instance, config);
-    if (mapping_plate != nullptr)
-        set_arrange_polygon_bed_exclusion_extruders(polygon, *instance->get_object(), *mapping_plate, config);
-    return polygon;
-}
-
 void ArrangeJob::prepare_selected() {
     PartPlateList& plate_list = m_plater->get_partplate_list();
 
     clear_input();
 
     Model& model = m_plater->model();
+    DynamicPrintConfig config = wxGetApp().preset_bundle->full_config();
+    resolve_curved_arrange_config(config, model, plate_list, ArrangeScope::AllPlates, params);
     bool selected_is_locked = false;
     //BBS: remove logic for unselected object
     //double stride = bed_stride_x(m_plater);
@@ -339,9 +389,8 @@ void ArrangeJob::prepare_selected() {
 
         for (size_t i = 0; i < inst_sel.size(); ++i) {
             ModelInstance* mi = mo->instances[i];
-            ArrangePolygon&& ap = prepare_arrange_polygon(mo->instances[i]);
-            set_arrange_polygon_bed_exclusion_extruders_for_all_plates(
-                ap, *mo, plate_list, wxGetApp().preset_bundle->full_config());
+            ArrangePolygon ap = get_instance_arrange_poly(mi, config);
+            set_arrange_polygon_bed_exclusion_extruders_for_all_plates(ap, *mo, plate_list, config);
             //BBS: partplate_list preprocess
             //remove the locked plate's instances, neither in selected, nor in un-selected
             bool locked = plate_list.preprocess_arrange_polygon(oidx, i, ap, inst_sel[i]);
@@ -407,6 +456,8 @@ void ArrangeJob::prepare_all() {
 
 
     Model &model = m_plater->model();
+    DynamicPrintConfig config = wxGetApp().preset_bundle->full_config();
+    resolve_curved_arrange_config(config, model, plate_list, ArrangeScope::AllPlates, params);
     bool selected_is_locked = false;
 
     // Go through the objects and check if inside the selection
@@ -417,9 +468,8 @@ void ArrangeJob::prepare_all() {
 
         for (size_t i = 0; i < mo->instances.size(); ++i) {
             ModelInstance * mi = mo->instances[i];
-            ArrangePolygon&& ap = prepare_arrange_polygon(mo->instances[i]);
-            set_arrange_polygon_bed_exclusion_extruders_for_all_plates(
-                ap, *mo, plate_list, wxGetApp().preset_bundle->full_config());
+            ArrangePolygon ap = get_instance_arrange_poly(mi, config);
+            set_arrange_polygon_bed_exclusion_extruders_for_all_plates(ap, *mo, plate_list, config);
             //BBS: partplate_list preprocess
             //remove the locked plate's instances, neither in selected, nor in un-selected
             bool locked = plate_list.preprocess_arrange_polygon(oidx, i, ap, true);
@@ -605,6 +655,8 @@ void ArrangeJob::prepare_partplate() {
     }
 
     Model& model = m_plater->model();
+    DynamicPrintConfig config = wxGetApp().preset_bundle->full_config();
+    resolve_curved_arrange_config(config, model, plate_list, ArrangeScope::CurrentPlate, params);
 
     // Go through the objects and check if inside the selection
     for (size_t oidx = 0; oidx < model.objects.size(); ++oidx)
@@ -615,7 +667,8 @@ void ArrangeJob::prepare_partplate() {
         for (size_t inst_idx = 0; inst_idx < mo->instances.size(); ++inst_idx)
         {
             bool             in_plate = plate->contain_instance(oidx, inst_idx) || plate->intersect_instance(oidx, inst_idx);
-            ArrangePolygon&& ap = prepare_arrange_polygon(mo->instances[inst_idx], plate);
+            ArrangePolygon ap = get_instance_arrange_poly(mo->instances[inst_idx], config);
+            set_arrange_polygon_bed_exclusion_extruders(ap, *mo, *plate, config);
 
             ArrangePolygons& cont = mo->instances[inst_idx]->printable ?
                 (in_plate ? m_selected : m_unselected) :

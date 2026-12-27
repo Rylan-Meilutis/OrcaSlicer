@@ -177,7 +177,8 @@ public:
         EGCodeExtrusionRole::StaggeredPerimeter,
         EGCodeExtrusionRole::SmoothOuterWall,
         EGCodeExtrusionRole::NonplanarInterlockingWall,
-        EGCodeExtrusionRole::ShrinkageCompensation
+        EGCodeExtrusionRole::ShrinkageCompensation,
+        EGCodeExtrusionRole::LSeam, EGCodeExtrusionRole::ScarfSeam, EGCodeExtrusionRole::ZContouredTop
     }) const;
 
     bool is_option_visible(EOptionType type) const;

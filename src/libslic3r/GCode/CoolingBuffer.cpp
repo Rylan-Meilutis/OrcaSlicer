@@ -5,6 +5,7 @@
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Circle.hpp"
 #include "CoolingBuffer.hpp"
+#include "FanMover.hpp"
 #include "GCodeProcessor.hpp"
 #include "libslic3r/Machine.hpp"
 #include <algorithm>
@@ -41,7 +42,9 @@
 
 namespace Slic3r {
 
-CoolingBuffer::CoolingBuffer(GCode &gcodegen) : m_config(gcodegen.config()), m_gcodegen(gcodegen), m_toolchange_prefix(gcodegen.writer().toolchange_prefix()), m_current_extruder(0), m_current_nozzle(0),
+CoolingBuffer::CoolingBuffer(GCode &gcodegen, bool track_logical_tools) :
+    m_toolchange_prefix(gcodegen.writer().toolchange_prefix()), m_track_logical_tools(track_logical_tools),
+    m_config(gcodegen.config()), m_gcodegen(gcodegen), m_current_extruder(0), m_current_nozzle(0),
     m_layer_timer_config(gcodegen.config())
 {
     m_layer_timer_config.machine_load_filament_time.value   = 0.;
@@ -78,7 +81,7 @@ struct CoolingLine
 {
     enum Type {
         TYPE_SET_TOOL           = 1 << 0,
-        TYPE_EXTRUDE_END        = 1 << 1,
+        TYPE_REMOVE_COMMENT     = 1 << 1,
         TYPE_OVERHANG_FAN_START = 1 << 2,
         TYPE_OVERHANG_FAN_END   = 1 << 3,
         TYPE_G0                 = 1 << 4,
@@ -107,6 +110,10 @@ struct CoolingLine
         // Belt printers: extrusions within the first-layer band above the belt.
         TYPE_BELT_BAND_START           = 1 << 23,
         TYPE_BELT_BAND_END             = 1 << 24,
+        TYPE_DECK_WALL_FAN_START       = 1 << 25,
+        TYPE_DECK_WALL_FAN_END         = 1 << 26,
+        TYPE_STARTS_WITH_FEATURE       = 1 << 27,
+        TYPE_SUPPORTED_BRIDGE          = 1 << 28,
     };
 
     CoolingLine(unsigned int type, size_t  line_start, size_t  line_end) :
@@ -138,6 +145,7 @@ struct CoolingLine
     float   time_max;
     // If marked with the "slowdown" flag, the line has been slowed down.
     bool    slowdown;
+    unsigned int tool_id = 0;
 };
 
 // Calculate the required per extruder time stretches.
@@ -532,6 +540,8 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
     // Index of an existing CoolingLine of the current adjustment, which holds the feedrate setting command
     // for a sequence of extrusion moves.
     size_t            active_speed_modifier = size_t(-1);
+    size_t            previous_deck_end = size_t(-1);
+    size_t            pending_deck_start = size_t(-1);
 
     // Orca: Whether we had our first extrusion in this layer.
     bool layer_had_extrusion = false;
@@ -683,18 +693,21 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
             }
             current_pos = std::move(new_pos);
         } else if (boost::starts_with(sline, ";_EXTRUDE_END")) {
-            line.type = CoolingLine::TYPE_EXTRUDE_END;
+            line.type = CoolingLine::TYPE_REMOVE_COMMENT;
             active_speed_modifier = size_t(-1);
-        } else if (boost::starts_with(sline, m_toolchange_prefix)) {
+        } else if (const auto logical = m_track_logical_tools ? FanMover::logical_tool_id(sline) : std::string_view{};
+                   !logical.empty() || boost::starts_with(sline, m_toolchange_prefix)) {
+            const auto argument = logical.empty() ? std::string_view(sline).substr(m_toolchange_prefix.size()) : logical;
             unsigned int new_extruder = 0;
-            auto ret = std::from_chars(sline.data() + m_toolchange_prefix.size(), sline.data() + sline.size(), new_extruder);
-            if (std::errc::invalid_argument != ret.ec) {
+            auto ret = std::from_chars(argument.data(), argument.data() + argument.size(), new_extruder);
+            if (ret.ec == std::errc{}) {
                 // Only change extruder in case the number is meaningful. User could provide an out-of-range index through custom gcodes -
                 // those shall be ignored.
                 if (new_extruder < map_extruder_to_per_extruder_adjustment.size()) {
                     if (new_extruder != current_extruder) {
                         // Switch the tool.
                         line.type        = CoolingLine::TYPE_SET_TOOL;
+                        line.tool_id     = new_extruder;
                         current_extruder = new_extruder;
                         adjustment       = &per_extruder_adjustments[map_extruder_to_per_extruder_adjustment[current_extruder]];
                         changed_filament |= ! layer_had_extrusion;
@@ -711,6 +724,8 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
             line.type = CoolingLine::TYPE_OVERHANG_FAN_END;
         } else if (boost::starts_with(sline, ";_INTERNAL_BRIDGE_FAN_START")) { // ORCA: Add support for separate internal bridge fan speed control
             line.type = CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START;
+            if (boost::starts_with(sline, ";_INTERNAL_BRIDGE_FAN_START_SUPPORTED"))
+                line.type |= CoolingLine::TYPE_SUPPORTED_BRIDGE;
         } else if (boost::starts_with(sline, ";_INTERNAL_BRIDGE_FAN_END")) { // ORCA: Add support for separate internal bridge fan speed control
             line.type = CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_END;
         } else if (boost::starts_with(sline, ";_SUPP_INTERFACE_FAN_START")) {
@@ -725,6 +740,10 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
             line.type = CoolingLine::TYPE_ARC_OVERHANG_FAN_START;
         } else if (boost::starts_with(sline, ";_ARC_OVERHANG_FAN_END")) {
             line.type = CoolingLine::TYPE_ARC_OVERHANG_FAN_END;
+        } else if (sline == ";_DECK_WALL_FAN_START") {
+            line.type = CoolingLine::TYPE_DECK_WALL_FAN_START;
+        } else if (sline == ";_DECK_WALL_FAN_END") {
+            line.type = CoolingLine::TYPE_DECK_WALL_FAN_END;
         } else if (boost::starts_with(sline, ";_BELT_BAND_START")) {
             line.type = CoolingLine::TYPE_BELT_BAND_START;
         } else if (boost::starts_with(sline, ";_BELT_BAND_END")) {
@@ -741,6 +760,32 @@ std::vector<PerExtruderAdjustments> CoolingBuffer::parse_layer_gcode(const std::
             line.type = CoolingLine::TYPE_FORCE_RESUME_FAN;
         }
 
+        // Do not pulse the fan (or trigger a kick-start) between neighboring
+        // deck paths. Only comments, speed settings and plain travel may join them.
+        if (line.type == CoolingLine::TYPE_DECK_WALL_FAN_END) {
+            previous_deck_end = adjustment->lines.size();
+        } else if (previous_deck_end != size_t(-1)) {
+            if (line.type == CoolingLine::TYPE_DECK_WALL_FAN_START)
+                adjustment->lines[previous_deck_end].type = line.type = CoolingLine::TYPE_REMOVE_COMMENT;
+            const bool comment = line.type == 0 && (sline.empty() || sline.front() == ';');
+            const bool travel = (line.type & (CoolingLine::TYPE_G0 | CoolingLine::TYPE_G1)) && !boost::contains(sline, " E");
+            if (!comment && !travel)
+                previous_deck_end = size_t(-1);
+        }
+        // Role markers follow the path's speed command. If the very first
+        // segment needs feature cooling, avoid a spurious off/on transition.
+        if (line.type == CoolingLine::TYPE_DECK_WALL_FAN_START) {
+            pending_deck_start = adjustment->lines.size();
+        } else if (pending_deck_start != size_t(-1)) {
+            if (line.type & (CoolingLine::TYPE_OVERHANG_FAN_START | CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START |
+                             CoolingLine::TYPE_SUPPORT_INTERFACE_FAN_START | CoolingLine::TYPE_IRONING_FAN_START |
+                             CoolingLine::TYPE_ARC_OVERHANG_FAN_START)) {
+                adjustment->lines[pending_deck_start].type |= CoolingLine::TYPE_STARTS_WITH_FEATURE;
+                pending_deck_start = size_t(-1);
+            } else if (line.length > 0.f || (line.type & (CoolingLine::TYPE_SET_TOOL | CoolingLine::TYPE_DECK_WALL_FAN_END))) {
+                pending_deck_start = size_t(-1);
+            }
+        }
         if (line.type != 0)
             adjustment->lines.emplace_back(std::move(line));
     }
@@ -1085,7 +1130,13 @@ std::string CoolingBuffer::apply_layer_cooldown(
     int  ironing_fan_speed   = 0; // ORCA: Add support for ironing fan speed control
     bool arc_overhang_fan_control = false;
     int  arc_overhang_fan_speed = 0;
+    // A feature may inherit the normal fan (e.g. an overhang below the
+    // filament's base speed). Keep the original targets for marked paths.
+    int feature_part = 0, feature_aux = 0, normal_aux = 0, feature_lead_ms = -1;
+    int deck_fan = -1;
+    bool ease_inherited_bridge = false;
     auto change_extruder_set_fan = [ this, layer_id, layer_time, &new_gcode, part_cooling_fan_min_pwm,
+        &feature_part, &feature_aux, &normal_aux, &feature_lead_ms, &deck_fan, &ease_inherited_bridge,
         &overhang_fan_control, &overhang_fan_speed,
         &internal_bridge_fan_control, &internal_bridge_fan_speed,
         &supp_interface_fan_control, &supp_interface_fan_speed,
@@ -1100,7 +1151,10 @@ std::string CoolingBuffer::apply_layer_cooldown(
         float fan_min_speed = m_config.fan_min_speed.get_at(config_index);
         float fan_speed_new = EXTRUDER_CONFIG(reduce_fan_stop_start_freq) ? fan_min_speed : 0;
         //BBS
-        int additional_fan_speed_new = m_config.additional_cooling_fan_speed.get_at(config_index);
+        normal_aux = m_config.additional_cooling_fan_speed.get_at(config_index);
+        double limit_weight = 0.;
+        deck_fan = -1;
+        ease_inherited_bridge = false;
         int close_fan_the_first_x_layers = EXTRUDER_CONFIG(close_fan_the_first_x_layers);
         // Is the fan speed ramp enabled?
         int full_fan_speed_layer = EXTRUDER_CONFIG(full_fan_speed_layer);
@@ -1135,12 +1189,37 @@ std::string CoolingBuffer::apply_layer_cooldown(
             ironing_fan_control         = false;
             arc_overhang_fan_speed       = initial_layer_fan_speed;
             arc_overhang_fan_control     = false;
-            // additional_fan_speed_new is left at its configured value (auxiliary fan is independent of the
+            // normal_aux is left at its configured value (auxiliary fan is independent of the
             // part-cooling override).
         } else if (int(layer_id) >= close_fan_the_first_x_layers) {
             float   fan_max_speed             = m_config.fan_max_speed.get_at(config_index);
             float slow_down_layer_time = float(EXTRUDER_CONFIG(slow_down_layer_time));
             float fan_cooling_layer_time      = float(EXTRUDER_CONFIG(fan_cooling_layer_time));
+            // Only sustained, long layers may ease cooling. Use the active
+            // profile, including unrecognized materials, never a short-layer
+            // request, first-layer override or fan startup ramp.
+            const bool long_layer = layer_time >= fan_cooling_layer_time;
+            const bool deck_allowed = long_layer && fan_cooling_layer_time > 0.f && layer_time > slow_down_layer_time &&
+                layer_id > 0 && int(layer_id + 1) >= full_fan_speed_layer && !m_config.belt_printer;
+            ease_inherited_bridge = deck_allowed && EXTRUDER_CONFIG(internal_bridge_fan_speed) < 0;
+            if (deck_allowed && EXTRUDER_CONFIG(reduce_fan_stop_start_freq)) {
+                // Trim at most a fifth of the long-layer baseline and no
+                // more than the profile's cooling range. Keep fixed fans.
+                const int base = int(fan_min_speed);
+                deck_fan = base - std::min(base / 5, std::max(0, int(fan_max_speed) - base));
+            }
+            // Retain the existing ABS/ASA policy for the optional baseline
+            // and the independent, material-specific whole-layer cap.
+            if (m_current_extruder < m_config.filament_type.values.size() &&
+                layer_time > slow_down_layer_time && std::max(slow_down_layer_time, fan_cooling_layer_time) > 0.f) {
+                const auto &type = m_config.filament_type.values[m_current_extruder];
+                if (type == "ABS" || type == "ASA") {
+                    if (deck_fan >= 0) deck_fan = 0;
+                    if (m_config.warp_long_layer_fan_limit.value >= 0. && m_config.warp_long_layer_fan_limit.value < 100.)
+                        limit_weight = long_layer ? 1. :
+                            (layer_time - slow_down_layer_time) / (fan_cooling_layer_time - slow_down_layer_time);
+                }
+            }
             //BBS: always enable the fan speed interpolation according to layer time
             //if (EXTRUDER_CONFIG(cooling)) {
                 if (layer_time < slow_down_layer_time) {
@@ -1198,7 +1277,7 @@ std::string CoolingBuffer::apply_layer_cooldown(
             overhang_fan_control = false;
             overhang_fan_speed   = 0;
             fan_speed_new      = 0;
-            additional_fan_speed_new = 0;
+            normal_aux = 0;
             supp_interface_fan_control = false; 
             supp_interface_fan_speed   = 0;
             internal_bridge_fan_control = false; // ORCA: Add support for separate internal bridge fan speed control
@@ -1207,6 +1286,23 @@ std::string CoolingBuffer::apply_layer_cooldown(
             ironing_fan_speed = 0; // ORCA: Add support for ironing fan speed control
             arc_overhang_fan_control = false;
             arc_overhang_fan_speed = 0;
+        }
+        feature_part = int(fan_speed_new);
+        feature_aux = normal_aux;
+        // Restrict look-ahead only on fully long layers. A zero base duty
+        // alone cannot prevent the next feature cooling an ordinary wall.
+        const double lead = m_config.warp_fan_feature_lead_time.value;
+        feature_lead_ms = limit_weight >= 1. && lead >= 0. && lead <= 30. && lead < std::abs(m_config.fan_speedup_time.value)
+            ? int(std::ceil(lead * 1000.)) : -1;
+        if (limit_weight > 0.) {
+            // Attenuate the actual request, not the minimum: with a zero
+            // minimum the interpolated speed can still be substantial.
+            const auto limit = [&](int speed) {
+                const int cap = int(m_config.warp_long_layer_fan_limit.value);
+                return speed - int(std::round(limit_weight * std::max(0, speed - cap)));
+            };
+            fan_speed_new = limit(feature_part);
+            if (m_config.auxiliary_fan.value) normal_aux = limit(feature_aux);
         }
         // A tool change may keep the same configured base fan speed while the physical fan is
         // still running at the previous filament's overhang speed. Restore the base speed before
@@ -1218,8 +1314,8 @@ std::string CoolingBuffer::apply_layer_cooldown(
                 new_gcode  += GCodeWriter::set_fan(m_config.gcode_flavor, m_fan_speed, part_cooling_fan_min_pwm);
         }
         //BBS
-        if (additional_fan_speed_new != m_additional_fan_speed) {
-            m_additional_fan_speed = additional_fan_speed_new;
+        if (normal_aux != m_additional_fan_speed) {
+            m_additional_fan_speed = normal_aux;
             if (immediately_apply && m_config.auxiliary_fan.value)
                 new_gcode += GCodeWriter::set_additional_fan(m_additional_fan_speed);
         }
@@ -1243,6 +1339,8 @@ std::string CoolingBuffer::apply_layer_cooldown(
     // Belt printers: a band still open from the previous layer has to take the fan back from
     // the layer-level speed issued just above.
     bool need_set_fan = m_belt_band_active;
+    bool deck_path = false;
+    bool supported_bridge = false;
 
     for (const CoolingLine *line : lines) {
         const char *line_start  = gcode.c_str() + line->line_start;
@@ -1253,19 +1351,23 @@ std::string CoolingBuffer::apply_layer_cooldown(
             // M106 addresses the selected tool on toolchangers. Select it before
             // restoring its fan, even if both filaments request the same speed.
             new_gcode.append(line_start, line_end - line_start);
-            unsigned int new_extruder = 0;
-            auto ret = std::from_chars(line_start + m_toolchange_prefix.size(), line_end, new_extruder);
-            if (std::errc::invalid_argument != ret.ec) {
-                if (new_extruder != m_current_extruder) {
-                    m_current_extruder = new_extruder;
-                    m_current_fan_speed = -1;
-                    // Keep role requests: the generator coalesces consecutive
-                    // same-role paths across tools. The next path's END marker
-                    // clears them when its role changes.
-                    change_extruder_set_fan(true);
-                    need_set_fan = true;
-                }
+            if (line->tool_id != m_current_extruder) {
+                m_current_extruder = line->tool_id;
+                m_current_fan_speed = -1;
+                deck_path = false;
+                supported_bridge = false;
+                // Keep role requests: the generator coalesces consecutive
+                // same-role paths across tools. The next path's END marker
+                // clears them when its role changes.
+                change_extruder_set_fan(true);
+                need_set_fan = true;
             }
+        } else if (line->type & CoolingLine::TYPE_DECK_WALL_FAN_START) {
+            deck_path = deck_fan >= 0 && deck_fan < m_fan_speed;
+            need_set_fan |= deck_path && !(line->type & CoolingLine::TYPE_STARTS_WITH_FEATURE);
+        } else if (line->type & CoolingLine::TYPE_DECK_WALL_FAN_END) {
+            need_set_fan |= deck_path;
+            deck_path = false;
         } else if (line->type & CoolingLine::TYPE_OVERHANG_FAN_START) {
             if (!fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START]) {
                 need_set_fan = true;
@@ -1277,10 +1379,10 @@ std::string CoolingBuffer::apply_layer_cooldown(
             }
             need_set_fan = true;
         } else if (line->type & CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START) { // ORCA: Add support for separate internal bridge fan speed control
-            if (!fan_speed_change_requests[CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START]) {
-                need_set_fan = true;
-                fan_speed_change_requests[CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START] = true;
-           }
+            const bool supported = (line->type & CoolingLine::TYPE_SUPPORTED_BRIDGE) != 0;
+            need_set_fan |= supported != supported_bridge || !fan_speed_change_requests[CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START];
+            supported_bridge = supported;
+            fan_speed_change_requests[CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START] = true;
         } else if (line->type & CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_END) { // ORCA: Add support for separate internal bridge fan speed control
             if (fan_speed_change_requests[CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START]) {
                 fan_speed_change_requests[CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START] = false;
@@ -1333,7 +1435,7 @@ std::string CoolingBuffer::apply_layer_cooldown(
             m_belt_band_active = false;
             need_set_fan       = true;
         }
-        else if (line->type & CoolingLine::TYPE_EXTRUDE_END) {
+        else if (line->type & CoolingLine::TYPE_REMOVE_COMMENT) {
             // Just remove this comment.
         } else if (line->type & (CoolingLine::TYPE_ADJUSTABLE | CoolingLine::TYPE_EXTERNAL_PERIMETER | CoolingLine::TYPE_WIPE | CoolingLine::TYPE_HAS_F)) {
             // Find the start of a comment, or roll to the end of line.
@@ -1419,8 +1521,24 @@ std::string CoolingBuffer::apply_layer_cooldown(
         }
 
         if (need_set_fan) {
+            const bool feature = (deck_path || feature_lead_ms >= 0 || feature_part != m_fan_speed || feature_aux != normal_aux) &&
+                std::any_of(fan_speed_change_requests.begin(), fan_speed_change_requests.end(),
+                    [](const auto &request) { return request.first != CoolingLine::TYPE_FORCE_RESUME_FAN && request.second; });
+            const int aux = feature && !m_belt_band_active ? feature_aux : normal_aux;
+            if (aux != m_additional_fan_speed && m_config.auxiliary_fan.value) {
+                new_gcode += GCodeWriter::set_additional_fan(aux);
+                m_additional_fan_speed = aux;
+            }
             const auto set_fan = [&](int speed) {
                 if (m_current_fan_speed != speed || fan_speed_change_requests[CoolingLine::TYPE_FORCE_RESUME_FAN]) {
+                    if ((line->type & CoolingLine::TYPE_DECK_WALL_FAN_END) && speed > m_current_fan_speed && m_config.fan_speedup_time.value != 0) {
+                        new_gcode += FanMover::deck_restore_marker;
+                        new_gcode += '\n';
+                    } else if (feature && feature_lead_ms >= 0 && speed > m_current_fan_speed &&
+                        speed > m_config.warp_long_layer_fan_limit.value && !fan_speed_change_requests[CoolingLine::TYPE_FORCE_RESUME_FAN]) {
+                        new_gcode += FanMover::feature_lead_marker;
+                        new_gcode += std::to_string(feature_lead_ms) + "\n";
+                    }
                     new_gcode += GCodeWriter::set_fan(m_config.gcode_flavor, speed, part_cooling_fan_min_pwm);
                     m_current_fan_speed = speed;
                 }
@@ -1438,7 +1556,10 @@ std::string CoolingBuffer::apply_layer_cooldown(
             } else if (overhang_fan_control && fan_speed_change_requests[CoolingLine::TYPE_OVERHANG_FAN_START]){
                 set_fan(overhang_fan_speed);
             } else if (internal_bridge_fan_control && fan_speed_change_requests[CoolingLine::TYPE_INTERNAL_BRIDGE_FAN_START]){ // ORCA: Add support for separate internal bridge fan speed control
-                set_fan(internal_bridge_fan_speed);
+                // Keep the uncapped ordinary cooling and at least half of
+                // the inherited bridge boost. Explicit speeds are absolute.
+                const int boost = std::max(0, internal_bridge_fan_speed - feature_part);
+                set_fan(internal_bridge_fan_speed - (supported_bridge && ease_inherited_bridge ? boost / 2 : 0));
             }
             else if (supp_interface_fan_control && fan_speed_change_requests[CoolingLine::TYPE_SUPPORT_INTERFACE_FAN_START]){
                 set_fan(supp_interface_fan_speed);
@@ -1447,7 +1568,7 @@ std::string CoolingBuffer::apply_layer_cooldown(
                 set_fan(ironing_fan_speed);
             }
             else {
-                set_fan(m_fan_speed);
+                set_fan(feature ? feature_part : deck_path ? deck_fan : m_fan_speed);
             }
             fan_speed_change_requests[CoolingLine::TYPE_FORCE_RESUME_FAN] = false;
             need_set_fan = false;

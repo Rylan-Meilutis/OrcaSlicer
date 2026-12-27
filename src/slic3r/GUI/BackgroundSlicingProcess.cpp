@@ -22,6 +22,7 @@
 #include "libslic3r/GCode/ThumbnailData.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/ThermoelasticGCode.hpp"
+#include "libslic3r/ThermalCurl.hpp"
 #include "libslic3r/Zipper.hpp"
 #include <mutex>
 #include "libslic3r/PrintBase.hpp"
@@ -341,6 +342,11 @@ void BackgroundSlicingProcess::process_fff()
                 }, [this] { m_print->throw_if_canceled(); });
             using Status = GCodeProcessorResult::ThermalAnalysis::Status;
             auto &summary = m_gcode_result->thermal_analysis;
+            m_print->throw_if_canceled();
+            m_print->set_status(98, _u8L("Estimating layer stress and cooling after printing"));
+            summary.curl = std::make_shared<ThermalCurl::Result>(
+                ThermalCurl::analyze(*m_gcode_result, m_fff_print->full_print_config(), {},
+                                     [this] { m_print->throw_if_canceled(); }));
             switch (analysis.state) {
             case Thermoelastic::AnalysisState::Converged: summary.status = Status::Converged; break;
             case Thermoelastic::AnalysisState::UnsupportedMaterial: summary.status = Status::UnsupportedMaterial; break;
@@ -677,6 +683,8 @@ void BackgroundSlicingProcess::thread_proc()
         std::exception_ptr exception;
 #ifdef _WIN32
         this->call_process_seh_throw(exception);
+#elif defined(__APPLE__)
+        this->call_process_mac(exception);
 #else
         this->call_process(exception);
 #endif

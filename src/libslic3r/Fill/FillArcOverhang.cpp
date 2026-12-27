@@ -2,12 +2,15 @@
 #include "libslic3r/ArcFitter.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/ExPolygon.hpp"
+#include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Fill/FillBase.hpp"
 #include "libslic3r/Fill/FillProgress.hpp"
 #include "libslic3r/Line.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Polyline.hpp"
+#include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/libslic3r.h"
 #include <cassert>
 #include <cstddef>
@@ -26,20 +29,127 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <unordered_map>
 
 namespace Slic3r {
 
+void visit_arc_perimeters(const std::vector<const ExtrusionEntity *> &walls,
+                          const std::vector<const ExtrusionEntity *> &fills,
+                          const PrintRegionConfig &config, bool anchors_only,
+                          const std::function<void(const ExtrusionPath &)> &visit)
+{
+    // FillArcOverhang reserves the innermost inset as its runway. Elsewhere
+    // an overhang wall can be the only material above a support contact.
+    // Clip it to the emitted arc roofs, not the entire island or the larger
+    // endpoint mask used to decide which *supported* anchors print first.
+    const int runway = config.wall_loops.value - 1;
+    const double overlap = 0.01 * std::clamp(config.arc_overhang_overlap.value, 0., 50.);
+    ExPolygons footprint, mask;
+    coord_t margin = -1;
+    const auto emit_path = [&](const ExtrusionPath &path) {
+        if (path.nonplanar_surface || (runway > 0 && path.inset_idx >= runway)) return;
+        if (path.role() != erOverhangPerimeter) {
+            visit(path);
+            return;
+        }
+        if (anchors_only) return;
+        if (margin < 0) {
+            Polygons beads;
+            for (const auto *fill : fills) {
+                if (!is_arc_fill(fill->role())) continue;
+                if (const auto *paths = dynamic_cast<const ArcFillPaths *>(fill))
+                    polygons_append(beads, paths->roof);
+                // Include extensions to anchors and any direct, ungrouped arcs.
+                fill->polygons_covered_by_width(beads, float(SCALED_EPSILON));
+            }
+            footprint = union_ex(beads);
+        }
+        const coord_t extra = scale_((0.5 - overlap) * path.width);
+        if (extra != margin) {
+            margin = extra;
+            mask = extra == 0 ? footprint : offset_ex(footprint, float(extra));
+        }
+        ExtrusionEntityCollection pieces;
+        path.subtract_expolygons(mask, &pieces);
+        for_each_extrusion_path(pieces, visit);
+    };
+    const auto emit = [&](const auto &self, const ExtrusionEntity &entity) -> void {
+        if (runway > 0 && entity.inset_idx >= runway) return;
+        if (const auto *group = dynamic_cast<const ExtrusionEntityCollection *>(&entity)) {
+            for (const auto *child : group->entities) self(self, *child);
+        } else {
+            for_each_extrusion_path(entity, emit_path);
+        }
+    };
+    for (const auto *wall : walls) emit(emit, *wall);
+}
+
 namespace {
 
 constexpr double arc_fit_tolerance_mm = 0.005;
+
+// A clipped ring may produce pieces in several distant pockets. Move a
+// short block ahead of another only if no bead can touch any bead it passes.
+// This preserves the deposited prefix at every anchor, both ends of each
+// path, and the first/last connections to neighbouring fill surfaces.
+void compact_arc_travel(Polylines &paths, coord_t width, size_t fixed_prefix, const FillProgressCallback *progress)
+{
+    const size_t first = std::max<size_t>(1, fixed_prefix);
+    if (paths.size() < first + 3) return;
+    std::vector<BoundingBox> boxes;
+    boxes.reserve(paths.size());
+    for (const Polyline &path : paths) {
+        BoundingBox box = get_extents(path);
+        box.offset(width); // Two widths between independent paths, including fitting tolerance.
+        boxes.push_back(box);
+    }
+    const auto gap = [&](size_t a, size_t b) {
+        return paths[a].last_point().distance_to(paths[b].first_point());
+    };
+    // Bound the search even on very large surfaces. Only the three edges
+    // at the block boundaries change. Never reverse a fitted path.
+    for (size_t pass = 0; pass < 2; ++pass) {
+        bool changed = false;
+        for (size_t i = first; i + 2 < paths.size(); ++i) {
+            if (progress && (i & 63u) == 0)
+                (*progress)(FillProgressStage::ValidateArcs, i, paths.size());
+            const double incoming = gap(i - 1, i);
+            if (incoming <= 2. * width) continue;
+            double best = scale_(0.01);
+            size_t begin = i, end = i;
+            const size_t limit = std::min(i + 24, paths.size() - 1);
+            for (size_t j = i + 1; j < limit; ++j) {
+                const double saving = incoming + gap(j - 1, j) - gap(i - 1, j);
+                for (size_t k = j; k < std::min(j + 8, limit); ++k) {
+                    if (std::any_of(boxes.begin() + i, boxes.begin() + j,
+                                    [&](const BoundingBox &other) { return boxes[k].overlap(other); }))
+                        break;
+                    const double gain = saving + gap(k, k + 1) - gap(k, i) - gap(j - 1, k + 1);
+                    if (gain > best) {
+                        best = gain;
+                        begin = j;
+                        end = k + 1;
+                    }
+                }
+            }
+            if (begin == i) continue;
+            std::rotate(paths.begin() + i, paths.begin() + begin, paths.begin() + end);
+            std::rotate(boxes.begin() + i, boxes.begin() + begin, boxes.begin() + end);
+            changed = true;
+        }
+        if (!changed) break;
+    }
+}
 
 template<class Supported>
 bool arc_lead_supported(const Polyline &path, bool reverse, double remaining,
                         double sample_step, const Supported &supported)
 {
     if (path.points.size() < 2) return false;
+    Point last_sample;
+    bool sampled = false;
     for (size_t i = 1; i < path.points.size() && remaining > 0.; ++i) {
         const Point &a = path.points[reverse ? path.points.size() - i : i - 1];
         const Point &b = path.points[reverse ? path.points.size() - i - 1 : i];
@@ -50,8 +160,13 @@ bool arc_lead_supported(const Polyline &path, bool reverse, double remaining,
         const size_t samples = std::max<size_t>(1, size_t(std::ceil(checked / sample_step)));
         for (size_t j = 0; j <= samples; ++j) {
             const Vec2d p = a.cast<double>() + delta * (checked * double(j) / double(samples) / length);
-            if (!supported(Point(coord_t(std::lround(p.x())), coord_t(std::lround(p.y())))))
-                return false;
+            const Point sample(coord_t(std::lround(p.x())), coord_t(std::lround(p.y())));
+            // Adjacent tessellation segments share a vertex. The support set
+            // cannot change during a single lead check.
+            if (sampled && sample == last_sample) continue;
+            if (!supported(sample)) return false;
+            last_sample = sample;
+            sampled = true;
         }
         remaining -= checked;
     }
@@ -71,6 +186,85 @@ struct ArcGridCellHash {
         const size_t x_hash = std::hash<int64_t>{}(cell.x);
         const size_t y_hash = std::hash<int64_t>{}(cell.y);
         return x_hash ^ (y_hash + 0x9e3779b9 + (x_hash << 6) + (x_hash >> 2));
+    }
+};
+
+// Arc leads sample neighbouring points repeatedly. Bounds skip separate
+// islands and holes; horizontal bands skip off-scanline runs of long rings.
+// Both endpoints of every edge reaching a band stay in original order. The
+// shortcut across an omitted run lies wholly above or below the band, so it
+// cannot change the ray crossings or border result of Slic3r::contains.
+class ArcRegionIndex {
+    struct Ring {
+        const Polygon &source;
+        BoundingBox bounds;
+        uint64_t band_height = 1;
+        Polygons bands;
+
+        size_t band(const Point &p) const { return size_t((uint64_t(p.y()) - uint64_t(bounds.min.y())) / band_height); }
+
+        explicit Ring(const Polygon &polygon) : source(polygon), bounds(get_extents(polygon))
+        {
+            const Points &points = polygon.points;
+            if (points.size() < 128) return;
+            bands.resize(std::min<size_t>(128, points.size() / 16));
+            band_height = (uint64_t(bounds.max.y()) - uint64_t(bounds.min.y())) / bands.size() + 1;
+            size_t previous = band(points.back()), current = band(points.front());
+            size_t budget = 4 * points.size();
+            for (size_t i = 0; i < points.size(); ++i) {
+                const size_t next = band(points[(i + 1) % points.size()]);
+                const size_t lo = std::min({previous, current, next}), hi = std::max({previous, current, next});
+                if (hi - lo + 1 > budget) {
+                    // A zigzag spanning the full island is cheaper unindexed.
+                    bands.clear();
+                    return;
+                }
+                budget -= hi - lo + 1;
+                for (size_t row = lo; row <= hi; ++row)
+                    bands[row].points.push_back(points[i]);
+                previous = current;
+                current = next;
+            }
+        }
+
+        bool contains(const Point &p, bool border) const
+        {
+            return bounds.contains(p) && Slic3r::contains(bands.empty() ? source : bands[band(p)], p, border);
+        }
+    };
+
+    struct Island {
+        Ring contour;
+        std::vector<Ring> holes;
+        explicit Island(const ExPolygon &region) : contour(region.contour)
+        {
+            holes.reserve(region.holes.size());
+            for (const Polygon &hole : region.holes)
+                holes.emplace_back(hole);
+        }
+    };
+    std::vector<Island> m_regions;
+public:
+    explicit ArcRegionIndex(const ExPolygon &region) { m_regions.emplace_back(region); }
+
+    explicit ArcRegionIndex(const ExPolygons *regions)
+    {
+        if (regions != nullptr) {
+            m_regions.reserve(regions->size());
+            for (const auto &region : *regions)
+                m_regions.emplace_back(region);
+        }
+    }
+    bool contains(const Point &p) const
+    {
+        return std::any_of(m_regions.begin(), m_regions.end(), [&](const Island &region) {
+            return region.contour.contains(p, true) && std::none_of(region.holes.begin(), region.holes.end(),
+                [&](const Ring &hole) { return hole.contains(p, false); });
+        });
+    }
+    bool contains_vertex(const Polyline &line) const
+    {
+        return std::any_of(line.points.begin(), line.points.end(), [&](const Point &p) { return contains(p); });
     }
 };
 
@@ -126,31 +320,38 @@ public:
     // when its actual nearest feature is an unsupported terminal extension.
     bool has_side_contact(const Point &point, coord_t reach, bool exclude_free_tips = true)
     {
+        if (m_lines.empty()) return false;
         m_contacts.clear();
-        visit_indices(Line(point, point), reach + m_max_reach_correction, [&](size_t i) {
+        const bool hit = visit_indices(Line(point, point), reach + m_max_reach_correction, [&](size_t i) {
             const Line &line = m_lines[i];
-            const Vec2d delta = (line.b - line.a).cast<double>();
-            if (delta.squaredNorm() == 0.) return;
-            const double t = (point - line.a).cast<double>().dot(delta) / delta.squaredNorm();
-            const double distance = line.distance_to_squared(point);
+            if (line.a == line.b) return false;
             const PathInfo &info = m_path_info[i];
             const coord_t path_reach = reach + m_paths[info.path].reach_correction;
-            if (path_reach <= 0 || distance > double(path_reach) * path_reach) return;
+            const double distance = line.distance_to_squared(point);
+            if (path_reach <= 0 || distance > double(path_reach) * path_reach) return false;
+            // With end caps allowed, every exact hit is a valid support.
+            // Otherwise the nearest feature of each path still decides.
+            if (!exclude_free_tips) return true;
             // Reserve room for arc fitting and G-code coordinate rounding at
             // terminal contacts, just as intersection trimming does.
-            const double end_guard = scale_(2. * arc_fit_tolerance_mm + 0.002) / delta.norm();
-            const bool side = !exclude_free_tips ||
-                (!(info.first && t < end_guard) && !(info.last && t > 1. - end_guard));
+            bool side = true;
+            if (info.first || info.last) {
+                const Vec2d delta = (line.b - line.a).cast<double>();
+                const double t = (point - line.a).cast<double>().dot(delta) / delta.squaredNorm();
+                const double end_guard = scale_(2. * arc_fit_tolerance_mm + 0.002) / delta.norm();
+                side = !(info.first && t < end_guard) && !(info.last && t > 1. - end_guard);
+            }
             auto found = std::find_if(m_contacts.begin(), m_contacts.end(),
                 [&](const Contact &contact) { return contact.path == info.path; });
             if (found == m_contacts.end())
                 m_contacts.push_back({info.path, distance, side});
             else if (distance < found->distance)
                 *found = {info.path, distance, side};
+            return false;
         });
+        if (hit) return true;
         for (const Contact &contact : m_contacts) {
             if (!contact.side) continue;
-            if (!exclude_free_tips) return true;
             SupportPath &support = m_paths[contact.path];
             const coord_t path_reach = reach + support.reach_correction;
             if (support.reach != path_reach) {
@@ -169,12 +370,11 @@ public:
                 // the guard; checking only that segment's plane misses it.
                 // Do not shrink the sides: that would reject valid adjacent
                 // rings at the user's configured centerline pitch.
-                support.corridor = union_ex(offset(body, float(path_reach),
-                    Slic3r::jtRound, DefaultLineMiterLimit, Slic3r::etOpenButt));
+                support.corridor = std::make_unique<ContactCorridor>(union_ex(offset(body, float(path_reach),
+                    Slic3r::jtRound, DefaultLineMiterLimit, Slic3r::etOpenButt)));
                 support.reach = path_reach;
             }
-            if (std::any_of(support.corridor.begin(), support.corridor.end(),
-                [&](const ExPolygon &region) { return region.contains(point); }))
+            if (support.corridor->index.contains(point))
                 return true;
         }
         return false;
@@ -187,6 +387,7 @@ public:
             query, padding,
             [this, &visitor](size_t line_idx) {
                 visitor(m_lines[line_idx]);
+                return false;
             });
     }
 
@@ -214,7 +415,7 @@ private:
     }
 
     template<typename Visitor>
-    void visit_indices(const Line &query, coord_t padding, Visitor &&visitor)
+    bool visit_indices(const Line &query, coord_t padding, Visitor &&visitor)
     {
         if (++m_query_id == 0) {
             std::fill(m_seen.begin(), m_seen.end(), 0);
@@ -244,10 +445,11 @@ private:
                         (line.a.y() < bottom && line.b.y() < bottom) ||
                         (line.a.y() > top && line.b.y() > top))
                         continue;
-                    visitor(line_idx);
+                    if (visitor(line_idx)) return true;
                 }
             }
         }
+        return false;
     }
 
     void add(const Line &line)
@@ -274,7 +476,15 @@ private:
     std::vector<PathInfo>                                    m_path_info;
     struct Contact { size_t path; double distance; bool side; };
     std::vector<Contact>                                     m_contacts;
-    struct SupportPath { Polyline path; coord_t reach; ExPolygons corridor; coord_t reach_correction; };
+    // A lead can sample the same long, curved corridor thousands of times.
+    // Keep the index and the rings it references together across path growth
+    // and trial rollback. A change in contact reach replaces both at once.
+    struct ContactCorridor {
+        ExPolygons regions;
+        ArcRegionIndex index;
+        explicit ContactCorridor(ExPolygons polygons) : regions(std::move(polygons)), index(&regions) {}
+    };
+    struct SupportPath { Polyline path; coord_t reach; std::unique_ptr<ContactCorridor> corridor; coord_t reach_correction; };
     std::vector<SupportPath>                                 m_paths;
     coord_t                                                  m_max_reach_correction{0};
     uint32_t                                                 m_query_id{0};
@@ -294,6 +504,9 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
         if (params.progress != nullptr)
             (*params.progress)(stage, current, total);
     };
+    const ArcRegionIndex roots(params.arc_root_anchor_regions);
+    const ArcRegionIndex anchors_index(params.arc_anchor_regions);
+    const ArcRegionIndex &physical_roots = params.arc_root_anchor_regions != nullptr ? roots : anchors_index;
     report(FillProgressStage::GenerateArcs, 0, 1);
     const BoundingBox bbox = get_extents(expolygon);
     const coord_t line_width = std::max<coord_t>(
@@ -481,6 +694,8 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
     const Point center = anchor;
     const double resolution = std::max<double>(scale_(params.resolution), SCALED_EPSILON);
     const bool recursive_fill = params.config != nullptr && params.config->arc_overhang_recursive_fill.value;
+    const bool supported_ledge = recursive_fill && has_supported_anchor && params.extrusion_role == erArcOverhang &&
+        params.arc_root_anchor_regions && !params.arc_root_anchor_regions->empty();
     constexpr double max_family_radius_mm = 15.;
     std::vector<BoundingBox> obstacle_region_bboxes;
     if (params.arc_obstacle_regions != nullptr) {
@@ -491,18 +706,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
             obstacle_region_bboxes.emplace_back(get_extents(obstacle));
     }
 
-    // Emit each family from its supported anchor outwards. Starting the source
-    // circle on the anchor side is important for a closed first ring: clipping
-    // cannot otherwise move its arbitrary first vertex onto the perimeter.
-    auto generate_family = [&](const Point &family_anchor, const Point &family_center, double first_radius,
-                               double radius_limit, const ExPolygon &region, size_t max_paths,
-                               bool reject_shallow_paths, Polylines &arcs,
-                               ExPolygons *swept_area,
-                               Polylines *outer_frontier) {
-        Point previous = family_anchor;
-        const Vec2d anchor_vector = (family_anchor - family_center).cast<double>();
-        const double start_angle = anchor_vector.squaredNorm() > 0. ?
-            std::atan2(anchor_vector.y(), anchor_vector.x()) : std::atan2(axis.y(), axis.x()) + M_PI;
+    const auto region_radius = [resolution](const Point &family_center, const ExPolygon &region) {
         // Bounding-box corners may be far outside a narrow or diagonal pocket.
         // Circles beyond the farthest polygon vertex cannot intersect that
         // pocket (apart from their chord tolerance), so avoid generating and
@@ -521,15 +725,25 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
         include_polygon_radius(region.contour);
         for (const Polygon &hole : region.holes)
             include_polygon_radius(hole);
-        double family_max_radius =
-            std::sqrt(family_max_radius_squared) + resolution +
-            SCALED_EPSILON;
-        if (radius_limit > 0.)
-            family_max_radius = std::min(family_max_radius, radius_limit);
+        return std::sqrt(family_max_radius_squared) + resolution + SCALED_EPSILON;
+    };
+
+    // Emit each family from its supported anchor outwards. Starting the source
+    // circle on the anchor side is important for a closed first ring: clipping
+    // cannot otherwise move its arbitrary first vertex onto the perimeter.
+    auto generate_family = [&](const Point &family_anchor, const Point &family_center, double first_radius,
+                               double radius_limit, const ExPolygon &region, size_t max_paths,
+                               bool reject_shallow_paths, Polylines &arcs,
+                               ExPolygons *swept_area,
+                               Polylines *outer_frontier, double region_limit = 0.) {
+        Point previous = family_anchor;
+        const Vec2d anchor_vector = (family_anchor - family_center).cast<double>();
+        const double start_angle = anchor_vector.squaredNorm() > 0. ?
+            std::atan2(anchor_vector.y(), anchor_vector.x()) : std::atan2(axis.y(), axis.x()) + M_PI;
+        const double maximum = region_limit > 0. ? region_limit : region_radius(family_center, region);
+        const double family_max_radius = radius_limit > 0. ? std::min(maximum, radius_limit) : maximum;
 
         for (double radius = first_radius; radius <= family_max_radius; radius += spacing) {
-            report(FillProgressStage::GenerateArcs, size_t((radius - first_radius) / spacing) + 1,
-                   size_t(std::max(0., (family_max_radius - first_radius) / spacing)) + 1);
             const double angle_step = std::clamp(2. * std::acos(std::max(-1., 1. - resolution / radius)),
                                                  Geometry::deg2rad(2.), Geometry::deg2rad(15.));
             Polyline circle;
@@ -542,6 +756,8 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
             }
 
             Polylines ring = intersection_pl(circle, region);
+            report(FillProgressStage::GenerateArcs, size_t((radius - first_radius) / spacing) + 1,
+                   size_t(std::max(0., (family_max_radius - first_radius) / spacing)) + 1);
             ring.erase(std::remove_if(ring.begin(), ring.end(), [spacing, line_width, reject_shallow_paths](const Polyline &path) {
                 // Reject sub-bead clipping remnants before they can become
                 // anchors for a child family. Removing them only in the final
@@ -668,7 +884,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
         // arches instead. Translating one arch by one line width preserves its
         // curvature and cannot cross the preceding arch.
         auto generate_parallel_arcs = [&](const Point &start_anchor, Vec2d family_axis,
-                                          double target_distance, double phase_offset) {
+                                          double target_distance, double phase_offset, bool mirrored = false) {
             if (family_axis.squaredNorm() == 0.)
                 return;
             family_axis.normalize();
@@ -702,7 +918,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
             // centerline pitch may use the configured arc spacing directly.
             // This also preserves the arc-overhang overlap option: increasing
             // overlap reduces spacing and therefore emits more arches.
-            const double path_pitch = double(spacing);
+            double path_pitch = double(spacing);
             phase_offset = std::clamp(
                 phase_offset, 0.,
                 std::nextafter(path_pitch, 0.));
@@ -716,6 +932,16 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                         phase_offset);
             const size_t path_count = std::max<size_t>(
                 1, size_t(std::floor(usable_distance / path_pitch)) + 1);
+            // Opposing crowns can land almost on top of each other when the
+            // half span is an integer number of pitches. Aim for at least
+            // half a bead between crowns, up to the requested pitch. Spread
+            // the correction without moving the seeds or tightening any step
+            // by more than 5% on a short bridge.
+            if (mirrored && params.arc_root_anchor_regions && path_count > 1) {
+                const double crown_gap = std::min(0.5 * line_width, path_pitch);
+                path_pitch = std::clamp((usable_distance - 0.5 * crown_gap) / double(path_count - 1),
+                                        0.95 * spacing, double(spacing));
+            }
             if (params.arc_root_anchor_regions != nullptr) {
                 // Start each seed on its own foundation-facing side, including
                 // the mirrored family coming from the opposite end.
@@ -748,6 +974,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                 }
 
                 Polylines clipped = intersection_pl(Polylines{arch}, expolygon);
+                report(FillProgressStage::ValidateArcs, path_idx + 1, path_count);
                 if (clipped.empty())
                     continue;
                 size_t nearest_idx = 0;
@@ -816,8 +1043,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                 // Meet in the middle when both sides are supported. Each half is
                 // independently printable and its first extrusion starts on its
                 // own perimeter wall. Legacy arches align the second half's
-                // phase; native arches keep the seed's regular pitch at both
-                // ends and leave only the center junction for local cleanup.
+                // phase; native arches share any correction symmetrically.
                 chain_axis.normalize();
                 const Vec2d family_normal(
                     -chain_axis.y(), chain_axis.x());
@@ -854,11 +1080,11 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
 
                 generate_parallel_arcs(
                     anchor, chain_axis,
-                    0.5 * opposite_distance, 0.);
+                    0.5 * opposite_distance, 0., true);
                 generate_parallel_arcs(opposite_anchor,
                                        (midpoint - opposite_anchor).cast<double>(),
                                        0.5 * opposite_distance,
-                                       params.arc_root_anchor_regions != nullptr ? 0. : opposite_phase);
+                                       params.arc_root_anchor_regions != nullptr ? 0. : opposite_phase, true);
             } else {
                 chain_axis.normalize();
                 double target_distance = 0.;
@@ -1217,7 +1443,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                             path.clip_start(path_position);
                         return;
                     }
-                    if (!inspect_interior)
+                    if (!inspect_interior && (!trim_interior_retraces || path_position >= line_width))
                         return;
                     duplicate_run = 0.;
                 }
@@ -1253,7 +1479,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
     };
 
     const auto trim_at_printed_path =
-        [spacing, line_width, &params, support_paths,
+        [spacing, line_width, &roots, &anchors_index, support_paths,
          &printed_index, &obstacle_index, &support_index, &segment_intersection,
          &rounded_proper_intersection, &trim_contact_end](Polyline path,
                                        bool require_anchor) {
@@ -1270,7 +1496,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
             const bool has_retained_perimeters =
                 support_paths != nullptr && !support_paths->empty();
             const auto is_anchored =
-                [&params, &printed_index, &support_index,
+                [&roots, &anchors_index, &printed_index, &support_index,
                  anchor_distance, has_retained_perimeters](const Point &point) {
                 double printed_distance_squared =
                     std::numeric_limits<double>::max();
@@ -1308,13 +1534,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                 // made the first closed ring fail its arbitrary start-point
                 // check; every larger ring then lost its predecessor and most
                 // of the overhang surface was left empty.
-                if (params.arc_root_anchor_regions != nullptr &&
-                    std::any_of(
-                        params.arc_root_anchor_regions->begin(),
-                        params.arc_root_anchor_regions->end(),
-                        [&point](const ExPolygon &region) {
-                            return region.contains(point);
-                        }))
+                if (roots.contains(point))
                     return true;
 
                 // A lower-layer support region is sufficient when there is no
@@ -1325,12 +1545,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                 // an arc that has already been printed.
                 if (has_retained_perimeters)
                     return false;
-                return params.arc_anchor_regions != nullptr &&
-                       std::any_of(params.arc_anchor_regions->begin(),
-                                   params.arc_anchor_regions->end(),
-                                   [&point](const ExPolygon &region) {
-                                       return region.contains(point);
-                                   });
+                return anchors_index.contains(point);
             };
 
             if (!is_anchored(path.first_point())) {
@@ -1434,8 +1649,8 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
         return max_sagitta_squared < minimum_sagitta * minimum_sagitta;
     };
     const auto tighten_shallow_arc =
-        [spacing, resolution, &expolygon,
-         &center](const Polyline &path) {
+        [spacing, resolution, line_overlap, &expolygon,
+         &center](const Polyline &path, bool terminal_ring = false) {
             Polyline tightened;
             if (path.points.size() < 2)
                 return tightened;
@@ -1481,10 +1696,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
             // every rejected lane much farther than necessary makes adjacent
             // replacements fan apart and opens wedge-shaped holes between
             // them.
-            const double minimum_sagitta =
-                std::min(
-                    double(spacing),
-                    0.10 * chord_length);
+            const double minimum_sagitta = terminal_ring ? double(spacing) : std::min(double(spacing), 0.10 * chord_length);
             const double sagitta = std::min(
                 0.25 * chord_length,
                 1.05 * minimum_sagitta);
@@ -1556,6 +1768,20 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
             tightened.points.front() = first;
             tightened.points.back() = last;
 
+            if (terminal_ring) {
+                // A clipped outer ring can be a fraction of a bead short of
+                // the required bow. Share the correction between the crown
+                // and the two ends to keep the crown bonded to its parent.
+                const double extra = sagitta - std::abs(signed_original_sagitta);
+                if (extra > std::min(0.5 * spacing, line_overlap - 2. * resolution))
+                    return Polyline{};
+                const Vec2d shift = -side * 0.5 * extra * normal;
+                tightened.translate(Point(coord_t(std::lround(shift.x())), coord_t(std::lround(shift.y()))));
+                if (!diff_pl(tightened, expolygon).empty())
+                    return Polyline{};
+                return tightened;
+            }
+
             // Do not create a more curved path by pushing it outside the
             // bridge surface. A clipped replacement would lose one of its
             // supported endpoints and belongs in recursive handling instead.
@@ -1613,33 +1839,14 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
     const coord_t lateral_support_distance = params.arc_root_anchor_regions != nullptr ?
         line_width - line_overlap / 2 :
         line_width + (narrow_region ? 0 : coord_t(std::ceil(resolution)));
-    const auto point_has_root_support =
-        [&params](const Point &point) {
-            return params.arc_root_anchor_regions != nullptr &&
-                   std::any_of(
-                       params.arc_root_anchor_regions->begin(),
-                       params.arc_root_anchor_regions->end(),
-                       [&point](const ExPolygon &region) {
-                           return region.contains(point);
-                       });
-        };
+    const auto point_has_root_support = [&roots](const Point &point) { return roots.contains(point); };
     const auto point_has_lateral_support =
-        [lateral_support_distance, explicit_support, &params, &printed_index,
+        [lateral_support_distance, explicit_support, &physical_roots, &printed_index,
          &support_index](const Point &point) {
-        const auto point_in_regions =
-            [&point](const ExPolygons *regions) {
-                return regions != nullptr &&
-                       std::any_of(regions->begin(), regions->end(),
-                                   [&point](const ExPolygon &region) {
-                                       return region.contains(point);
-                                   });
-            };
         // Native anchor rims include round caps around retained wall tips.
         // Only lower-layer foundations may bypass deposited-path contact;
         // current-layer walls must pass the same butt-ended check as arcs.
-        if (point_in_regions(params.arc_root_anchor_regions != nullptr ?
-                params.arc_root_anchor_regions : params.arc_anchor_regions))
-            return true;
+        if (physical_roots.contains(point)) return true;
 
         return printed_index.has_side_contact(point, lateral_support_distance, explicit_support) ||
                support_index.has_side_contact(point, lateral_support_distance, explicit_support);
@@ -1649,20 +1856,16 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
     const coord_t support_sample_step =
         std::max<coord_t>(1, coord_t(std::ceil(explicit_support ?
             0.05 * double(std::min(line_width, spacing)) : 0.20 * double(line_width))));
-    const auto has_supported_origin = [&point_has_lateral_support, supported_lead_length, support_sample_step](const Polyline& path) {
+    const auto has_supported_origin = [&point_has_lateral_support, supported_lead_length, support_sample_step](const Polyline& path, bool reverse = false) {
         // A single coincident vertex is not an anchor. Require a useful initial
         // length to remain over the previous-layer footprint or alongside an
         // already deposited bead, so extrusion pressure and adhesion are
         // established before the arc enters free air.
-        return arc_lead_supported(path, false, supported_lead_length,
+        return arc_lead_supported(path, reverse, supported_lead_length,
                                   support_sample_step, point_has_lateral_support);
     };
     const auto has_supported_ends = [&has_supported_origin](const Polyline& path) {
-        if (!has_supported_origin(path))
-            return false;
-        Polyline reversed = path;
-        reversed.reverse();
-        return has_supported_origin(reversed);
+        return has_supported_origin(path) && has_supported_origin(path, true);
     };
     const auto has_supported_endpoint = [&has_supported_origin, &point_has_lateral_support](const Polyline& path) {
         // A primary family already has a completed concentric backbone. Its
@@ -1715,12 +1918,12 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
     };
     const ExPolygons body_foundation = !require_child_body_support ? ExPolygons{} :
         offset_ex(*params.arc_root_anchor_regions, float(0.4 * line_width), Slic3r::jtRound, scale_(0.001));
+    const ArcRegionIndex body_index(&body_foundation);
     const auto point_has_body_support = [&](const Point &point) {
         // The interior may bond to the deposited cap of another path. Only
         // the two leads must exclude caps to prevent free tips walking out
         // into air; applying that restriction to the body strands real fill.
-        return std::any_of(body_foundation.begin(), body_foundation.end(),
-                   [&](const ExPolygon &region) { return region.contains(point); }) ||
+        return body_index.contains(point) ||
                printed_index.has_side_contact(point, bonded_support_distance, false) ||
                support_index.has_side_contact(point, bonded_support_distance, false);
     };
@@ -1728,17 +1931,9 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
         return arc_lead_supported(path, false, path.length(), support_sample_step, point_has_body_support);
     };
     const auto point_has_emitted_bead_support =
-        [lateral_support_distance, explicit_support, &params, &printed_index,
+        [lateral_support_distance, explicit_support, &physical_roots, &printed_index,
          &support_index](const Point &point) {
-        const ExPolygons *roots = params.arc_root_anchor_regions != nullptr ?
-            params.arc_root_anchor_regions : params.arc_anchor_regions;
-        if (roots != nullptr &&
-            std::any_of(
-                roots->begin(), roots->end(),
-                [&point](const ExPolygon &region) {
-                    return region.contains(point);
-                }))
-            return true;
+        if (physical_roots.contains(point)) return true;
 
         return printed_index.has_side_contact(point, lateral_support_distance, explicit_support) ||
                support_index.has_side_contact(point, lateral_support_distance, explicit_support);
@@ -1840,7 +2035,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
     };
     const auto split_from_supported_point =
         [&point_has_lateral_support, &point_has_root_support,
-         &params, spacing](Polyline path) {
+         &params, spacing, supported_ledge](Polyline path) {
         const bool first_supported =
             point_has_lateral_support(path.first_point());
         const bool last_supported =
@@ -1856,6 +2051,23 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
              (!path.is_closed() || !has_root_context || root_endpoint_supported)))
             return Polylines{std::move(path)};
 
+        // A clipped ring often starts on a supported run. Splitting at its
+        // first interior vertex peels off just one tessellation chord per
+        // retry. Keep the run together and defer only the unanchored tail.
+        // As for any other candidate, check the entire bead before emission.
+        if (supported_ledge && first_supported != last_supported) {
+            if (!first_supported) path.reverse();
+            size_t end = 1;
+            while (end < path.points.size() && point_has_lateral_support(path.points[end]))
+                ++end;
+            if (end > 2) {
+                Polylines runs;
+                runs.emplace_back(Points(path.points.begin(), path.points.begin() + end));
+                runs.emplace_back(Points(path.points.begin() + end - 1, path.points.end()));
+                return runs;
+            }
+            if (!first_supported) path.reverse();
+        }
         const auto find_supported_idx =
             [&path](const auto &is_supported) {
                 for (size_t point_idx = 1;
@@ -2040,6 +2252,46 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
 
         Polylines noncrossing_arcs;
         noncrossing_arcs.reserve(pending_arcs.size());
+        // A long supported ledge cut across by concentric rings would be
+        // printed as rows of tiny, disjoint tips. Lay one continuous bead
+        // down the ledge first. Never substitute a straight span for a bridge:
+        // the entire line must be grounded on real lower-layer perimeters.
+        if (supported_ledge) {
+            const ExPolygons grounded = offset_ex(*params.arc_root_anchor_regions, -float(scale_(arc_fit_tolerance_mm)));
+            Polyline starter;
+            double best_span = 8. * line_width;
+            // The fill boundary may include several courses of runway behind
+            // the actual perimeter. Bound the search to the first five pitches.
+            for (int i = 0; i < 5; ++i) {
+                const auto contours = offset_ex(expolygon, -float((i + 0.5) * spacing));
+                if (contours.empty()) break;
+                for (Polyline &edge : intersection_pl(to_polylines(contours), grounded)) {
+                    if (edge.length() < best_span) continue;
+                    for (Polyline &piece : split_at_obstacle_paths(std::move(edge))) {
+                        Polyline run = trim_at_printed_path(std::move(piece), true);
+                        if (run.points.size() < 2) continue;
+                        const double span = run.first_point().distance_to(run.last_point());
+                        if (span > best_span && span >= 0.85 * run.length() &&
+                            arc_lead_supported(run, false, run.length(), support_sample_step, point_has_root_support)) {
+                            best_span = span;
+                            starter = std::move(run);
+                        }
+                    }
+                }
+            }
+            if (!starter.empty()) {
+                printed_index.add(starter);
+                noncrossing_arcs.emplace_back(std::move(starter));
+                // Clip each ring in growth order. A rounded end cap also
+                // protects the first turn around either end of the starter.
+                const auto occupied = offset(noncrossing_arcs, float(spacing), Slic3r::jtRound,
+                                             scale_(0.001), Slic3r::etOpenRound);
+                Polylines clipped;
+                for (const Polyline &arc : pending_arcs)
+                    append(clipped, diff_pl(Polylines{arc}, occupied));
+                pending_arcs = std::move(clipped);
+            }
+        }
         // A concentric ring may be split into several disconnected pieces by
         // holes and retained walls. Some pieces are not printable when first
         // encountered but become supported after another piece reaches them
@@ -2048,12 +2300,11 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
         // prevents printable regions from being permanently discarded merely
         // because of their initial traversal order.
         while (!pending_arcs.empty()) {
-            report(FillProgressStage::ValidateArcs, noncrossing_arcs.size(),
-                   noncrossing_arcs.size() + pending_arcs.size());
             Polylines deferred;
             deferred.reserve(pending_arcs.size());
             const size_t accepted_before = noncrossing_arcs.size();
             for (Polyline& fragment : pending_arcs) {
+                report(FillProgressStage::ValidateArcs, size_t(&fragment - pending_arcs.data()) + 1, pending_arcs.size());
                 Polylines anchored_fragments = chained_primary ? Polylines{std::move(fragment)} :
                                                                  split_from_supported_point(std::move(fragment));
                 for (Polyline& anchored_fragment : anchored_fragments) {
@@ -2225,6 +2476,8 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
             Polylines frontier;
             Point center;
             bool foundation = false;
+            size_t last_rejection = std::numeric_limits<size_t>::max();
+            size_t best_rings = 0;
         };
         std::vector<RecursiveParent> parents;
         parents.reserve(256);
@@ -2235,12 +2488,9 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
         // region; queuing every inner ring unconditionally repeatedly
         // regenerated already covered space and made slicing quadratic.
         const ExPolygons parent_seed_regions = offset_ex(remaining, float(1.10 * line_width));
+        const ArcRegionIndex seed_index(&parent_seed_regions);
         for (const Polyline& path : arcs) {
-            const bool borders_remaining = std::any_of(path.points.begin(), path.points.end(), [&parent_seed_regions](const Point& point) {
-                return std::any_of(parent_seed_regions.begin(), parent_seed_regions.end(),
-                                   [&point](const ExPolygon& region) { return region.contains(point); });
-            });
-            if (borders_remaining)
+            if (seed_index.contains_vertex(path))
                 parents.push_back({Polylines{path}, center});
         }
         if (parents.empty()) {
@@ -2268,6 +2518,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
         }
         Lines surface_boundary_lines = to_lines(expolygon);
         const AABBTreeLines::LinesDistancer<Line> surface_boundary_index(std::move(surface_boundary_lines));
+        const ArcRegionIndex surface_index(expolygon);
 
         size_t parent_idx = 0;
         size_t pass_start_count = 0;
@@ -2289,6 +2540,18 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                 parent_idx = 0;
             }
             report(FillProgressStage::RecursiveArcs, parent_idx + 1, parents.size());
+            // With full-body contact the tier only filters completed trials;
+            // it never changes seed order, radius limits or support tests.
+            // Rejected trials roll back. Only a committed family changes the
+            // remaining region, printed paths or budget, and each commit
+            // strictly increases child_path_count. Retry at the first tier
+            // that can accept a trial, or immediately after any deposition.
+            if (require_child_body_support && parents[parent_idx].last_rejection == child_path_count &&
+                parents[parent_idx].best_rings < minimum_family_rings) {
+                ++parent_idx;
+                continue;
+            }
+            size_t best_rings = 0;
             Lines parent_lines = to_lines(parents[parent_idx].frontier);
             if (parent_lines.empty()) {
                 ++parent_idx;
@@ -2311,10 +2574,13 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                 // to the unfilled region and farthest from the model boundary.
                 struct Seed { Point anchor, region_point; double clearance, distance; };
                 std::vector<Seed> seeds;
+                size_t seed_samples = 0;
                 for (const Line& boundary : to_lines(remaining[region_idx])) {
                     const double boundary_length = std::max<double>(boundary.length(), 1.);
                     const size_t samples         = std::max<size_t>(1, size_t(std::ceil(boundary_length / std::max<double>(spacing, 1.))));
                     for (size_t sample_idx = 0; sample_idx <= samples; ++sample_idx) {
+                        if (++seed_samples % 512 == 0)
+                            report(FillProgressStage::RecursiveArcs, parent_idx + 1, parents.size());
                         const double t     = double(sample_idx) / double(samples);
                         const Vec2d sample = boundary.a.cast<double>() + t * (boundary.b - boundary.a).cast<double>();
                         const Point point(coord_t(std::lround(sample.x())), coord_t(std::lround(sample.y())));
@@ -2365,14 +2631,22 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                     const std::array<double, 7> center_offsets = parents[parent_idx].foundation ?
                         std::array<double, 7>{0., double(line_width), scale_(2.), scale_(4.), scale_(8.), scale_(1.), 0.5 * line_width} :
                         std::array<double, 7>{scale_(2.), double(line_width), 0., scale_(4.), scale_(8.), scale_(1.), 0.5 * line_width};
+                    // A deposited parent clips 0.52 bead widths off the seed.
+                    // With high overlap the first ring can disappear entirely.
+                    // Give it room for both leads, still within bonded reach.
+                    // Only the seed radius changes; rings retain their configured
+                    // pitch, and the foundation and translated bridges their inset.
+                    const double start_pitch = require_body_support ?
+                        std::max(spacing, std::min(supported_lead_length, bonded_support_distance)) : double(line_width) / 1.5;
+                    const double first_step = parents[parent_idx].foundation && require_child_body_support ?
+                        0.35 * line_width : start_pitch;
                     for (size_t offset_idx = 0; offset_idx < (require_child_body_support ? center_offsets.size() : 3); ++offset_idx) {
                         const auto trial_start = printed_index.checkpoint();
                         size_t accepted_rings = 0;
                         const double center_offset = center_offsets[offset_idx];
                         child_center = child_anchor - Point(coord_t(std::lround(center_offset * remaining_direction.x())),
                                                            coord_t(std::lround(center_offset * remaining_direction.y())));
-                        const double first_radius = center_offset + double(line_width) *
-                            (parents[parent_idx].foundation && require_child_body_support ? 0.35 : 1. / 1.5);
+                        const double first_radius = center_offset + first_step;
                         // The seed family's radius is not a limit on an
                         // already supported recursive front. Stopping every
                         // child at 15 mm creates artificial residual pockets
@@ -2393,12 +2667,16 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                         // first ring. Clipping the entire candidate disk before
                         // that decision dominated recursive retry time.
                         const size_t family_budget = max_child_paths - child_path_count;
+                        // Every radius sees exactly the same region and center.
+                        // Compute the vertex bound once, including its tolerance,
+                        // instead of rescanning until the full surface diagonal.
+                        const double region_limit = region_radius(child_center, remaining[region_idx]);
                         for (double radius = first_radius;
-                             radius <= radius_limit && accepted_family.size() < family_budget;
+                             radius <= radius_limit && radius <= region_limit && accepted_family.size() < family_budget;
                              radius += spacing) {
                             Polylines child_arcs;
                             generate_family(child_anchor, child_center, radius, radius, remaining[region_idx],
-                                            family_budget - accepted_family.size(), false, child_arcs, nullptr, nullptr);
+                                            family_budget - accepted_family.size(), false, child_arcs, nullptr, nullptr, region_limit);
                             if (child_arcs.empty()) continue;
                             const double group_radius = family_path_radius(child_arcs.front(), child_center);
 
@@ -2414,9 +2692,21 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                                     if (arc.points.size() >= 2 && arc.first_point() != arc.last_point()) {
                                         const double extension = std::min<double>(line_width,
                                             std::max(0., 0.5 * (2. * M_PI * radius - arc.length()) - support_sample_step));
+                                        // Each extension retests the whole lead. Deposited paths
+                                        // cannot change while extending these two ends. Reuse
+                                        // only exact point matches; clipped final segments can
+                                        // have different sample locations on every attempt.
+                                        struct Sample { Point point; bool supported = false, valid = false; };
+                                        std::array<Sample, 67> samples;
+                                        const auto bonded = [&](const Point &p) {
+                                            Sample &sample = samples[PointHash{}(p) % samples.size()];
+                                            if (!sample.valid || sample.point != p)
+                                                sample = {p, point_has_bonded_support(p), true};
+                                            return sample.supported;
+                                        };
                                         for (int end = 0; end < 2; ++end) {
                                             arc.reverse();
-                                            if (arc_lead_supported(arc, true, supported_lead_length, support_sample_step, point_has_bonded_support))
+                                            if (arc_lead_supported(arc, true, supported_lead_length, support_sample_step, bonded))
                                                 continue;
                                             const Vec2d radial = (arc.last_point() - child_center).cast<double>();
                                             const Vec2d previous = (arc.points[arc.points.size() - 2] - child_center).cast<double>();
@@ -2426,10 +2716,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                                                 const double theta = angle + direction * distance / radius;
                                                 const Point point(child_center.x() + coord_t(std::lround(radius * std::cos(theta))),
                                                                   child_center.y() + coord_t(std::lround(radius * std::sin(theta))));
-                                                if (!expolygon.contains(point) &&
-                                                    (params.arc_anchor_regions == nullptr ||
-                                                     std::none_of(params.arc_anchor_regions->begin(), params.arc_anchor_regions->end(),
-                                                        [&](const ExPolygon &region) { return region.contains(point); }))) break;
+                                                if (!surface_index.contains(point) && !anchors_index.contains(point)) break;
                                                 const Line step(arc.last_point(), point);
                                                 bool crossing = false;
                                                 const auto check = [&](const Line &occupied) {
@@ -2440,7 +2727,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                                                 obstacle_index.visit(step, SCALED_EPSILON, check);
                                                 if (crossing) break;
                                                 if (point != arc.last_point()) arc.points.push_back(point);
-                                                if (arc_lead_supported(arc, true, supported_lead_length, support_sample_step, point_has_bonded_support))
+                                                if (arc_lead_supported(arc, true, supported_lead_length, support_sample_step, bonded))
                                                     break;
                                             }
                                         }
@@ -2451,10 +2738,20 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                                     continue;
                                 for (Polyline& fragment : fragments) {
                                     Polyline trimmed = trim_at_printed_path(std::move(fragment), true);
-                                    if (trimmed.empty() ||
-                                        is_short_free_air_path(trimmed) ||
-                                        is_shallow_child_arc(trimmed))
+                                    // Only continue an established concentric family. Do not
+                                    // bend a bridge, a straight chord or a new seed to fit.
+                                    // The replacement must pass all the same checks below.
+                                    if (trimmed.empty() || is_short_free_air_path(trimmed))
                                         continue;
+                                    if (is_shallow_child_arc(trimmed)) {
+                                        if (!supported_ledge || chained_primary || accepted_rings < 3 || is_shallow_arc(trimmed))
+                                            continue;
+                                        auto pieces = split_at_obstacle_paths(tighten_shallow_arc(trimmed, true));
+                                        if (pieces.size() != 1) continue;
+                                        trimmed = trim_at_printed_path(std::move(pieces.front()), true);
+                                        if (trimmed.empty() || is_short_free_air_path(trimmed) || is_shallow_child_arc(trimmed))
+                                            continue;
+                                    }
                                     if (!has_stable_emitted_branch_lead(
                                             trimmed))
                                         trimmed.reverse();
@@ -2522,10 +2819,9 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                             // family.
                             Polylines accepted_group;
                             while (!candidate_group.empty()) {
-                                report(FillProgressStage::ValidateArcs, accepted_group.size(),
-                                       accepted_group.size() + candidate_group.size());
                                 bool accepted_candidate = false;
                                 for (size_t candidate_idx = 0; candidate_idx < candidate_group.size(); ++candidate_idx) {
+                                    report(FillProgressStage::ValidateArcs, candidate_idx + 1, candidate_group.size());
                                     if (frontier_growth || narrow_region)
                                         trim_sustained_retrace(candidate_group[candidate_idx], printed_index);
                                     if (narrow_region) {
@@ -2568,6 +2864,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                             ++accepted_rings;
                         }
                         if (accepted_rings < minimum_family_rings) {
+                            best_rings = std::max(best_rings, accepted_rings);
                             printed_index.rollback(trial_start);
                             accepted_family.clear();
                             accepted_outer_radius = 0.;
@@ -2610,12 +2907,10 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                     // ring strands it after the parent has been exhausted.
                     if (explicit_support) {
                         const ExPolygons exposed = offset_ex(remaining, float(1.10 * line_width));
+                        const ArcRegionIndex exposed_index(&exposed);
                         for (const Polyline &path : accepted_family) {
                             if (parents.size() == max_parents) break;
-                            if (std::any_of(path.points.begin(), path.points.end(), [&](const Point &point) {
-                                return std::any_of(exposed.begin(), exposed.end(),
-                                    [&](const ExPolygon &region) { return region.contains(point); });
-                            }))
+                            if (exposed_index.contains_vertex(path))
                                 parents.push_back({Polylines{path}, child_center});
                         }
                     } else if (parents.size() < max_parents) {
@@ -2631,8 +2926,11 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                 }
             }
 
-            if (!spawned_child)
+            if (!spawned_child) {
+                parents[parent_idx].last_rejection = child_path_count;
+                parents[parent_idx].best_rings = best_rings;
                 ++parent_idx;
+            }
         }
     }
     const auto emit_arcs = [&] {
@@ -2655,16 +2953,11 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                     committed.add((*support_paths)[i], correction);
                 }
             const auto supported = [&](const Point &point) {
-                const ExPolygons *regions = params.arc_root_anchor_regions != nullptr ?
-                    params.arc_root_anchor_regions : params.arc_anchor_regions;
-                if (regions && std::any_of(regions->begin(), regions->end(),
-                    [&](const ExPolygon &region) { return region.contains(point); }))
-                    return true;
+                if (physical_roots.contains(point)) return true;
                 return committed.has_side_contact(point, lateral_support_distance, explicit_support);
             };
             const auto body_supported = [&](const Point &point) {
-                return std::any_of(body_foundation.begin(), body_foundation.end(),
-                    [&](const ExPolygon &region) { return region.contains(point); }) ||
+                return body_index.contains(point) ||
                     committed.has_side_contact(point, bonded_support_distance, false);
             };
             Lines accepted_lines;
@@ -2731,6 +3024,8 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
             if (arc.points.size() >= 3)
                 ArcFitter::do_arc_fitting(arc.points, arc.fitting_result, double(scale_(fitting_tolerance)));
         }
+        if (params.arc_root_anchor_regions && recursive_fill)
+            compact_arc_travel(arcs, line_width, chained_primary ? primary_arc_count : 0, params.progress);
         if (params.arc_prior_paths != nullptr)
             append(*params.arc_prior_paths, arcs);
         append(polylines_out, std::move(arcs));
@@ -2781,22 +3076,12 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
         (params.arc_obstacle_paths != nullptr &&
          !params.arc_obstacle_paths->empty());
     const auto is_fully_supported_by_final_sequence =
-        [&params, &final_index, lateral_support_distance,
+        [&roots, &anchors_index, &final_index, lateral_support_distance,
          support_sample_step](const Polyline &path) {
             const auto point_supported =
-                [&params, &final_index,
+                [&roots, &anchors_index, &final_index,
                  lateral_support_distance](const Point &point) {
-                    const auto in_regions =
-                        [&point](const ExPolygons *regions) {
-                            return regions != nullptr &&
-                                   std::any_of(
-                                       regions->begin(), regions->end(),
-                                       [&point](const ExPolygon &region) {
-                                           return region.contains(point);
-                                       });
-                        };
-                    if (in_regions(params.arc_root_anchor_regions) ||
-                        in_regions(params.arc_anchor_regions))
+                    if (roots.contains(point) || anchors_index.contains(point))
                         return true;
 
                     double nearest_distance_squared =
@@ -2938,24 +3223,11 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
         const double ordering_support_distance_squared =
             double(ordering_support_distance) *
             double(ordering_support_distance);
-        const auto point_in_regions =
-            [](const Point &point, const ExPolygons *regions) {
-                return regions != nullptr &&
-                       std::any_of(
-                           regions->begin(), regions->end(),
-                           [&point](const ExPolygon &region) {
-                               return region.contains(point);
-                           });
-            };
         const auto point_supported =
-            [&params, &ordering_index,
-             &point_in_regions,
+            [&roots, &anchors_index, &ordering_index,
              ordering_support_distance,
              ordering_support_distance_squared](const Point &point) {
-                if (point_in_regions(
-                        point, params.arc_root_anchor_regions) ||
-                    point_in_regions(
-                        point, params.arc_anchor_regions))
+                if (roots.contains(point) || anchors_index.contains(point))
                     return true;
                 double nearest_distance_squared =
                     std::numeric_limits<double>::max();
@@ -2973,8 +3245,8 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                        ordering_support_distance_squared;
             };
         const auto has_root_supported_origin =
-            [&params, &point_in_regions, support_sample_step,
-             supported_lead_length](const Polyline &path) {
+            [&params, &roots, support_sample_step,
+             supported_lead_length](const Polyline &path, bool reverse) {
                 if (params.arc_root_anchor_regions == nullptr ||
                     params.arc_root_anchor_regions->empty() ||
                     path.points.size() < 2)
@@ -2983,8 +3255,8 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                 for (size_t point_idx = 1;
                      point_idx < path.points.size() &&
                      remaining > 0; ++point_idx) {
-                    const Point &start = path.points[point_idx - 1];
-                    const Point &end   = path.points[point_idx];
+                    const Point &start = path.points[reverse ? path.points.size() - point_idx : point_idx - 1];
+                    const Point &end   = path.points[reverse ? path.points.size() - 1 - point_idx : point_idx];
                     const Vec2d delta  = (end - start).cast<double>();
                     const double length = delta.norm();
                     if (length <= 0.)
@@ -3003,11 +3275,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                                 (checked_length *
                                  double(sample_idx) /
                                  double(samples) / length);
-                        if (!point_in_regions(
-                                Point(
-                                    coord_t(std::lround(position.x())),
-                                    coord_t(std::lround(position.y()))),
-                                params.arc_root_anchor_regions))
+                        if (!roots.contains(Point(coord_t(std::lround(position.x())), coord_t(std::lround(position.y())))))
                             return false;
                     }
                     remaining -= coord_t(
@@ -3093,14 +3361,12 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                     bool reverse_root = false;
                     for (size_t path_idx = 0;
                          path_idx < pending.size(); ++path_idx) {
-                        if (has_root_supported_origin(
-                                pending[path_idx])) {
+                        report(FillProgressStage::ValidateArcs, path_idx + 1, pending.size());
+                        if (has_root_supported_origin(pending[path_idx], false)) {
                             root_idx = path_idx;
                             break;
                         }
-                        Polyline reversed = pending[path_idx];
-                        reversed.reverse();
-                        if (has_root_supported_origin(reversed)) {
+                        if (has_root_supported_origin(pending[path_idx], true)) {
                             root_idx = path_idx;
                             reverse_root = true;
                             break;
@@ -3118,11 +3384,11 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
                     }
                 }
                 while (!pending.empty()) {
-                    report(FillProgressStage::ValidateArcs, ordered.size(), ordered.size() + pending.size());
                     Polylines deferred;
                     deferred.reserve(pending.size());
                     bool progressed = false;
                     for (Polyline &path : pending) {
+                        report(FillProgressStage::ValidateArcs, size_t(&path - pending.data()) + 1, pending.size());
                         if (!fully_supported(path)) {
                             deferred.emplace_back(std::move(path));
                             continue;
@@ -3313,11 +3579,7 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
     const auto emitted_point_supported = [&](const Point &point) {
         // Native slicing supplies previous-layer foundations as polygons.
         // Ignoring those here undid the earlier serpentine orientation.
-        const ExPolygons *roots = params.arc_root_anchor_regions != nullptr ?
-            params.arc_root_anchor_regions : params.arc_anchor_regions;
-        if (roots != nullptr && std::any_of(roots->begin(), roots->end(),
-                [&](const ExPolygon &region) { return region.contains(point); }))
-            return true;
+        if (physical_roots.contains(point)) return true;
         return emitted_anchor_index.has_side_contact(point, lateral_support_distance, explicit_support);
     };
     const auto anchor_emitted_start =
@@ -3387,28 +3649,41 @@ void FillArcOverhang::_fill_surface_single(const FillParams              &params
         append(deposited, arcs);
         // Reuse the envelope while no new paths have been deposited. Children
         // append to arc_prior_paths, so accepted siblings must refresh it.
-        ExPolygons anchors = union_ex(offset(deposited, float(0.5 * line_width)));
-        if (params.arc_anchor_regions != nullptr)
-            append(anchors, *params.arc_anchor_regions);
+        ExPolygons bead_anchors = union_ex(offset(deposited, float(0.5 * line_width)));
+        ExPolygons anchors;
         size_t anchored_path_count = deposited.size();
+        const auto refresh_anchors = [&] {
+            if (anchored_path_count != deposited.size()) {
+                const Polylines additions(deposited.begin() + anchored_path_count, deposited.end());
+                append(bead_anchors, union_ex(offset(additions, float(0.5 * line_width))));
+                bead_anchors = union_ex(bead_anchors);
+                anchored_path_count = deposited.size();
+            }
+            anchors = bead_anchors;
+            if (params.arc_anchor_regions != nullptr)
+                append(anchors, *params.arc_anchor_regions);
+        };
+        refresh_anchors();
         for (const ExPolygon &pocket : residual) {
-            report(FillProgressStage::RefineArcs, size_t(&pocket - residual.data()) + 1, residual.size());
+            const size_t pocket_index = size_t(&pocket - residual.data()) + 1;
+            report(FillProgressStage::RefineArcs, pocket_index, residual.size());
             if (std::abs(pocket.area()) < double(line_width) * double(line_width))
                 continue;
             const ExPolygons targets = intersection_ex(
                 offset_ex(ExPolygons{pocket}, float(0.6 * line_width)), ExPolygons{expolygon});
             for (const ExPolygon &target : targets) {
-                if (anchored_path_count != deposited.size()) {
-                    anchors = union_ex(offset(deposited, float(0.5 * line_width)));
-                    if (params.arc_anchor_regions != nullptr)
-                        append(anchors, *params.arc_anchor_regions);
-                    anchored_path_count = deposited.size();
-                }
+                if (anchored_path_count != deposited.size()) refresh_anchors();
+                // The original residual list predates its siblings. Do not
+                // retry a target already filled by an accepted earlier family.
+                if (opening_ex(diff_ex(ExPolygons{target}, bead_anchors), float(0.15 * spacing)).empty())
+                    continue;
                 // Anchor regions describe deposited material, not the reach
                 // of another bead. The support test adds the candidate's own
                 // half-width; inflating by a full width here counts it twice
                 // and allows detached arc starts after G-code ordering.
                 FillParams child_params = params;
+                // Inherit the same callback: child checks count towards this
+                // layer too, even when an entire family has to be rejected.
                 child_params.arc_anchor_regions = &anchors;
                 child_params.arc_prior_paths = &deposited;
                 FillArcOverhang child(*this);

@@ -1,6 +1,9 @@
 src/libslic3r/Arachne/SkeletalTrapezoidationGraph.cpp
+src/libslic3r/Fill/DeckDensity.cpp
+src/libslic3r/GCode/BridgeSupport.cpp
 src/libslic3r/GCode/DepositionMesh.cpp
 src/libslic3r/GCode/DepositionGeometry.cpp
+src/libslic3r/GCode/WallTiming.cpp
 src/slic3r/GUI/DeviceCore/DevBed.cpp
 src/slic3r/GUI/DeviceCore/DevBed.h
 src/slic3r/GUI/DeviceCore/DevConfig.h
@@ -140,6 +143,7 @@ src/slic3r/GUI/BBLTopbar.cpp
 src/slic3r/GUI/DownloadProgressDialog.cpp
 src/slic3r/GUI/RecenterDialog.cpp
 src/slic3r/GUI/BackgroundSlicingProcess.cpp
+src/slic3r/GUI/BackgroundSlicingProcessMac.mm
 src/slic3r/GUI/BedShapeDialog.cpp
 src/slic3r/GUI/BedShapeDialog.hpp
 src/slic3r/GUI/ConfigManipulation.cpp
@@ -222,6 +226,7 @@ src/slic3r/GUI/PresetComboBoxes.cpp
 src/slic3r/GUI/PresetHints.cpp
 src/slic3r/GUI/PrimitiveSizeDialog.cpp
 src/slic3r/GUI/ProgressStatusBar.cpp
+src/slic3r/GUI/BedSurfaceDialog.cpp
 src/slic3r/GUI/PlateSettingsDialog.cpp
 src/slic3r/GUI/PrivacyUpdateDialog.cpp
 src/slic3r/GUI/PublishSettingsDialog.cpp
@@ -468,3 +473,4 @@ src/slic3r/GUI/SmallAreaInfillFlowCompensationDialog.cpp
 src/libslic3r/CurveModel.cpp
 src/libslic3r/GCode/SmallAreaInfillFlowCompensationModel.cpp
 src/libslic3r/GCode/SmallAreaInfillFlowCompensator.cpp
+src/libslic3r/Support/SupportFin.cpp

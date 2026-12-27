@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_exception.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include "libslic3r/ThermoelasticConflictOwnership.hpp"
 #include "libslic3r/SectionGCodeHistory.hpp"
@@ -1541,12 +1542,12 @@ TEST_CASE("Foreign envelope expansion cannot displace authenticated uniquely occ
     const auto nominal = resolve_nominal_deposition(result, path, path.total_s, BeadSection::RectangularEnvelope);
     const auto center = .5 * (nominal.segments[0].start_m + nominal.segments[0].end_m);
     const coord_t x = std::llround(center.x() * 1e9), y = std::llround(center.y() * 1e9);
-    // Exercise ownership on the exact straight-sided interior. Curved caps
-    // require integer Boolean rounding and must retain the strict union guard.
-    const ExPolygon clip(Polygon({Point(x - 1000000, y - 200000), Point(x + 1000000, y - 200000),
-                                  Point(x + 1000000, y + 200000), Point(x - 1000000, y + 200000)}));
-    const auto a = section_deposition({nominal.segments[0]}, .0001, 0., {}, {}, nullptr, &clip);
-    const auto b = section_deposition({nominal.segments[1]}, .0001, 0., {}, {}, nullptr, &clip);
+    // Check both the straight-sided interior and the full tangent caps.
+    const ExPolygon interior(Polygon({Point(x - 1000000, y - 200000), Point(x + 1000000, y - 200000),
+                                      Point(x + 1000000, y + 200000), Point(x - 1000000, y + 200000)}));
+    const ExPolygon *clip = GENERATE(false,true) ? &interior : nullptr;
+    const auto a = section_deposition({nominal.segments[0]}, .0001, 0., {}, {}, nullptr, clip);
+    const auto b = section_deposition({nominal.segments[1]}, .0001, 0., {}, {}, nullptr, clip);
     const auto unique_a = diff_ex(a.regions.front().footprint.native(), b.regions.front().footprint.native());
     REQUIRE_FALSE(unique_a.empty());
     const auto resolver = prepare_native_model_ownership(result, BeadSection::RectangularEnvelope, 0., {0, 1}, 6., {}, {}, {}, true);
@@ -1556,8 +1557,14 @@ TEST_CASE("Foreign envelope expansion cannot displace authenticated uniquely occ
     expanded[1].width_m = .0008;
     SectionOwnership deferred{.0001, {}};
     deferred.resolve_conflict = [&](const LayerMaterialOverlap& conflict) { return resolver(conflict).regions; };
-    CHECK_THROWS_AS(section_deposition(expanded, .0001, 0., {}, {}, &deferred), std::invalid_argument);
-    const auto resolved = section_deposition(expanded, .0001, 0., {}, {}, &deferred, &clip);
+    // Widening only the second road cannot put the conflict outside the
+    // original first road. Extend its neighbor's cap into actual original
+    // void to exercise the strict rejection independently of rounding.
+    auto into_void = expanded;
+    into_void[0].end_m.y() += .00005;
+    CHECK_THROWS_MATCHES(section_deposition(into_void, .0001, 0., {}, {}, &deferred), std::invalid_argument,
+        Catch::Matchers::Message("Expanded material conflict includes original void; no material owner is established."));
+    const auto resolved = section_deposition(expanded, .0001, 0., {}, {}, &deferred, clip);
     ExPolygons original_owner, after;
     for (const auto& region : resolved.regions) {
         if (region.material == 0) original_owner = region.footprint.native();
@@ -1566,7 +1573,7 @@ TEST_CASE("Foreign envelope expansion cannot displace authenticated uniquely occ
     CHECK(diff_ex(unique_a, original_owner).empty());
     auto uniform = expanded;
     for (auto& bead : uniform) bead.material = 0;
-    const auto union_geometry = section_deposition(uniform, .0001, 0., {}, {}, nullptr, &clip);
+    const auto union_geometry = section_deposition(uniform, .0001, 0., {}, {}, nullptr, clip);
     CHECK(diff_ex(union_geometry.regions.front().footprint.native(), after).empty());
     CHECK(diff_ex(after, union_geometry.regions.front().footprint.native()).empty());
 

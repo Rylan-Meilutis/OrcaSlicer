@@ -108,6 +108,7 @@ enum class LocalizedShrinkageStrategy {
     FullWallDecoupling,
     SectionedSolidInfill,
     PerforatedWallRelief,
+    StrengthPreserving,
 };
 
 inline int localized_shrinkage_reinforcement_walls(LocalizedShrinkageStrategy strategy,
@@ -115,6 +116,7 @@ inline int localized_shrinkage_reinforcement_walls(LocalizedShrinkageStrategy st
 {
     switch (strategy) {
     case LocalizedShrinkageStrategy::Custom:          return configured;
+    case LocalizedShrinkageStrategy::StrengthPreserving: return configured;
     case LocalizedShrinkageStrategy::ReinforcedWalls:
     case LocalizedShrinkageStrategy::Balanced:        return std::max(1, configured);
     default:                                           return 0;
@@ -548,11 +550,11 @@ enum SupportMaterialInterfacePattern {
 
 // BBS
 enum SupportType {
-    stNormalAuto, stTreeAuto, stNormal, stTree
+    stNormalAuto, stTreeAuto, stNormal, stTree, stFinAuto
 };
 inline bool is_tree(SupportType stype)
 {
-    return std::set<SupportType>{stTreeAuto, stTree}.count(stype) != 0;
+    return stype == stTreeAuto || stype == stTree;
 };
 inline bool is_tree_slim(SupportType type, SupportMaterialStyle style)
 {
@@ -560,8 +562,15 @@ inline bool is_tree_slim(SupportType type, SupportMaterialStyle style)
 };
 inline bool is_auto(SupportType stype)
 {
-    return std::set<SupportType>{stNormalAuto, stTreeAuto}.count(stype) != 0;
+    return stype == stNormalAuto || stype == stTreeAuto || stype == stFinAuto;
 };
+
+inline bool support_style_matches_type(SupportType type, SupportMaterialStyle style)
+{
+    if (style == smsDefault) return true;
+    if (type == stFinAuto) return false; // Fin shape is set by its own dimensions, not a normal/tree style.
+    return (style != smsSnug && style != smsGrid) == is_tree(type);
+}
 
 enum SeamPosition {
     spNearest, spAligned, spAlignedBack, spRear, spRandom
@@ -682,6 +691,12 @@ enum OverhangFanThreshold {
 };
 
 // BBS
+// A surface reference for thermal advice only. Never changes the machine's BedType.
+enum class WarpSurface {
+    Unspecified, PrusaSmooth, PrusaSatin, PrusaTextured, BambuSmooth,
+    BambuTextured, BambuSuperTack, BiquGlacier, BiquFrostbite, GoldGrip
+};
+
 enum BedType {
     btDefault = 0,
     btPC,
@@ -690,6 +705,7 @@ enum BedType {
     btPTE,
     btPCT,
     btSuperTack,
+    btSatin, // Append only: earlier plate IDs are saved in printer preferences.
     btCount
 };
 
@@ -968,6 +984,9 @@ static std::string bed_type_to_gcode_string(const BedType type)
     case btPTE:
         type_str = "textured_plate";
         break;
+    case btSatin:
+        type_str = "satin_plate";
+        break;
     default:
         type_str = "unknown";
         break;
@@ -996,6 +1015,9 @@ static std::string get_bed_temp_key(const BedType type)
     if (type == btPTE)
         return "textured_plate_temp";
 
+    if (type == btSatin)
+        return "satin_plate_temp";
+
     return "";
 }
 
@@ -1019,8 +1041,14 @@ static std::string get_bed_temp_1st_layer_key(const BedType type)
     if (type == btPTE)
         return "textured_plate_temp_initial_layer";
 
+    if (type == btSatin)
+        return "satin_plate_temp_initial_layer";
+
     return "";
 }
+
+// Resolve per-filament inheritance without changing the profile or saved project.
+ConfigOptionInts bed_temperatures(const ConfigOptionResolver &config, BedType type, bool first_layer);
 
 extern const std::vector<std::string> filament_extruder_override_keys;
 // Full override-key check incl. filament_retract_length_nc (defined outside the generator list).
@@ -1067,6 +1095,7 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(BrimType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(TimelapseType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SideScrapeFace)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(BedType)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(WarpSurface)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SkirtType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(InputShaperType)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(DraftShield)
@@ -1560,6 +1589,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     PrintObjectConfig,
 
     ((ConfigOptionFloat,               brim_object_gap))
+    ((ConfigOptionBool,                warp_anchor_brim))
     ((ConfigOptionFloat,               brim_flow_ratio))
     ((ConfigOptionInt,                 brim_filament_id))
     ((ConfigOptionBool,                brim_use_efc_outline))
@@ -1607,6 +1637,7 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                support_interface_not_for_body))
     ((ConfigOptionBool,                support_interface_loop_pattern))
     ((ConfigOptionInt,                 support_interface_filament))
+    ((ConfigOptionInt,                 support_fin_filament))
     ((ConfigOptionInt,                 support_interface_top_layers))
     ((ConfigOptionInt,                 support_interface_bottom_layers))
     ((ConfigOptionInt,                 support_interface_top_temperature))
@@ -1677,6 +1708,18 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloat,              tree_support_branch_diameter))
     ((ConfigOptionFloat,              tree_support_branch_angle))
     ((ConfigOptionBool,               support_tree_arc_shelves))
+    ((ConfigOptionBool,               support_stabilizing_fins))
+    ((ConfigOptionFloat,              support_fin_thickness))
+    ((ConfigOptionFloat,              support_fin_base_width))
+    ((ConfigOptionFloat,              support_fin_length))
+    ((ConfigOptionFloat,              support_fin_spacing))
+    ((ConfigOptionFloat,              support_fin_gap))
+    ((ConfigOptionFloat,              support_fin_bridge_gap))
+    ((ConfigOptionFloat,              support_fin_bridge_length))
+    ((ConfigOptionFloat,              support_fin_bridge_height))
+    ((ConfigOptionFloat,              support_fin_tab_width))
+    ((ConfigOptionFloat,              support_fin_tab_height))
+    ((ConfigOptionFloat,              support_fin_tab_spacing))
     ((ConfigOptionFloat,              support_tree_arc_shelf_max_span))
     ((ConfigOptionFloat,              tree_support_branch_diameter_angle))
     ((ConfigOptionFloat,              tree_support_angle_slow))
@@ -1885,9 +1928,17 @@ PRINT_CONFIG_CLASS_DEFINE_TWO_SEQUENCES(
     // Total number of perimeters.
     ((ConfigOptionInt, wall_loops))
     ((ConfigOptionBool, alternate_extra_wall))
+    ((ConfigOptionBool, hull_line_taper_overlap))
     ((ConfigOptionInt, hull_line_extra_perimeters))
     ((ConfigOptionFloat, hull_line_perimeter_expansion))
     ((ConfigOptionEnum<LocalizedShrinkageStrategy>, localized_shrinkage_strategy))
+    ((ConfigOptionFloat, strength_bridge_span))
+    ((ConfigOptionPercent, strength_bridge_speed))
+    ((ConfigOptionBool, strength_deck_density))
+    ((ConfigOptionBool, strength_solid_direction))
+    ((ConfigOptionBool, strength_solid_zones))
+    ((ConfigOptionBool, strength_wall_timing))
+    ((ConfigOptionBool, strength_deck_cooling))
     ((ConfigOptionFloat, localized_shrinkage_infill_wall_gap))
     ((ConfigOptionFloat, localized_shrinkage_section_width))
     ((ConfigOptionFloat, localized_shrinkage_section_spacing))
@@ -2409,6 +2460,17 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     (MachineEnvelopeConfig, GCodeConfig),
 
     ((ConfigOptionBool,                automatic_warp_mitigation))
+    ((ConfigOptionBool,                warp_balance_solid_infill))
+    ((ConfigOptionPercent,             warp_long_layer_fan_limit))
+    ((ConfigOptionFloat,               warp_fan_feature_lead_time))
+    ((ConfigOptionEnum<WarpSurface>,   warp_surface_reference))
+    ((ConfigOptionFloat,               warp_cooldown_minutes))
+    ((ConfigOptionFloat,               warp_bed_half_time))
+    ((ConfigOptionFloat,               warp_chamber_half_time))
+    ((ConfigOptionFloat,               warp_ambient_temperature))
+    ((ConfigOptionFloat,               warp_chamber_convection))
+    ((ConfigOptionFloat,               warp_fan_convection))
+    ((ConfigOptionFloat,               warp_part_fan_radius))
     ((ConfigOptionPercent,             brim_line_overlap))
     // Build plate tilt for off-axis gravity support generation (printer-level setting).
     ((ConfigOptionFloat,               build_plate_tilt_x))
@@ -2462,10 +2524,12 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionInts,               cool_plate_temp))
     ((ConfigOptionInts,               textured_cool_plate_temp))
     ((ConfigOptionInts,               supertack_plate_temp))
+    ((ConfigOptionInts,               satin_plate_temp))
     ((ConfigOptionInts,               eng_plate_temp))
     ((ConfigOptionInts,               hot_plate_temp)) // hot is short for high temperature
     ((ConfigOptionInts,               textured_plate_temp))
     ((ConfigOptionInts,               supertack_plate_temp_initial_layer))
+    ((ConfigOptionInts,               satin_plate_temp_initial_layer))
     ((ConfigOptionInts,               cool_plate_temp_initial_layer))
     ((ConfigOptionInts,               textured_cool_plate_temp_initial_layer))
     ((ConfigOptionInts,               eng_plate_temp_initial_layer))
@@ -2492,6 +2556,7 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionFloat,              nonplanar_virtual_max_angle))
     ((ConfigOptionFloat,              nonplanar_virtual_max_z))
     ((ConfigOptionFloat,              nonplanar_toolhead_clearance_angle))
+    ((ConfigOptionFloat,              nonplanar_service_z_drop))
     ((ConfigOptionString,             sequential_print_gantry_geometry))
     ((ConfigOptionString,             sequential_print_gantry_model))
     ((ConfigOptionFloat,              nozzle_height))

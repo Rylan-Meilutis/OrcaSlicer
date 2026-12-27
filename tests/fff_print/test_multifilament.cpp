@@ -579,9 +579,9 @@ TEST_CASE("A supplied valid rooting project gains buried material without warnin
 
 TEST_CASE("XY roots branch into cliff contacts while preserving material skins", "[Multifilament][RootingXY]")
 {
-    // The oblique contact exercises integer-grid cracks at the clipped root
-    // attachment; printable connectivity must retain it without keeping islands.
-    const double angle = GENERATE(0., PI / 6., PI / 2.);
+    // Oblique contacts exercise integer-grid cracks at the root mouth.
+    // At 75 degrees the side of a beam tooth can point back into the donor.
+    const double angle = GENERATE(0., PI / 6., PI / 4., 5. * PI / 12., PI / 2.);
     const std::string mode = GENERATE("plain", "beams", "elevated", "edge contact", "thin", "support", "same material", "large nozzle");
     const bool expect_roots = mode == "plain" || mode == "beams" || mode == "elevated" || mode == "edge contact";
     CAPTURE(angle, mode);
@@ -648,6 +648,7 @@ TEST_CASE("XY roots branch into cliff contacts while preserving material skins",
         CHECK(area(intersection_ex(a, b)) <= area(intersection_ex(old_a, old_b)) + scale_(0.01) * scale_(0.01));
         const auto added = union_ex(diff_ex(a, old_a), diff_ex(b, old_b));
         if (area(added) < scale_(0.001) * scale_(0.001)) continue;
+        CAPTURE(z);
         ++changed;
         largest_added_area = std::max(largest_added_area, area(added));
         const Vec2d tangent(-std::sin(angle), std::cos(angle));

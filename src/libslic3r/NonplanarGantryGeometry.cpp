@@ -3,6 +3,7 @@
 #include "ClipperUtils.hpp"
 #include "Config.hpp"
 #include "ExPolygon.hpp"
+#include "Geometry/ConvexHull.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
 #include "SequentialGantryGeometry.hpp"
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <ctime>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -25,13 +27,56 @@
 
 namespace Slic3r {
 
-double nonplanar_clearance_cone_tangent(const SequentialGantryGeometry &geometry, double tip_radius)
+std::vector<NonplanarCorridorBand> nonplanar_corridor_bands(const SequentialGantryGeometry &geometry)
 {
-    if (!std::isfinite(tip_radius) || tip_radius < 0.) return 0.;
+    // Every corridor sweep is convex_hull(shape) + [from,to]. If a single
+    // hull encloses all vertices, adding that same translation segment
+    // preserves containment for every direction.
+    const auto encloses = [](const Polygon &hull, const Polygons &shapes) {
+        return hull.points.size() >= 3 && std::all_of(shapes.begin(), shapes.end(), [&](const Polygon &shape) {
+            return &hull == &shape || std::all_of(shape.points.begin(), shape.points.end(),
+                [&](const Point &p) { return hull.contains(p); });
+        });
+    };
+    std::vector<NonplanarCorridorBand> bands(geometry.slices.size());
+    for (size_t i = 0; i < geometry.slices.size(); ++i) {
+        auto &upper = bands[i];
+        upper.height = geometry.slices[i].height;
+        // The corridor takes an endpoint hull, not a detailed collision
+        // sweep. An interior vertex remains interior after translation at
+        // either endpoint. Reduce the slab once, retaining contour order.
+        for (const Polygon &shape : geometry.slices[i].polygons) {
+            Polygon hull = Geometry::convex_hull(shape.points);
+            if (hull.points.size() < 3) hull = shape;
+            upper.hulls.push_back(std::move(hull));
+        }
+        // A nozzle bore produces nested contours. Their convex projections
+        // add nothing to the outer sweep, but disjoint shrouds must remain
+        // separate. This does not touch the detailed motion geometry.
+        if (upper.hulls.size() > 1) {
+            auto outer = std::max_element(upper.hulls.begin(), upper.hulls.end(),
+                [](const Polygon &a, const Polygon &b) { return a.area() < b.area(); });
+            if (encloses(*outer, upper.hulls)) {
+                if (outer != upper.hulls.begin()) std::iter_swap(upper.hulls.begin(), outer);
+                upper.hulls.resize(1);
+            }
+        }
+        if (i == 0 || upper.hulls.size() != 1) continue;
+        auto &lower = bands[i - 1];
+        if (upper.height < lower.height) continue;
+        if (encloses(upper.hulls.front(), lower.hulls)) lower.ceiling = upper.height;
+    }
+    return bands;
+}
+
+double nonplanar_clearance_cone_tangent(const SequentialGantryGeometry &geometry, double tip_radius, double maximum_descent)
+{
+    if (!std::isfinite(tip_radius) || tip_radius < 0. || std::isnan(maximum_descent) || maximum_descent < 0.) return 0.;
     double tangent = 1.; // A 45-degree cone is the widest candidate slope used here.
     for (const SequentialGantrySlice &slice : geometry.slices) {
         if (slice.is_box) continue;
         if (!std::isfinite(slice.height) || slice.height < 0.) return 0.;
+        if (slice.height > maximum_descent + EPSILON) continue;
         for (const Polygon &polygon : slice.polygons)
             for (const Point &point : polygon.points) {
                 const double outside_tip = unscale<double>(point.cast<double>().norm()) - tip_radius;

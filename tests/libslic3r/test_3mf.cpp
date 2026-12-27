@@ -1,6 +1,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include "libslic3r/BrimEarsPoint.hpp"
+#include "libslic3r/BedSurface.hpp"
 #include <boost/filesystem/path.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/catch_message.hpp>
@@ -223,6 +224,62 @@ TEST_CASE("Manual support object and part overrides survive a real project round
     CHECK(explicit_parts == 1);
 }
 
+TEST_CASE("Build plate surfaces and inheritance survive a multi-plate project round trip", "[3mf][BedType]")
+{
+    Model model;
+    REQUIRE(load_stl((std::string(TEST_DATA_DIR) + "/test_3mf/Prusa.stl").c_str(), &model));
+    model.add_default_instances();
+    ScopedSlic3rTemporaryDir backup("bed_types");
+    model.set_backup_path(backup.string());
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"support_multi_bed_types", "1"}, {"curr_bed_type", "High Temp Plate"},
+                                   {"satin_plate_temp_initial_layer", "68"}, {"satin_plate_temp", "-1"}});
+    PlateData textured, satin, smooth, inherited;
+    textured.config.set_deserialize_strict("curr_bed_type", "Textured PEI Plate");
+    BedSurface custom;
+    custom.name = u8"Cryo & \"Frost\" <A> – β";
+    custom.base = btPTE;
+    custom.printers = {"CORE One", "MK4"};
+    custom.materials["PLA"] = {-15, 42.};
+    textured.config.set_key_value(bed_surface_key, new ConfigOptionString(custom.serialize()));
+    satin.config.set_deserialize_strict("curr_bed_type", "Satin PEI Plate");
+    smooth.config.set_deserialize_strict("curr_bed_type", "High Temp Plate");
+    ScopedTemporaryFile file(".3mf");
+    StoreParams params;
+    params.path = file.string();
+    params.model = &model;
+    params.config = &config;
+    for (auto *plate : {&textured, &satin, &smooth, &inherited}) {
+        plate->plate_index = int(params.plate_data_list.size());
+        params.plate_data_list.push_back(plate);
+    }
+    params.strategy = SaveStrategy::Zip64 | SaveStrategy::Silence;
+    REQUIRE(store_bbs_3mf(params));
+    Model loaded;
+    ScopedTemporaryDir loaded_backup("loaded_bed_types");
+    loaded.set_backup_path(loaded_backup.string());
+    DynamicPrintConfig project;
+    ConfigSubstitutionContext substitutions{ForwardCompatibilitySubstitutionRule::Enable};
+    PlateDataPtrs plates;
+    std::vector<Preset *> presets;
+    bool bbl = false, orca = false;
+    Semver version;
+    REQUIRE(load_bbs_3mf(params.path.c_str(), &project, &substitutions, &loaded, &plates,
+                         &presets, &bbl, &orca, &version, nullptr, LoadStrategy::LoadModel | LoadStrategy::LoadConfig));
+    REQUIRE(plates.size() == 4);
+    CHECK(project.opt_enum<BedType>("curr_bed_type") == btPEI);
+    CHECK(project.opt_int("satin_plate_temp_initial_layer", 0) == 68);
+    CHECK(project.opt_int("satin_plate_temp", 0) == -1);
+    CHECK(plates[0]->config.opt_enum<BedType>("curr_bed_type") == btPTE);
+    CHECK(bed_surface_snapshot(plates[0]->config) == custom.serialize());
+    CHECK(bed_surface_snapshot(plates[1]->config).empty());
+    CHECK(plates[1]->config.opt_enum<BedType>("curr_bed_type") == btSatin);
+    CHECK(plates[2]->config.opt_enum<BedType>("curr_bed_type") == btPEI);
+    CHECK_FALSE(plates[3]->config.has("curr_bed_type"));
+    release_PlateData_list(plates);
+    for (Preset *preset : presets) delete preset;
+}
+
 TEST_CASE("Brim brush operations and project adhesion overrides survive saving", "[3mf][Brim]")
 {
     const bool legacy = GENERATE(false, true);
@@ -242,8 +299,10 @@ TEST_CASE("Brim brush operations and project adhesion overrides survive saving",
     const auto original_profile = config.option("brim_width")->serialize();
     PlateData plate;
     plate.plate_index = 0;
-    if (auto_override >= 0)
+    if (auto_override >= 0) {
         plate.config.set_key_value("automatic_warp_mitigation", new ConfigOptionBool(auto_override != 0));
+        plate.config.set_key_value("warp_anchor_brim", new ConfigOptionBool(auto_override != 0));
+    }
     plate.config.set_deserialize_strict({{"brim_type", "painted"}, {"brim_width", 12.5},
         {"brim_object_gap", 0.25}, {"raft_layers", 3}, {"brim_flow_ratio", 0.9},
         {"raft_contact_distance", 0.15}, {"raft_expansion", 2.5},
@@ -284,6 +343,9 @@ TEST_CASE("Brim brush operations and project adhesion overrides survive saving",
     auto effective = loaded_config;
     effective.apply(plates.front()->config);
     CHECK(effective.opt_bool("automatic_warp_mitigation") == (auto_override != 0));
+    CHECK_FALSE(loaded_config.opt_bool("warp_anchor_brim"));
+    CHECK(plates.front()->config.has("warp_anchor_brim") == (auto_override >= 0));
+    CHECK(effective.opt_bool("warp_anchor_brim") == (auto_override == 1));
     for (const auto &key : plate.config.keys()) {
         REQUIRE(plates.front()->config.has(key));
         CHECK(plates.front()->config.option(key)->serialize() == plate.config.option(key)->serialize());
@@ -792,7 +854,7 @@ static bool load_project(const std::string& path, Model& model, const ScopedTemp
 TEST_CASE("Typed support painting preserves subdivisions and falls back for unsupported metadata", "[3mf][TypedSupport]")
 {
     const int backend = GENERATE(0, 1, 2); // BBS, split BBS, Prusa.
-    const std::string replacement = GENERATE("1:", "", "2:", "1:GG", "1:2C", "1:D", "1:00", "1:1");
+    const std::string replacement = GENERATE("1:", "", "2:", "1:GG", "1:3C", "1:D", "1:00", "1:1");
     CAPTURE(backend, replacement);
     ScopedTemporaryFile file(".3mf");
     ScopedTemporaryDir backup("orca_typed_support");
@@ -806,6 +868,8 @@ TEST_CASE("Typed support painting preserves subdivisions and falls back for unsu
     volume->supported_facets.set_triangle_from_string(1, "0C");
     volume->supported_facets.set_triangle_from_string(2, "1C");
     volume->supported_facets.set_triangle_from_string(3, "8");
+    volume->supported_facets.set_triangle_from_string(4, "2C");
+    volume->supported_facets.set_triangle_from_string(5, "2C0C1");
     DynamicPrintConfig config;
     if (backend == 2)
         REQUIRE(store_3mf(file.string().c_str(), &source, &config, false));
@@ -839,7 +903,7 @@ TEST_CASE("Typed support painting preserves subdivisions and falls back for unsu
         }
         return true;
     });
-    REQUIRE(annotations == 3);
+    REQUIRE(annotations == 5);
     REQUIRE(legacy_split);
     Model loaded;
     loaded.set_backup_path(backup.string());
@@ -856,6 +920,8 @@ TEST_CASE("Typed support painting preserves subdivisions and falls back for unsu
     CHECK(paint.get_triangle_as_string(1) == (replacement == "1:" ? "0C" : "4"));
     CHECK(paint.get_triangle_as_string(2) == (replacement == "1:" ? "1C" : "4"));
     CHECK(paint.get_triangle_as_string(3) == "8");
+    CHECK(paint.get_triangle_as_string(4) == (replacement == "1:" ? "2C" : "0"));
+    CHECK(paint.get_triangle_as_string(5) == (replacement == "1:" ? "2C0C1" : "041"));
 }
 
 TEST_CASE("A single imported object retains hidden named bodies through cloning and project reload", "[3mf][OriginalNames]")
@@ -2940,6 +3006,7 @@ TEST_CASE("3MF XML entries declaring more than an int can hold fail to load", "[
 TEST_CASE("Plate support overrides round trip without replacing inherited defaults", "[3mf][SupportPaint]")
 {
     const bool enabled = GENERATE(false, true);
+    const bool fin_only = GENERATE(false, true);
     ScopedTemporaryDir backup_dir("plate_support_settings");
     Model model;
     model.set_backup_path(backup_dir.string());
@@ -2947,13 +3014,14 @@ TEST_CASE("Plate support overrides round trip without replacing inherited defaul
     model.add_default_instances();
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     config.set_deserialize_strict({{"enable_support", "1"}, {"support_type", "normal(auto)"},
-                                   {"support_style", "snug"}});
+                                   {"support_style", "snug"}, {"support_stabilizing_fins", "1"}});
     PlateData overridden, inherited;
     overridden.plate_index = 0;
     inherited.plate_index = 1;
     overridden.config.set_deserialize_strict({{"enable_support", enabled ? "1" : "0"},
-                                               {"support_type", "tree(manual)"},
-                                               {"support_style", "tree_hybrid"}});
+                                               {"support_type", fin_only ? "fin(auto)" : "tree(manual)"},
+                                               {"support_style", fin_only ? "default" : "tree_hybrid"},
+                                               {"support_stabilizing_fins", "0"}});
     ScopedTemporaryFile file(".3mf");
     const std::string path = file.string();
     StoreParams store;
@@ -2981,11 +3049,14 @@ TEST_CASE("Plate support overrides round trip without replacing inherited defaul
         LoadStrategy::LoadModel | LoadStrategy::LoadConfig));
     REQUIRE(plates.size() == 2);
     CHECK(plates[0]->config.opt_bool("enable_support") == enabled);
-    CHECK(plates[0]->config.opt_enum<SupportType>("support_type") == stTree);
-    CHECK(plates[0]->config.opt_enum<SupportMaterialStyle>("support_style") == smsTreeHybrid);
+    CHECK(plates[0]->config.opt_enum<SupportType>("support_type") == (fin_only ? stFinAuto : stTree));
+    CHECK(plates[0]->config.opt_enum<SupportMaterialStyle>("support_style") == (fin_only ? smsDefault : smsTreeHybrid));
     CHECK_FALSE(plates[1]->config.has("enable_support"));
     CHECK_FALSE(plates[1]->config.has("support_type"));
     CHECK_FALSE(plates[1]->config.has("support_style"));
+    CHECK_FALSE(plates[0]->config.opt_bool("support_stabilizing_fins"));
+    CHECK_FALSE(plates[1]->config.has("support_stabilizing_fins"));
+    CHECK(loaded_config.opt_bool("support_stabilizing_fins"));
     CHECK(loaded_config.opt_enum<SupportType>("support_type") == stNormalAuto);
     CHECK(loaded_config.opt_enum<SupportMaterialStyle>("support_style") == smsSnug);
 }
@@ -3391,6 +3462,48 @@ TEST_CASE("Plate JSON preserves first-layer print bounds and reads older metadat
     restored.from_json(json);
     CHECK(restored.first_layer_print_min.empty());
     CHECK(restored.first_layer_print_max.empty());
+}
+
+TEST_CASE("Deck fill choices round trip independently at project and object scope", "[3mf][HullLine]")
+{
+    ScopedSlic3rTemporaryDir dir("deck_fill");
+    Model model;
+    model.set_backup_path((dir.path() / "source").string());
+    ModelObject *object = model.add_object("Deck", "", make_cube(20., 20., 10.));
+    model.add_default_instances();
+    DynamicPrintConfig source = DynamicPrintConfig::full_print_config();
+    source.set_deserialize_strict({{"localized_shrinkage_strategy", "strength_preserving"},
+                                   {"strength_solid_direction", false}, {"strength_solid_zones", true}});
+    DynamicPrintConfig overrides;
+    overrides.set_deserialize_strict({{"strength_solid_direction", true}, {"strength_solid_zones", false}});
+    object->config.assign_config(overrides);
+    StoreParams params;
+    params.path = (dir.path() / "deck.3mf").string();
+    params.model = &model;
+    params.config = &source;
+    params.strategy = SaveStrategy::Zip64 | SaveStrategy::Silence;
+    REQUIRE(store_bbs_3mf(params));
+
+    Model loaded;
+    loaded.set_backup_path((dir.path() / "loaded").string());
+    DynamicPrintConfig config;
+    ConfigSubstitutionContext substitutions{ForwardCompatibilitySubstitutionRule::Disable};
+    PlateDataPtrs plates;
+    std::vector<Preset *> presets;
+    bool bbl = false, orca = false;
+    Semver version;
+    const bool ok = load_bbs_3mf(params.path.c_str(), &config, &substitutions, &loaded, &plates, &presets,
+                                 &bbl, &orca, &version, nullptr, LoadStrategy::LoadModel | LoadStrategy::LoadConfig);
+    release_PlateData_list(plates);
+    for (Preset *preset : presets) delete preset;
+    REQUIRE(ok);
+    REQUIRE(loaded.objects.size() == 1);
+    CHECK(config.opt_enum<LocalizedShrinkageStrategy>("localized_shrinkage_strategy") ==
+          LocalizedShrinkageStrategy::StrengthPreserving);
+    CHECK_FALSE(config.opt_bool("strength_solid_direction"));
+    CHECK(config.opt_bool("strength_solid_zones"));
+    CHECK(loaded.objects.front()->config.get().opt_bool("strength_solid_direction"));
+    CHECK_FALSE(loaded.objects.front()->config.get().opt_bool("strength_solid_zones"));
 }
 
 TEST_CASE("Spiral height bands and their flow settings survive an Orca 3MF round trip", "[3mf][SpiralVase]")

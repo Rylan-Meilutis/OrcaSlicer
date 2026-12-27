@@ -18,6 +18,8 @@
 
 #include "NonplanarTop.hpp"
 #include "NonplanarTopSlice.hpp"
+#include "NonplanarCollision.hpp"
+#include "NonplanarClearanceGrid.hpp"
 
 #include "ClipperUtils.hpp"
 #include "Config.hpp"
@@ -30,12 +32,17 @@
 #include "Fill/FillBase.hpp"
 #include "Flow.hpp"
 #include "Geometry.hpp"
+#include "GCode/NonplanarService.hpp"
+#include "GCode/ToolOrdering.hpp"
+#include "PrintBase.hpp"
 #include "Layer.hpp"
 #include "Line.hpp"
+#include "MinAreaBoundingBox.hpp"
 #include "Model.hpp"
 #include "NonplanarSurface.hpp"
 #include "NonplanarGantryGeometry.hpp"
 #include "NonplanarPathScheduling.hpp"
+#include "NonplanarSelfClearance.hpp"
 #include "GCodeWriter.hpp"
 #include "Print.hpp"
 #include "PrintConfig.hpp"
@@ -43,11 +50,14 @@
 #include "Polygon.hpp"
 #include "Polyline.hpp"
 #include "SequentialGantryGeometry.hpp"
+#include "Slicing.hpp"
 #include "SLA/IndexedMesh.hpp"
+#include "Support/SupportFin.hpp"
 #include "Surface.hpp"
 #include "SurfaceCollection.hpp"
 #include "TriangleMesh.hpp"
 #include "TriangleMeshSlicer.hpp"
+#include "TriangleSelector.hpp"
 #include "libslic3r.h"
 
 #include <boost/log/trivial.hpp>
@@ -59,17 +69,21 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <math.h>
 
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ratio>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -82,6 +96,8 @@ namespace {
 
 constexpr double kFlatSlopeDeg = 0.5;   // a max angle below this is "planar only"
 constexpr double kMinimumBandRiseLayers = 2.;
+constexpr double kMinimumPatchRiseLayers = 0.75;
+constexpr double kMinimumPatchArea = 2.; // mm²
 constexpr double kHostRoundingLayers = 1.;
 constexpr double kResample     = 0.15;  // mm between lifted samples
 constexpr double kCollinearTol = 0.005; // mm, collinear merge of lifted samples
@@ -126,6 +142,7 @@ struct Cell
     // the deeper curved layers would put the nozzle tip below the planar material next to it, so
     // there the shell gets thinner and the planar layers reach correspondingly higher: a ramp.
     int   kmin  = 0;
+    int   first_allowed = 0; // exact sweep excluded the deeper courses here
     // kmin for clipping the planar layers: the smallest kmin within one cell (about half a bead),
     // so the outer half of a curved layer's edge bead never overhangs a planar step left higher.
     int   kclip = 0;
@@ -160,11 +177,59 @@ struct Grid
     bool   inside(int i, int j) const { return i >= 0 && i < nx && j >= 0 && j < ny; }
 };
 
+struct FinishingAxis
+{
+    double span; // radians along the nearly level direction
+    bool crown;  // opposite slopes rising toward a common ridge
+    bool shallow; // typical rise under the tip fits the lowest toolhead band
+    double bias; // mean / RMS transverse slope, positive toward the crest
+};
+
+// The last native slice plane defines where the crest begins. Ramp up
+// from its retained terraces, not a copy of the whole surface offset
+// downwards. The buried passes share the same rim so neither starts on
+// an unsupported step. The exposed pass preserves the modeled surface.
+struct GradedCrown
+{
+    double top, h;
+    int count;
+
+    double edge(int depth = 1) const { return top - (depth - .5) * h; }
+
+    double lift(double surface, int depth) const
+    {
+        if (depth == 0) return surface;
+        // The crest can stand up to h above the last slice plane. Split
+        // 40% of that relief across the interior. This keeps the gap over
+        // the upper ramp within 0.5..1.1 h without moving the outside.
+        const double rise = std::max(0., surface - edge());
+        return top - depth * h + (depth == 1 ? .4 : .2) * rise;
+    }
+
+    double thickness(double z, int depth, int below) const
+    {
+        if (depth == 0)
+            return below == 1 ? z - lift(z, 1) : z - (top - below * h);
+        const double rise = z - (top - depth * h);
+        // With two buried passes the earlier one took half this rise.
+        return h + (depth == 1 && count == 3 ? .5 : 1.) * rise;
+    }
+};
+
+// Integrate the rounded-rectangle area over the linear change in gap.
+static double curved_bead_ratio(double h, double width, double a, double b)
+{
+    constexpr double correction = 1. - PI * .25;
+    const double area = .5 * (a + b) * width - correction * (a * a + a * b + b * b) / 3.;
+    return area / (h * (width - correction * h));
+}
+
 struct Patch
 {
     std::vector<int> cells;      // node indices
     double smin = 0, smax = 0;   // print frame
     int    host = -1;            // layer index the shell is printed in
+    int    native_host = -1;     // last layer containing material this shell may replace
     double host_ref = 0;         // max(host print_z, smax): the highest material when the shell prints
     ExPolygons footprint;        // of the top curved layer
     std::vector<ExPolygons> layer_footprint; // per curved layer k (cells with kmin <= k)
@@ -173,7 +238,244 @@ struct Patch
     std::vector<ExPolygons> handoff; // per curved layer k: where the neighbouring band prints layer k instead
     double     smin_lift = 0;    // lowest surface under any of its curved paths
     ExPolygons real;             // the top's real outline (slices of the highest layers under it, near its cells)
+    std::optional<FinishingAxis> axis;
 };
+
+// Identify the span independently of bed rotation. A one-way ramp prefers
+// strokes along it to avoid frequent restarts. A crown instead benefits from
+// following the short section up and over its crest.
+// This proposes a fill direction only; the normal mesh lift, metering and
+// clearance checks still apply to every path.
+std::optional<FinishingAxis> finishing_axis(const Grid &grid, const Patch &patch, const ExPolygons &tiles, double reach, double contact_limit)
+{
+    double xx = 0., xy = 0., yy = 0.;
+    Vec2d slopes = Vec2d::Zero(), positions = Vec2d::Zero();
+    double ix = 0., iy_jx = 0., jy = 0.;
+    size_t samples = 0;
+    for (int u : patch.cells) {
+        const Cell &c = grid.cells[u];
+        const int i = grid.ci(c), j = grid.cj(c);
+        if (!c.ok || i == 0 || j == 0 || i + 1 >= grid.nx || j + 1 >= grid.ny)
+            continue;
+        const auto surface = [&](int x, int y) -> const Cell * {
+            for (int v = grid.first(x, y); v < grid.last(x, y); ++v)
+                if (grid.cells[v].ok && grid.cells[v].patch == c.patch)
+                    return &grid.cells[v];
+            return nullptr;
+        };
+        const Cell *left = surface(i - 1, j), *right = surface(i + 1, j);
+        const Cell *down = surface(i, j - 1), *up = surface(i, j + 1);
+        if (!left || !right || !up || !down)
+            continue;
+        const double dx = (right->s - left->s) / (2. * grid.g), dy = (up->s - down->s) / (2. * grid.g);
+        xx += dx * dx;
+        xy += dx * dy;
+        yy += dy * dy;
+        slopes += Vec2d(dx, dy);
+        positions += Vec2d(i, j);
+        ix += i * dx;
+        iy_jx += i * dy + j * dx;
+        jy += j * dy;
+        ++samples;
+    }
+    if (samples == 0 || tiles.empty())
+        return std::nullopt;
+    const double spread = std::hypot(xx - yy, 2. * xy);
+    const double across_rise = .5 * (xx + yy + spread), along_rise = .5 * (xx + yy - spread);
+    // Test the rise across the sweep, not along a printer axis: rotating
+    // a wing on the plate must not disable smoothing. Require an almost
+    // level span with at least tenfold less RMS rise.
+    if (across_rise <= samples * sqr(EPSILON) || along_rise > .01 * across_rise)
+        return std::nullopt;
+    const double tangent = .5 * std::atan2(2. * xy, xx - yy) + .5 * M_PI;
+    const Vec2d along(std::cos(tangent), std::sin(tangent)), across(-along.y(), along.x());
+    BoundingBoxf bounds;
+    for (const ExPolygon &outline : tiles)
+        for (const Point &pt : outline.contour.points)
+            bounds.merge(Vec2d(along.dot(pt.cast<double>()), across.dot(pt.cast<double>())));
+    if (bounds.size().x() < 4. * bounds.size().y())
+        return std::nullopt;
+    // On a crown the mean chordwise slope is small compared with its RMS
+    // value, and decreases across the chord. The covariance distinguishes
+    // a crest from a trough, independent of rotation and grid origin.
+    const double sum = across.dot(slopes);
+    const double covariance = ix * sqr(across.x()) + iy_jx * across.x() * across.y() +
+                              jy * sqr(across.y()) - across.dot(positions) * sum / samples;
+    const bool crown = sqr(sum) < .4 * samples * across_rise && covariance < 0.;
+    // Only override an ordinary one-way slope if crossing it would
+    // exceed contact tolerance. A shallow crown benefits from crossing.
+    const bool shallow = across_rise * sqr(reach) <= samples * sqr(contact_limit);
+    if (!crown && shallow)
+        return std::nullopt;
+    return FinishingAxis{tangent, crown, shallow, sum / std::sqrt(across_rise * samples)};
+}
+
+// On a swept surface the angle cutoff can jump back and forth by a bead
+// between neighbouring triangles. Open the eligible contour with a short
+// ellipse aligned to the span, then intersect with the original: this
+// trims isolated teeth without extending the shell into a rejected area.
+// Do this before reaching the sliced outline and assigning planar material.
+void trim_swept_steps(ExPolygons &tiles, double axis, double pitch)
+{
+    constexpr double stretch = 10.; // one grid pitch across, ten along the span
+    for (ExPolygon &tile : tiles) {
+        ExPolygon local(tile.contour);
+        local.rotate(-axis);
+        local.scale(1. / stretch, 1.);
+        ExPolygons opened = opening_ex(ExPolygons{std::move(local)}, float(scale_(pitch)), jtRound, scale_(.02 * pitch));
+        if (opened.size() != 1) continue;
+        opened.front().scale(stretch, 1.);
+        opened.front().rotate(axis);
+        ExPolygons kept = intersection_ex(ExPolygons{tile}, opened);
+        // Do not split the skin, change its holes or spend substantial
+        // coverage rounding the ends of an already smooth patch.
+        if (kept.size() == 1 && kept.front().holes.size() == tile.holes.size() &&
+            kept.front().area() >= .92 * tile.area() && kept.front().contour.length() < .98 * tile.contour.length())
+            tile = std::move(kept.front());
+    }
+}
+
+// Fit a pair of slowly varying rails to a long crest. Both ends of each
+// interval are constrained by its inward-most edge, then the final polygon
+// is clipped to the original. End caps and genuine cutouts stay protected.
+void trim_crown_border(ExPolygon &tile, double span, double pitch)
+{
+    if (!tile.holes.empty()) return;
+    ExPolygon local(tile);
+    local.rotate(-span);
+    const BoundingBox box = get_extents(local);
+    const auto size = box.size();
+    if (size.x() < 4. * size.y() || size.y() < scale_(6. * pitch)) return;
+    const int count = std::clamp(int(std::ceil(double(size.x()) / size.y())), 4, 96);
+    const double dx = double(size.x()) / count;
+    std::vector<coord_t> lo(count + 1, box.min.y()), hi(count + 1, box.max.y());
+    const coord_t middle = box.center().y();
+    for (const Point &pt : local.contour.points) {
+        const double x = pt.x() - box.min.x();
+        if (std::min(x, size.x() - x) < scale_(2. * pitch)) continue;
+        const int i = std::min(count - 1, int(x / dx));
+        for (int k : {i, i + 1}) {
+            if (pt.y() <= middle)
+                lo[k] = std::max(lo[k], pt.y());
+            else
+                hi[k] = std::min(hi[k], pt.y());
+        }
+    }
+    const auto relax = [count](std::vector<coord_t> &rail, bool lower) {
+        for (int pass = 0; pass < 3; ++pass) {
+            const auto previous = rail;
+            for (int i = 1; i < count; ++i) {
+                const auto avg = coord_t(.5 * previous[i - 1] + .5 * previous[i + 1]);
+                rail[i] = lower ? std::max(rail[i], avg) : std::min(rail[i], avg);
+            }
+        }
+    };
+    relax(lo, true);
+    relax(hi, false);
+    Polygon strip;
+    strip.points.reserve(2 * (count + 1));
+    for (int i = 0; i <= count; ++i) {
+        if (lo[i] >= hi[i]) return;
+        strip.points.emplace_back(box.min.x() + coord_t(std::round(i * dx)), lo[i]);
+    }
+    for (int i = count; i >= 0; --i)
+        strip.points.emplace_back(strip.points[i].x(), hi[i]);
+    strip.rotate(span);
+    ExPolygons kept = intersection_ex(ExPolygons{tile}, ExPolygons{ExPolygon(strip)});
+    if (kept.size() == 1 && kept.front().holes.empty() && kept.front().area() >= .90 * tile.area() &&
+        kept.front().contour.length() < tile.contour.length())
+        tile = std::move(kept.front());
+}
+
+struct CrownRails
+{
+    ExPolygons chord; // inner rails replaced by chordwise fill
+    ExPolygons flank; // extra rail on the steep side of an asymmetric crest
+};
+
+// The seam between the curved skin and the planar roof is not a physical
+// wall. Keep the full wall count at the ends and anywhere the footprint
+// reaches the actual sliced boundary. Adjust only the interior span.
+CrownRails crown_rails(const Patch &p, float fill_inset, coord_t spacing, coord_t wall)
+{
+    if (!p.axis || !p.axis->crown || p.footprint.size() != 1 || !p.footprint.front().holes.empty())
+        return {};
+    const double span = p.axis->span;
+    BoundingBox window = get_extents_rotated(p.footprint.front().contour, -span);
+    const coord_t middle = window.center().x(), length = window.size().x();
+    for (const ExPolygon &rim : diff_ex(p.footprint, offset_ex(p.real, -float(wall)))) {
+        const BoundingBox edge = get_extents_rotated(rim.contour, -span);
+        if (edge.max.x() < middle)
+            window.min.x() = std::max(window.min.x(), edge.max.x());
+        else if (edge.min.x() > middle)
+            window.max.x() = std::min(window.max.x(), edge.min.x());
+        else
+            return {};
+    }
+    const coord_t guard = coord_t(fill_inset + spacing);
+    window.min.x() += guard;
+    window.max.x() -= guard;
+    if (window.max.x() - window.min.x() < .5 * length) return {};
+    window.min.y() -= wall;
+    window.max.y() += wall;
+    Polygon mask = window.polygon();
+    mask.rotate(span);
+    if (p.axis->shallow)
+        return {{ExPolygon(std::move(mask))}, {}};
+
+    // Crossing a steep flank takes many short height bands. If one side
+    // dominates, shift one rail from the gentle side to the steeper side,
+    // keeping the chord width while bringing the fill nearer the crest.
+    BoundingBox lo = get_extents_rotated(mask, -span), hi = lo;
+    if (std::abs(p.axis->bias) < .12 || lo.size().y() < 4. * fill_inset)
+        return {};
+    lo.max.y() = hi.min.y() = lo.center().y();
+    Polygon left = lo.polygon(), right = hi.polygon();
+    left.rotate(span);
+    right.rotate(span);
+    if (p.axis->bias > 0.) std::swap(left, right);
+    return {{ExPolygon(std::move(left))}, {ExPolygon(std::move(right))}};
+}
+
+// A clearance cut can leave a row of narrow teeth. Each curved wall and
+// the neighbouring native walls would repeat all of them. Measure these
+// notches at the width of the wall band; a closing is only a reference,
+// never a source of extra printable area. Keep an inward-rounded core if
+// there is room for the walls and fill. Otherwise retain the planar roof.
+bool trim_finishing_notches(ExPolygons &tiles, float outer_inset, float inset)
+{
+    const double tolerance = .02 * inset;
+    bool changed = false;
+    for (ExPolygon &tile : tiles) {
+        if (tile.contour.points.size() < 6)
+            continue;
+        // A thin neck can be connected in the cell mask and even after
+        // adding gap fill, but still break the outer wall into tiny loops.
+        // Measure the actual wall centreline before deciding on a trim.
+        if (offset_ex(tile, -outer_inset).size() <= 1) {
+            if (!tile.holes.empty()) continue;
+            const ExPolygons closed = closing_ex(ExPolygons{tile}, inset, jtRound, tolerance);
+            if (closed.size() != 1 || tile.contour.length() <= 1.10 * closed.front().contour.length())
+                continue;
+        }
+        // The inset still has scallops between successive notches. Flatten
+        // those before growing the walls back. Reserve the simplification
+        // tolerance so clipping does not stamp the same teeth back in.
+        changed = true;
+        const float margin = .3f * inset;
+        const ExPolygons interior = offset_ex(ExPolygons{tile}, -inset, jtRound, tolerance);
+        const ExPolygons opened = offset_ex(expolygons_simplify(interior, margin), inset - margin, jtRound, tolerance);
+        ExPolygons core = intersection_ex(ExPolygons{tile}, opened);
+        if (core.size() != 1 || !core.front().holes.empty() || core.front().area() < .6 * tile.area() ||
+            offset_ex(core, -outer_inset).size() != 1)
+            tile.clear();
+        else
+            tile = std::move(core.front());
+    }
+    if (changed)
+        tiles.erase(std::remove_if(tiles.begin(), tiles.end(), [](const ExPolygon &e) { return e.empty(); }), tiles.end());
+    return changed;
+}
 
 // Top envelope from above, in mesh coordinates, bounded by a segment's ceilings.
 struct Surface3
@@ -220,30 +522,87 @@ double slope_deg(const Vec3d &n, const Vec3d &up = Vec3d::UnitZ())
     return std::acos(std::clamp(n.dot(up) / len, -1., 1.)) * 180. / M_PI;
 }
 
-ExPolygons cells_to_expolygons(const Grid &grid, const std::function<bool(const Cell &)> &pred)
+template<class Predicate>
+ExPolygons cells_to_expolygons(const Grid &grid, const Predicate &pred, const std::vector<int> *columns = nullptr)
 {
     // Row runs as rectangles, then one union. Rectangles are grown by a micron so neighbours merge.
     // A column is in when any of its nodes is.
     Polygons rects;
     const coord_t half = coord_t(scale_(grid.g * 0.5)) + 1000;
-    auto col_in = [&](int i, int j) {
-        for (int u = grid.first(i, j); u < grid.last(i, j); ++ u)
-            if (pred(grid.cells[u])) return true;
-        return false;
+    int start = -1, last = -1;
+    auto flush = [&] {
+        if (start < 0) return;
+        const int row = start / grid.nx;
+        const coord_t xa = coord_t(scale_(grid.cx(start % grid.nx))) - half, xb = coord_t(scale_(grid.cx(last % grid.nx))) + half;
+        const coord_t ya = coord_t(scale_(grid.cy(row))) - half, yb = coord_t(scale_(grid.cy(row))) + half;
+        rects.emplace_back(Points{Point(xa, ya), Point(xb, ya), Point(xb, yb), Point(xa, yb)});
     };
-    for (int j = 0; j < grid.ny; ++ j) {
-        int i = 0;
-        while (i < grid.nx) {
-            if (! col_in(i, j)) { ++ i; continue; }
-            int k = i;
-            while (k + 1 < grid.nx && col_in(k + 1, j)) ++ k;
-            const coord_t xa = coord_t(scale_(grid.cx(i))) - half, xb = coord_t(scale_(grid.cx(k))) + half;
-            const coord_t ya = coord_t(scale_(grid.cy(j))) - half, yb = coord_t(scale_(grid.cy(j))) + half;
-            rects.emplace_back(Points{ Point(xa, ya), Point(xb, ya), Point(xb, yb), Point(xa, yb) });
-            i = k + 1;
+    auto visit = [&](int col) {
+        for (int u = grid.head[col]; u < grid.head[col] + grid.cnt[col]; ++u) {
+            if (!pred(grid.cells[u])) continue;
+            if (start < 0 || col != last + 1 || col % grid.nx == 0) {
+                flush();
+                start = col;
+            }
+            last = col;
+            break;
+        }
+    };
+    if (columns)
+        for (int col : *columns) visit(col);
+    else
+        for (int col = 0; col < grid.ncols(); ++col) visit(col);
+    flush();
+    return union_ex(rects);
+}
+
+// Trace the boundary halfway between accepted and rejected cell centres. At
+// 45 degrees the corners of a run of grid steps are 0.71 pitches apart in
+// the normal direction: simplifying the rectangle union alone kept every
+// step and copied it into all walls and the neighbouring planar slices.
+// A one-cell edge is a step only when the edges either side continue in
+// the same direction. Keep real corners, narrow fingers and turns intact.
+void trace_patch_steps(Polygon &polygon, coord_t pitch)
+{
+    const Points &pts = polygon.points;
+    const size_t n = pts.size();
+    if (n < 6)
+        return;
+    const coord_t half = pitch / 2;
+    const auto one_cell = [&](const Point &a, const Point &b) {
+        // Row rectangles overlap by two microns.
+        return std::max(std::abs(b.x() - a.x()), std::abs(b.y() - a.y())) < pitch + half;
+    };
+    const auto continues = [&](size_t i) {
+        const Point &a = pts[i], &b = pts[(i + 1) % n];
+        const Point &prev = pts[(i + n - 1) % n], &next = pts[(i + 2) % n];
+        return (a - prev).cast<double>().dot((next - b).cast<double>()) > 0.;
+    };
+    const auto is_step = [&](size_t i) { return one_cell(pts[i], pts[(i + 1) % n]) && continues(i); };
+    Points trace;
+    trace.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const Point &a = pts[i], &b = pts[(i + 1) % n];
+        const bool prev_step = is_step((i + n - 1) % n), next_step = is_step((i + 1) % n);
+        if (continues(i) && (one_cell(a, b) || (prev_step && next_step))) {
+            // Also centre a longer tread between two steps in the same
+            // direction, e.g. one rise per two cells on a 1:2 incline.
+            trace.emplace_back(a + (b - a) / 2);
+        } else if (one_cell(a, b)) {
+            trace.push_back(a);
+        } else {
+            // A run longer than one cell needs only the first and last
+            // crossing. Do not bevel either end unless it adjoins a step.
+            const Point d(std::clamp(b.x() - a.x(), -half, half), std::clamp(b.y() - a.y(), -half, half));
+            if (prev_step)
+                trace.emplace_back(a + d);
+            else
+                trace.push_back(a);
+            if (next_step)
+                trace.emplace_back(b - d);
         }
     }
-    return union_ex(rects);
+    polygon.points = std::move(trace);
 }
 
 // Grows `tiles` out to the outline where it is within `reach` of it, so the cell raster does not
@@ -344,22 +703,34 @@ struct CurvedDomain
     ExPolygons footprint;
     double min_z, max_z;
     size_t layer;
+    int first_allowed = std::numeric_limits<int>::max();
 };
 
 struct NpCached
 {
-    double grid_pitch = 0.;
+    double exclusion_padding = 0.;
+    double service_floor = 0.;
+    double service_handoff_z = 0.;
+    unsigned service_tool = 0;
+    std::vector<double> service_hosts;
     int curved_layers = 0;
+    // Number of nested courses, including the skin. Only the skin
+    // extends over the entire footprint used for solid layer counting.
+    int graded_courses = 0;
+    bool taper_rejected_courses = false;
     struct Shell { size_t layer; size_t region; std::unique_ptr<ExtrusionEntityCollection> shell; };
     std::vector<Shell>   shells;
     std::vector<CurvedDomain> domains;
     // Path allocations remain stable when their owning collections merge or
     // move. Ownership must not be inferred from a clipped endpoint's XY.
-    std::unordered_map<const ExtrusionPath *, size_t> path_domains;
+    struct Origin { size_t domain; int course; };
+    std::unordered_map<const ExtrusionPath *, Origin> path_domains;
     std::vector<const Layer *> layers;
     std::vector<ExPolygons>    cut; // per layer: what the slice-level clip took away (the shells' band)
-    std::vector<std::map<size_t, Polygons>> transition_corridors;
+    std::vector<std::map<size_t, ExPolygons>> transition_corridors;
+    std::vector<ExPolygons> transition_sections;
     ExPolygons                 cover; // what the top curved layers cover (their beads, closed)
+    float                      fill_inset = 0.f; // scaled wall band for single-region coverage comparisons
     std::vector<ExPolygons>    held_under; // per layer: where it stands on a held island printed with a shell (not the clipped layer below)
     std::vector<ExPolygons>    held_above; // per layer: held islands on the layer above (printed later), so not a real top here
     std::shared_ptr<const NonplanarZaaLimits> zaa; // Z contouring limits beside the shells
@@ -421,7 +792,7 @@ std::shared_ptr<const NonplanarZaaLimits> np_build_zaa(const PrintObject &object
         if (sh.layer >= object.layers().size()) continue;
         const double nozzle = nozzle_diameter_for_filament(pc,
             object.layers()[sh.layer]->regions()[sh.region]->region().config().top_surface_filament_id.value,
-            object.print()->is_BBL_printer());
+            object.print()->filament_map_assigns_tools());
         const double pz = object.layers()[sh.layer]->print_z;
         std::function<void(const ExtrusionEntity *)> visit = [&](const ExtrusionEntity *e) {
             if (const auto *cc = dynamic_cast<const ExtrusionEntityCollection *>(e)) { for (const ExtrusionEntity *x : cc->entities) visit(x); return; }
@@ -562,13 +933,121 @@ bool nonplanar_top_requested(const PrintObject &object)
     return false;
 }
 
-double nonplanar_effective_max_angle(const PrintRegionConfig &region, const ConfigBase &printer)
+static double support_tool_floor(const Print &print, const PrintObject *projected, double projected_return)
 {
-    // Eligibility is not a clearance certificate: the full geometry is checked
-    // on the generated XYZ paths before their planar material is replaced.
-    const auto gantry = load_nonplanar_gantry_geometry(printer);
-    if (gantry.empty() || !gantry.validation_error().empty() || gantry.slices.front().height > EPSILON)
+    const PrintConfig &pc = print.config();
+    const auto objects = print.objects();
+    if (pc.print_sequence != PrintSequence::ByLayer || pc.belt_printer.value ||
+        nonplanar_bounded_service_requested(pc) ||
+        std::none_of(objects.begin(), objects.end(),
+            [](const PrintObject *object) { return nonplanar_top_requested(*object); }))
         return 0.;
+
+    // These literal commands have firmware-owned paths even when their
+    // parameters are templated. Never treat their endpoints as swept moves.
+    // Other or dynamically constructed commands still get the final writer
+    // check on the expanded script.
+    const auto contains_opaque_change = [](std::string_view script) {
+        while (!script.empty()) {
+            const size_t next = script.find('\n');
+            const auto line = script.substr(0, next);
+            script.remove_prefix(next == script.npos ? script.size() : next + 1);
+            const size_t start = line.find_first_not_of(" \t\r");
+            if (start == line.npos) continue;
+            const auto text = line.substr(start);
+            const auto cmd = text.substr(0, text.find_first_of(" \t\r;"));
+            if (cmd == "G27" || cmd == "G28" || cmd == "M600" ||
+                (cmd.size() > 1 && cmd.front() == 'T' &&
+                 ((cmd[1] >= '0' && cmd[1] <= '9') || cmd[1] == '{' || cmd[1] == '[')))
+                return true;
+        }
+        return false;
+    };
+    if (!pc.change_filament_gcode.value.empty() &&
+        !contains_opaque_change(pc.change_filament_gcode.value) &&
+        std::none_of(pc.filament_start_gcode.values.begin(), pc.filament_start_gcode.values.end(), contains_opaque_change) &&
+        std::none_of(pc.filament_end_gcode.values.begin(), pc.filament_end_gcode.values.end(), contains_opaque_change))
+        return 0.;
+    std::vector<unsigned int> tools;
+    if (!projected) {
+        tools = print.object_extruders();
+    } else if (projected->num_printing_regions() != 0) {
+        // The full pass in Print::apply has already proven that there is
+        // only one body tool. Read its immutable region assignment, not
+        // lazy volume-paint caches, while sibling objects may be slicing.
+        PrintRegion::collect_object_printing_extruders(pc, projected->printing_region(0).config(), false, tools);
+    }
+    if (tools.empty() || (!projected && tools.size() != 1))
+        return 0.; // Material-painted bodies need their own deposition schedule.
+    const int body = int(tools.front()) + 1;
+    double floor = projected_return;
+    for (const PrintObject *object : objects) {
+        const PrintObjectConfig &config = object->config();
+        const bool other_base = config.support_filament.value > 0 && config.support_filament.value != body;
+        const bool other_tip = config.support_interface_filament.value > 0 && config.support_interface_filament.value != body;
+        const bool manual_interface = config.enable_support.value && config.support_type.value != stFinAuto && other_tip && config.support_interface_top_layers.value != 0;
+        const bool other_fin = config.support_fin_filament.value > 0 ? config.support_fin_filament.value != body : other_base;
+        const bool fin_paint = object != projected && other_fin && has_painted_support_fins(*object->model_object());
+        const bool auto_fins = object != projected && other_fin && !fin_paint && PrintObject::has_auto_fins(config);
+        if (!manual_interface && !fin_paint && !auto_fins) continue;
+        // For a fixed model/base tool and a manual top interface, support
+        // can only change to the interface tool under an enforcer. Other
+        // cases cannot use this bound; the writer is still authoritative.
+        if (object->cut_segment()) return 0.;
+        if (manual_interface && (is_auto(config.support_type.value) || config.raft_layers.value != 0 ||
+            config.enforce_support_layers.value != 0 || config.support_interface_bottom_layers.value != 0 ||
+            config.support_filament.value != body))
+            return 0.;
+        const auto &params = object->slicing_parameters();
+        double top = -1.;
+        for (const ModelVolume *volume : object->model_object()->volumes) {
+            const bool enforcer = manual_interface && volume->is_support_enforcer();
+            const auto &paint = volume->supported_facets;
+            const auto &states = paint.get_data().used_states;
+            const auto painted = [&](EnforcerBlockerType state) {
+                return size_t(state) < states.size() && states[size_t(state)];
+            };
+            const bool ordinary = manual_interface && volume->is_model_part() &&
+                (painted(EnforcerBlockerType::ENFORCER) || painted(EnforcerBlockerType::NORMAL_SUPPORT) ||
+                 painted(EnforcerBlockerType::TREE_SUPPORT));
+            const bool fins = volume->is_model_part() && (auto_fins || (fin_paint && painted(EnforcerBlockerType::FIN_SUPPORT)));
+            if (!enforcer && !ordinary && !fins) continue;
+            const Transform3d placement = object->trafo_sliced() * volume->get_matrix();
+            const auto &mesh = volume->mesh().its;
+            auto consider = [&](const Vec3f &v) {
+                top = std::max(top, placement.linear().row(2).dot(v.cast<double>()) + placement.translation().z());
+            };
+            if (enforcer || (fins && auto_fins)) {
+                for (const Vec3f &v : mesh.vertices) consider(v);
+            } else {
+                // A stroke may occupy a tiny part of a tall triangle. Bound
+                // only selected subfacets; blockers never request a tool.
+                for (const auto state : { EnforcerBlockerType::ENFORCER, EnforcerBlockerType::NORMAL_SUPPORT,
+                                          EnforcerBlockerType::TREE_SUPPORT, EnforcerBlockerType::FIN_SUPPORT }) {
+                    if (!(state == EnforcerBlockerType::FIN_SUPPORT ? fins : ordinary) || !painted(state)) continue;
+                    const auto selection = paint.get_facets(*volume, state);
+                    for (const Vec3f &v : selection.vertices) consider(v);
+                }
+            }
+        }
+        if (top >= 0.) {
+            // Include the first native course after the interface, which
+            // may switch back to the model tool. Round up for adaptive layers.
+            floor = std::max(floor, params.object_print_z_min +
+                top * std::max(1., params.object_shrinkage_compensation_z) +
+                std::max(config.layer_height.value, params.max_layer_height));
+        }
+    }
+    return floor;
+}
+
+double nonplanar_manual_support_tool_floor(const Print &print)
+{
+    return support_tool_floor(print, nullptr, 0.);
+}
+
+static double configured_curved_angle(const PrintRegionConfig &region, const ConfigBase &printer)
+{
     // This is a candidate limit, not a collision certificate. An infinite
     // plane touching every toolhead band rejects finite convex patches and
     // counts allowed nozzle-tip deposition contact as a collision. The raster
@@ -580,6 +1059,16 @@ double nonplanar_effective_max_angle(const PrintRegionConfig &region, const Conf
     if (const auto *option = printer.option<ConfigOptionFloat>("nonplanar_virtual_max_angle"); option && option->value > 0.)
         limit = std::min(limit, option->value);
     return limit;
+}
+
+double nonplanar_effective_max_angle(const PrintRegionConfig &region, const ConfigBase &printer)
+{
+    // Eligibility is not a clearance certificate: the full geometry is checked
+    // on the generated XYZ paths before their planar material is replaced.
+    const auto gantry = load_nonplanar_gantry_geometry(printer);
+    if (gantry.empty() || !gantry.validation_error().empty() || gantry.slices.front().height > EPSILON)
+        return 0.;
+    return configured_curved_angle(region, printer);
 }
 
 // UNLAYERED_MOD -- how far the slice frame is tilted from the world (degrees): a tilted cut-plane chunk or layer rotation.
@@ -599,7 +1088,9 @@ static double np_frame_tilt_deg(const PrintObject &object)
 // `its` is the same mesh as `mesh` (slice frame), for slicing it at the shell's floor.
 static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &mesh, const indexed_triangle_set &its,
                                   const std::vector<Layer::ContourZCeiling> &ceilings, NpCached &out, std::string &skip,
-                                  const std::vector<CurvedDomain> &rejected, int layer_count_override)
+                                  const std::vector<CurvedDomain> &rejected, int layer_count_override,
+                                  Grid &sampled_grid, const CurvedTopProgress &progress, bool limit_tip_rise,
+                                  const SequentialGantryGeometry &gantry, bool graded)
 {
     const auto check_cancel = [&object] {
         if (object.print()->canceled()) throw CanceledException();
@@ -608,6 +1099,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     NonplanarTopStats stats;
     const auto t_begin = std::chrono::steady_clock::now();
     const LayerPtrs &layers = object.layers();
+    const double support_tool_floor = out.service_floor;
     if (layers.size() < 2 || ! nonplanar_top_requested(object) || object.print()->config().spiral_mode.value)
         return stats;
 
@@ -638,47 +1130,45 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             P.lean = xy.norm() > 1e-12 ? Vec2d(xy / xy.norm()) : Vec2d::Zero();
         }
     }
-    P.max_angle  = nonplanar_effective_max_angle(rc, pc);
+    P.max_angle  = std::numeric_limits<double>::infinity(); // tightest enabled region wins
     P.max_height = rc.nonplanar_max_height.value;
     P.hold_back  = rc.nonplanar_hold_back.value;
     // Nominal contact-width estimate for the height-field prefilter. Final
     // clearance uses the actual configured nozzle/gantry geometry, not this estimate.
-    P.tip_r = 1.25 * nozzle_diameter_for_filament(pc, rc.top_surface_filament_id.value, object.print()->is_BBL_printer());
+    double nozzle = 0.;
+    out.taper_rejected_courses = P.tilt <= EPSILON;
     for (size_t r = 0; r < object.num_printing_regions(); ++r) {
         const auto &region = object.printing_region(r).config();
         if (!region.nonplanar_layers.value) continue;
+        out.taper_rejected_courses &= region.nonplanar_max_angle.value == 0.;
         // The height field and band schedule are shared. Different material
         // regions may use their own flow/pattern, but must agree on band depth.
-        const int region_count = layer_count_override > 0 && region.nonplanar_layer_count.value == 0 ?
+        const int region_count = layer_count_override > 0 &&
+            (region.nonplanar_layer_count.value == 0 || object.num_printing_regions() == 1) ?
             layer_count_override : nonplanar_layer_count(region, P.h);
         if (region_count != P.n ||
             planar_top_layer_count(region, P.h) != planar_top_layer_count(rc, P.h)) {
             skip = "curved material regions require matching top-shell and curved-layer depths";
             return stats;
         }
-        P.max_angle = std::min(P.max_angle, nonplanar_effective_max_angle(region, pc));
+        P.max_angle = std::min(P.max_angle, configured_curved_angle(region, pc));
         P.max_height = std::min(P.max_height, region.nonplanar_max_height.value);
-        P.tip_r = std::max(P.tip_r, 1.25 * nozzle_diameter_for_filament(pc,
-            region.top_surface_filament_id.value, object.print()->is_BBL_printer()));
+        nozzle = std::max(nozzle, double(nozzle_diameter_for_filament(pc, region.top_surface_filament_id.value,
+                                                                    object.print()->filament_map_assigns_tools())));
     }
-    const SequentialGantryGeometry gantry = load_nonplanar_gantry_geometry(pc);
-    {
-        double tangent = 1.;
-        if (!gantry.empty()) {
-            P.env_reach = gantry.maximum_xy_reach();
-            P.tip_r = 0.;
-            for (const auto &slice : gantry.slices) {
-                if (slice.height <= EPSILON) {
-                    for (const Polygon &polygon : slice.polygons)
-                        for (const Point &point : polygon.points)
-                            P.tip_r = std::max(P.tip_r, unscale<double>(point.cast<double>().norm()));
-                    continue;
-                }
-            }
-            tangent = nonplanar_clearance_cone_tangent(gantry, P.tip_r);
-        }
-        P.env_tan = tangent;
-        P.env_deg = std::atan(tangent) * 180. / M_PI;
+    // Each retry uses the same validated mesh as the final candidate sweep.
+    const NonplanarSelfClearance self_check(gantry);
+    P.env_reach = gantry.maximum_xy_reach();
+    P.tip_r = gantry.maximum_xy_reach(EPSILON);
+    P.env_tan = nonplanar_clearance_cone_tangent(gantry, P.tip_r);
+    P.env_deg = std::atan(P.env_tan) * 180. / M_PI;
+    // Limit the rise across the flat tip to the foundation rounding.
+    // For a conventional stack reserve another half-bead for a parallel
+    // neighbour. The graded candidate has no parallel layer on the
+    // flanks. Both are subject to the same full swept collision checks.
+    if (limit_tip_rise && P.tip_r > EPSILON) {
+        const double radius = P.tip_r + (graded ? 0. : .5 * nozzle);
+        P.max_angle = std::min(P.max_angle, std::atan(0.5 * P.h / radius) * 180. / M_PI);
     }
     if (P.max_angle - P.tilt < kFlatSlopeDeg) {
         skip = "the toolhead model and configured angle leave no printable curved slope";
@@ -692,6 +1182,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     const double zmin = object.slicing_parameters().object_print_z_min;
     std::vector<double> print_zs;
     for (const Layer *l : layers) print_zs.push_back(l->print_z);
+    const int first_safe_host = int(std::upper_bound(print_zs.begin(), print_zs.end(), support_tool_floor) - print_zs.begin());
 
     // ---- height field: every top surface of every column. The topmost one is cast exactly as in 0.1.8 (cut-plane
     // ceilings included); the ones under it (a deck under a roof, a slope under a shelf) come from all the hits of
@@ -705,7 +1196,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     const double area = unscale<double>(obb.size().x()) * unscale<double>(obb.size().y());
     Grid G;
     G.g  = std::max(0.25, std::sqrt(area / 4e6));
-    out.grid_pitch = G.g;
+    // On the shallow-slope retry, cover the cell to its farthest corner
+    // instead of retreating a full cell diagonal. Recheck every new edge.
+    out.exclusion_padding = (limit_tip_rise ? 0.5 : 1.) * std::sqrt(2.) * G.g;
     G.x0 = unscale<double>(obb.min.x()) + 0.5 * G.g;
     G.y0 = unscale<double>(obb.min.y()) + 0.5 * G.g;
     G.nx = std::max(1, int(std::ceil(unscale<double>(obb.size().x()) / G.g)));
@@ -716,7 +1209,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     const Surface3 surf{ mesh, ceilings, mesh_top + 1., mesh.ground_level(), zmin };
     constexpr int kMaxLevels = 4;
 
-    {
+    if (sampled_grid.nx == 0) {
         std::vector<std::vector<Cell>> colnodes(size_t(G.ncols()));
         tbb::parallel_for(tbb::blocked_range<int>(0, G.ny), [&](const tbb::blocked_range<int> &range) {
             check_cancel();
@@ -812,18 +1305,54 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             G.cells.insert(G.cells.end(), colnodes[c].begin(), colnodes[c].end());
         }
         for (Cell &c : G.cells) c.kmax = P.n;
-        for (Cell &c : G.cells) {
-            if (!c.ok) continue;
-            const Point xy = Point::new_scale(G.cx(G.ci(c)), G.cy(G.cj(c)));
-            for (const CurvedDomain &domain : rejected)
-                if (c.s >= domain.min_z && c.s <= domain.max_z &&
-                    std::any_of(domain.footprint.begin(), domain.footprint.end(),
-                        [&](const ExPolygon &polygon) { return polygon.contains(xy); })) {
-                    c.ok = false;
-                    c.why = 6;
-                    break;
+        // Retries start from restored slices with the same mesh and thickness.
+        // Cache the samples before exclusions and mutable clearance state.
+        constexpr size_t max_sample_cache_bytes = 64 * 1024 * 1024;
+        if (G.cells.size() * sizeof(Cell) + (G.head.size() + G.cnt.size()) * sizeof(int) <= max_sample_cache_bytes)
+            sampled_grid = G;
+    } else {
+        G = sampled_grid;
+    }
+    if (!rejected.empty()) {
+        // A failed course can create a jagged exclusion with thousands of
+        // vertices. Restrict each query to the covered rows/columns. On long
+        // rows remove only vertices with both adjacent edges strictly above
+        // or below the row; exact point/border and hole predicates stay intact.
+        std::vector<coord_t> grid_x(G.nx), grid_y(G.ny);
+        for (int i = 0; i < G.nx; ++i) grid_x[i] = Point::new_scale(G.cx(i), 0.).x();
+        for (int j = 0; j < G.ny; ++j) grid_y[j] = Point::new_scale(0., G.cy(j)).y();
+        for (const CurvedDomain &domain : rejected)
+            for (const ExPolygon &polygon : domain.footprint) {
+                const BoundingBox bounds = get_extents(polygon.contour);
+                const int left = int(std::lower_bound(grid_x.begin(), grid_x.end(), bounds.min.x()) - grid_x.begin());
+                const int right = int(std::upper_bound(grid_x.begin(), grid_x.end(), bounds.max.x()) - grid_x.begin());
+                const int bottom = int(std::lower_bound(grid_y.begin(), grid_y.end(), bounds.min.y()) - grid_y.begin());
+                const int top = int(std::upper_bound(grid_y.begin(), grid_y.end(), bounds.max.y()) - grid_y.begin());
+                ExPolygon reduced;
+                for (int j = bottom; j < top; ++j) {
+                    check_cancel();
+                    const ExPolygon *mask = &polygon;
+                    if (right - left >= 16 && (polygon.contour.points.size() >= 128 || !polygon.holes.empty())) {
+                        const BoundingBox row(Point(bounds.min.x(), grid_y[j] - 1), Point(bounds.max.x(), grid_y[j] + 1));
+                        ClipperUtils::clip_clipper_polygon_with_subject_bbox(polygon.contour, row, reduced.contour);
+                        reduced.holes = ClipperUtils::clip_clipper_polygons_with_subject_bbox(polygon.holes, row);
+                        mask = &reduced;
+                    }
+                    for (int i = left; i < right; ++i)
+                        for (int u = G.first(i, j); u < G.last(i, j); ++u) {
+                            Cell &cell = G.cells[u];
+                            if (cell.ok && cell.s >= domain.min_z && cell.s <= domain.max_z &&
+                                mask->contains(Point(grid_x[i], grid_y[j]))) {
+                                if (domain.first_allowed < P.n)
+                                    cell.first_allowed = std::max(cell.first_allowed, domain.first_allowed);
+                                else {
+                                    cell.ok = false;
+                                    cell.why = 6;
+                                }
+                            }
+                        }
                 }
-        }
+            }
     }
     const size_t NN = G.cells.size();
     const auto   t_grid = std::chrono::steady_clock::now();
@@ -903,7 +1432,16 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     const char *dropped_why   = nullptr;
     int         next_band     = 1;
     // A band's deepest point stays within max height of the band's host: host_ref <= smax + h.
-    const double band_h = P.max_height - P.T - P.h;
+    std::optional<NonplanarClearanceProfile> profile;
+    if (P.tilt == 0. && !limit_tip_rise) profile.emplace(gantry, P.tip_r, G.g, std::max(G.nx, G.ny));
+    double band_h = P.max_height - P.T - P.h;
+    // A broad shoulder need not descend over the whole roof at once. Finish
+    // shorter bands while the neighbouring native layers are still low.
+    // Reserve the shell thickness and host rounding below that shoulder.
+    const double shoulder = profile ? profile->at(P.max_height).upper_height : 0.;
+    const double low_band = shoulder - P.T - 0.5 * P.h;
+    const bool split_early = low_band > kMinimumBandRiseLayers * P.h && low_band < band_h;
+    if (split_early) band_h = low_band;
     // Head clearance, per curved layer. When curved layer k prints over cell p the nozzle tip is
     // at S_p - (n-1-k) h, and everything printed before must stay under the head: the tip face
     // (radius tip_r) and, beyond it, the envelope rising at env_tan. Already printed are planar
@@ -926,27 +1464,39 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     // prints. A handed-over layer that collides goes back to the earlier top (kmax rises), so this settles too.
     std::vector<int> cov_of(NN, -1);
     double clr_ms = 0.; size_t clr_calls = 0, clr_passes = 0;
-    // These depend only on the immutable sampled slopes and head geometry,
-    // not on host ownership, held islands or the evolving clearance passes.
+    // The tip face depends only on the sampled slopes. The rest of the head
+    // depends on the actual descent below each host's highest deposition.
     std::vector<double> tip_slope_drop;
     tip_slope_drop.reserve(NN);
     for (const Cell &cell : G.cells)
         tip_slope_drop.push_back(P.tip_r * std::tan(std::min(double(cell.slope), P.max_angle) * M_PI / 180.));
-    const double tan_eff = P.env_tan / 1.0824;
-    const float step1 = float(tan_eff * G.g), step2 = float(tan_eff * G.g * std::sqrt(2.));
-    std::array<float, 9> direction_steps{};
-    for (int db = -1; db <= 1; ++db)
-        for (int da = -1; da <= 1; ++da)
-            if (da != 0 || db != 0)
-                direction_steps[size_t((db + 1) * 3 + da + 1)] = P.tilt > 0. ?
-                    float(P.tan_dir(P.env_deg, da, db) / 1.0824 * G.g * std::hypot(double(da), double(db))) :
-                    (da != 0 && db != 0 ? step2 : step1);
-    const auto step_to = [&direction_steps](int da, int db) {
-        return direction_steps[size_t((db + 1) * 3 + da + 1)];
-    };
+    // On the automatic shallow-slope retry, place the boundary beside an
+    // actual native terrace. The transition corridor can remove staircase
+    // overshoot, but not the last layer still inside the modeled section.
+    std::vector<float> native_terraces;
+    double terrace_allowance = std::min(0.04, P.h);
+    if (limit_tip_rise) {
+        for (const auto &band : gantry.slices)
+            if (band.height > EPSILON) terrace_allowance = std::min(terrace_allowance, double(band.height));
+        native_terraces.reserve(NN);
+        for (const Cell &cell : G.cells)
+            native_terraces.push_back(float(planar_top_below(print_zs, cell.s + EPSILON)));
+    }
     // pass[k][node]: curved layer k clears at that node (pass_cov: printed by the top it is handed over to). Kept between
     // calls: a warm call (after the shingle) starts from the settled state and only redoes the hosts near what changed.
     std::vector<std::vector<char>> pass, pass_cov;
+    const int flat_r = int(std::ceil(P.tip_r / G.g));
+    const NonplanarClearanceDisk clearance_disk(flat_r);
+    // Regardless of ownership, a native column cannot rise above its
+    // sampled surface plus the half-layer staircase allowance. The shell
+    // only lowers that bound. Index it once for very broad, low shoulders.
+    std::vector<float> column_top(G.nx, -1e30f), row_top(G.ny, -1e30f);
+    for (const Cell &cell : G.cells) {
+        if (!cell.hit) continue;
+        const float upper = float(double(cell.s) + 0.5 * P.h);
+        column_top[G.ci(cell)] = std::max(column_top[G.ci(cell)], upper);
+        row_top[G.cj(cell)] = std::max(row_top[G.cj(cell)], upper);
+    }
     auto clearance = [&](const std::vector<int> *warm_changed) {
         check_cancel();
         bool warm = warm_changed != nullptr;
@@ -955,17 +1505,24 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         const float   kNone    = -1e30f;
         const double  allow    = 0.5 * P.h + 0.05;
         const double  allow_top = P.h + 0.05;
-        const int     flat_r   = int(std::ceil(P.tip_r / G.g));
         const size_t  N        = size_t(G.ncols());
         const bool    any_cov  = std::any_of(cov_of.begin(), cov_of.end(), [](int v) { return v >= 0; });
         std::vector<double> hosts;
         for (const Patch &p : patches) hosts.push_back(p.host_ref);
         std::sort(hosts.begin(), hosts.end());
         hosts.erase(std::unique(hosts.begin(), hosts.end()), hosts.end());
-        std::vector<float> top(N, kNone), flat(N, kNone), dil(N, kNone), rel(N, kNone), flat_rel(N, kNone);
+        std::vector<float> top(N, kNone), dil(N, kNone), rel(N, kNone), flat_rel(N, kNone), upper;
+        std::vector<int> queue;
         // Per host: the nodes it checks and the columns that can reach them. Everything printed when a host prints stands
         // at most at H, and a column farther than the tip face plus (H - lowest tip) / cone slope cannot reach the head.
-        struct HostBox { int a0, a1, b0, b1; std::vector<int> nodes; };
+        struct HostBox {
+            int a0, a1, b0, b1;
+            std::vector<int> nodes;
+            std::array<float, 9> steps{};
+            NonplanarClearanceEnvelope head;
+            NonplanarGridRect target{}, source{};
+            double depth = 0.;
+        };
         std::vector<HostBox> boxes(hosts.size(), HostBox{ G.nx, -1, G.ny, -1, {} });
         {
             std::vector<double> tip_lo(hosts.size(), 1e30);
@@ -987,20 +1544,55 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             for (size_t hi = 0; hi < hosts.size(); ++ hi) {
                 HostBox &hb = boxes[hi];
                 if (hb.nodes.empty()) continue;
+                // Nothing in this raster stands above H. A rail higher than
+                // H - lowest tip cannot constrain this host's slope. Include
+                // the full deposition tolerance and use the unbounded cone
+                // for tilted frames. Final XYZ sweeps always use every slab.
+                hb.target = {hb.a0, hb.a1, hb.b0, hb.b1};
+                hb.depth = std::max(0., hosts[hi] - tip_lo[hi] + allow_top);
+                if (profile) hb.head = profile->at(hb.depth);
+                else if (P.tilt == 0.)
+                    hb.head.tangent = nonplanar_clearance_cone_tangent(gantry, P.tip_r, hb.depth);
+                const double tan_eff = (P.tilt > 0. ? P.env_tan : hb.head.tangent) / 1.0824;
+                for (int db = -1; db <= 1; ++db)
+                    for (int da = -1; da <= 1; ++da)
+                        if (da != 0 || db != 0) {
+                            const double slope = P.tilt > 0. ? P.tan_dir(P.env_deg, da, db) / 1.0824 : tan_eff;
+                            hb.steps[size_t((db + 1) * 3 + da + 1)] =
+                                float(slope * G.g * std::hypot(double(da), double(db)));
+                        }
                 // A nearly flat physical envelope may see the complete grid.
                 // Bound in floating point before conversion; an unrestricted
                 // quotient may exceed int range or be infinite at zero slope.
                 const double reach_cells = tan_eff > 0. ? double(flat_r) + 2. +
-                    std::ceil(std::max(0., hosts[hi] - tip_lo[hi] + allow_top) / (tan_eff * G.g)) :
+                    std::ceil(hb.depth / (tan_eff * G.g)) :
                     std::numeric_limits<double>::infinity();
                 if (!std::isfinite(reach_cells) || reach_cells >= std::max(G.nx, G.ny)) {
                     hb.a0 = 0; hb.a1 = G.nx - 1;
                     hb.b0 = 0; hb.b1 = G.ny - 1;
-                    continue;
+                } else {
+                    const int reach = int(reach_cells);
+                    hb.a0 = std::max(0, hb.a0 - reach); hb.a1 = std::min(G.nx - 1, hb.a1 + reach);
+                    hb.b0 = std::max(0, hb.b0 - reach); hb.b1 = std::min(G.ny - 1, hb.b1 + reach);
                 }
-                const int reach = int(reach_cells);
-                hb.a0 = std::max(0, hb.a0 - reach); hb.a1 = std::min(G.nx - 1, hb.a1 + reach);
-                hb.b0 = std::max(0, hb.b0 - reach); hb.b1 = std::min(G.ny - 1, hb.b1 + reach);
+                // Trim empty margins, not holes: the chamfer still needs a
+                // connected rectangle between each obstacle and its target.
+                // Keep the whole target for the relative tip-face test.
+                if (P.tilt == 0.) {
+                    // row_top and column_top include half a layer, while
+                    // an actual terrace can be as high as the sample itself.
+                    const double margin = native_terraces.empty() ? allow : std::min(allow, 0.5 * P.h + terrace_allowance);
+                    const double lowest = tip_lo[hi] + margin - EPSILON;
+                    while (hb.a0 < hb.target.x0 && column_top[hb.a0] < lowest) ++hb.a0;
+                    while (hb.a1 > hb.target.x1 && column_top[hb.a1] < lowest) --hb.a1;
+                    while (hb.b0 < hb.target.y0 && row_top[hb.b0] < lowest) ++hb.b0;
+                    while (hb.b1 > hb.target.y1 && row_top[hb.b1] < lowest) --hb.b1;
+                }
+                // Only the lower cone needs the expensive disk and chamfer.
+                // The upper stencil still participates in warm invalidation.
+                hb.source = {hb.a0, hb.a1, hb.b0, hb.b1};
+                if (hb.head.upper_height > 0.)
+                    hb.source.include(hb.target.sources(hb.head.offset, G.nx, G.ny));
             }
         }
         // Hosts to (re)do this sweep: all on a cold start; warm, those whose columns hold a node that changed.
@@ -1012,11 +1604,11 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         if (any_cov && pass_cov.size() != size_t(P.n)) pass_cov.assign(P.n, std::vector<char>(NN, 0));
         auto mark_dirty = [&](const std::vector<int> &changed) {
             for (size_t hi = 0; hi < hosts.size(); ++ hi) {
-                const HostBox &bx = boxes[hi];
+                const auto &source = boxes[hi].source;
                 dirty[hi] = 0;
                 for (int u : changed) {
                     const int a = G.ci(G.cells[u]), b = G.cj(G.cells[u]);
-                    if (a >= bx.a0 && a <= bx.a1 && b >= bx.b0 && b <= bx.b1) { dirty[hi] = 1; break; }
+                    if (a >= source.x0 && a <= source.x1 && b >= source.y0 && b <= source.y1) { dirty[hi] = 1; break; }
                 }
             }
         };
@@ -1028,13 +1620,20 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 const HostBox &bx = boxes[hi];
                 if (! dirty[hi] || bx.nodes.empty())
                     continue;
+                const auto step_to = [&bx](int da, int db) {
+                    return bx.steps[size_t((db + 1) * 3 + da + 1)];
+                };
                 for (int k = 0; k < P.n; ++ k) {
                     ++ clr_passes;
-                    tbb::parallel_for(tbb::blocked_range<int>(bx.b0, bx.b1 + 1), [&](const tbb::blocked_range<int> &rb) {
+                    const double terrace_bias = (k == P.n - 1 ? allow_top : allow) - terrace_allowance;
+                    const bool check_upper = bx.head.upper_height > 0. && bx.head.upper_height <= bx.depth - k * P.h + EPSILON;
+                    const auto source = check_upper ? bx.source : NonplanarGridRect{bx.a0, bx.a1, bx.b0, bx.b1};
+                    if (check_upper && upper.empty()) upper.resize(N);
+                    tbb::parallel_for(tbb::blocked_range<int>(source.y0, source.y1 + 1), [&](const tbb::blocked_range<int> &rb) {
                         for (int bb = rb.begin(); bb < rb.end(); ++ bb)
-                        for (int aa = bx.a0; aa <= bx.a1; ++ aa) {
+                        for (int aa = source.x0; aa <= source.x1; ++ aa) {
                             const size_t ci = size_t(bb) * G.nx + aa;
-                            float t = kNone, rl = kNone;
+                            float t = kNone, rl = kNone, shell_top = kNone;
                             for (int u = G.head[ci]; u < G.head[ci] + G.cnt[ci]; ++ u) {
                                 const Cell &q = G.cells[u];
                                 if (! q.hit || double(q.bot) >= H - 1e-6)
@@ -1064,39 +1663,39 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                                         // by the surface's own rise across the tip face.
                                         rl = std::max(rl, float(v - q.s));
                                         t  = std::max(t, float(v - tip_slope_drop[size_t(u)]));
+                                        shell_top = std::max(shell_top, float(v));
                                     } else if (hr < H)
                                         // a top printed earlier: its whole shell (less what a later top prints there)
                                         t = std::max(t, float(cb >= 0 && hb < H ? double(q.s) : double(q.s) - (P.n - q.kmax) * P.h));
                                     else
                                         t = std::max(t, float(std::min(double(q.s) - (P.n - q.kmin) * P.h + 0.5 * P.h, H))); // later: its planar part so far
-                                } else
+                                } else {
                                     t = std::max(t, float(std::min({ double(q.s) + 0.5 * P.h, H, cap })));
+                                    // Cancel the raster's generous shell allowance only for
+                                    // retained native layers. Keep all other obstacles and
+                                    // let the original XYZ checks verify the final paths.
+                                    if (!native_terraces.empty() && native_terraces[u] >= 0.f)
+                                        t = std::max(t, float(std::min({double(native_terraces[u]), H, cap}) + terrace_bias));
+                                }
                             }
                             top[ci] = t;
                             rel[ci] = rl;
+                            // The shroud does not get the nozzle face's local slope correction.
+                            if (check_upper) upper[ci] = std::max(t, shell_top);
                         }
                     });
                     // Flat disk max filter (tip face).
                     tbb::parallel_for(tbb::blocked_range<int>(bx.b0, bx.b1 + 1), [&](const tbb::blocked_range<int> &r) {
                         for (int b = r.begin(); b < r.end(); ++ b)
-                            for (int a = bx.a0; a <= bx.a1; ++ a) {
-                                float m = kNone, mr = kNone;
-                                for (int dj = -flat_r; dj <= flat_r; ++ dj)
-                                    for (int di = -flat_r; di <= flat_r; ++ di) {
-                                        if (di * di + dj * dj > flat_r * flat_r) continue;
-                                        const int qa = a + di, qb = b + dj;
-                                        if (qa < bx.a0 || qa > bx.a1 || qb < bx.b0 || qb > bx.b1) continue;
-                                        m  = std::max(m, top[size_t(qb) * G.nx + qa]);
-                                        mr = std::max(mr, rel[size_t(qb) * G.nx + qa]);
-                                    }
-                                flat[size_t(b) * G.nx + a]    = m;
-                                flat_rel[size_t(b) * G.nx + a] = mr;
-                            }
+                            clearance_disk.filter_row(top.data(), rel.data(), dil.data(), flat_rel.data(),
+                                G.nx, b, bx.a0, bx.a1, bx.b0, bx.b1, kNone);
                     });
+                    if (check_upper) {
+                        check_cancel();
+                        bx.head.filter_upper(upper.data(), rel.data(), G.nx, G.ny, bx.target, queue, kNone);
+                    }
                     // Chamfer cone dilation, forward then backward.
                     auto at = [&](int a, int b) -> float & { return dil[size_t(b) * G.nx + a]; };
-                    for (int b = bx.b0; b <= bx.b1; ++ b)
-                        std::copy(flat.begin() + size_t(b) * G.nx + bx.a0, flat.begin() + size_t(b) * G.nx + bx.a1 + 1, dil.begin() + size_t(b) * G.nx + bx.a0);
                     for (int b = bx.b0; b <= bx.b1; ++ b)
                         for (int a = bx.a0; a <= bx.a1; ++ a) {
                             float &v = at(a, b);
@@ -1123,7 +1722,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                         if (! own && ! cov)
                             continue;
                         const double tip = c.s - (P.n - 1 - k) * P.h;
-                        const double hi  = std::max(double(dil[c.col]), flat_rel[c.col] > kNone ? c.s + double(flat_rel[c.col]) : -1e30);
+                        double hi = std::max(double(dil[c.col]), flat_rel[c.col] > kNone ? c.s + double(flat_rel[c.col]) : -1e30);
+                        if (check_upper) hi = std::max(hi, double(upper[c.col]) - bx.head.upper_height);
                         const bool   ok  = hi - tip <= (k == P.n - 1 ? allow_top : allow);
                         if (own) pass[k][u] = k >= c.kmax || ok; // layers from kmax up are another top's
                         if (cov) pass_cov[k][u] = ok;
@@ -1455,9 +2055,11 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         }
         return double(common) >= 0.8 * n;
     };
+    size_t analysis_round = 0;
     for (int hpass = 0; hpass < 5; ++ hpass) {
     if (hpass > 0) { G.cells = cells0; next_band = 1; dropped_cells = 0; dropped_why = nullptr; }
     for (int iter = 0; iter < 30; ++ iter) {
+        if (progress) progress(CurvedTopPhase::Analyze, ++analysis_round, 0);
         for (Cell &c : G.cells) c.patch = -1;
         patches.clear();
         for (size_t u0 = 0; u0 < NN; ++ u0) {
@@ -1492,14 +2094,23 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         for (Patch &p : patches) {
             auto drop_all = [&] { for (int u : p.cells) { G.cells[u].ok = false; G.cells[u].why = 5; } changed = true; };
             // A patch must span more than about one layer, or it is a flat top: leave it planar.
-            if (p.smax - p.smin <= 0.75 * P.h) { drop_all(); continue; }
+            if (p.smax - p.smin <= kMinimumPatchRiseLayers * P.h) { drop_all(); continue; }
             // A speck of gentle surface (a fillet facet) is not a top surface of its own.
-            if (double(p.cells.size()) * G.g * G.g < 2.) { drop_all(); continue; }
-            // Host: the highest layer whose bottom is under the patch top.
-            p.host = -1;
+            if (double(p.cells.size()) * G.g * G.g < kMinimumPatchArea) { drop_all(); continue; }
+            // Delay a reachable roof until after the last opaque support
+            // change. The later host participates in the complete height and
+            // collision checks, but may not remove later native material.
+            p.native_host = -1;
             for (int l = int(layers.size()) - 1; l >= 0; -- l)
-                if (layers[l]->print_z - layers[l]->height < p.smax - 1e-6) { p.host = l; break; }
-            if (p.host < 0) { drop_all(); continue; }
+                if (layers[l]->print_z - layers[l]->height < p.smax - 1e-6) { p.native_host = l; break; }
+            if (p.native_host < 0) { drop_all(); continue; }
+            p.host = std::max(p.native_host, first_safe_host);
+            if (p.host >= int(layers.size()) ||
+                (p.host != p.native_host && print_zs[p.host] - p.smax + P.T >= P.max_height)) {
+                stats.before_support_tool_change = true;
+                drop_all();
+                continue;
+            }
             p.host_ref = std::max(layers[p.host]->print_z, p.smax);
             // Depth: the nozzle may reach at most max_height under the highest printed material. A taller top is split
             // into height bands, each printed as soon as the planar part under it is done (its own host layer). A band
@@ -1507,7 +2118,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             // planar like any other stairs.
             {
                 const double s_floor = p.host_ref - P.max_height + P.T;
-                if (p.smin < s_floor) {
+                if (p.smin < s_floor || (split_early && p.smax - p.smin > band_h + 1e-6)) {
                     if (band_h > kMinimumBandRiseLayers * P.h && p.smax - p.smin > band_h + 1e-6) {
                         const int    nb = int(std::ceil((p.smax - p.smin) / band_h - 1e-9));
                         const double bh = (p.smax - p.smin) / nb;
@@ -1532,7 +2143,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             continue;
         }
 
-        for (Cell &c : G.cells) c.kmin = 0;
+        for (Cell &c : G.cells) c.kmin = c.first_allowed;
         clearance(nullptr);
         // Cells where even the top curved layer collides: when they lie lower than their top's highest point, an earlier
         // host may let them through (the rim beside a cabin, printed before the cabin rises next to it): they become a
@@ -1677,7 +2288,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 std::vector<int> changed;
                 for (size_t u = 0; u < NN; ++ u) {
                     Cell &c = G.cells[u];
-                    if (c.ok && c.patch >= 0 && strip_host[size_t(c.patch)]) { c.kmin = 0; changed.push_back(int(u)); }
+                    if (c.ok && c.patch >= 0 && strip_host[size_t(c.patch)]) { c.kmin = c.first_allowed; changed.push_back(int(u)); }
                 }
                 clearance(&changed);
             }
@@ -1720,11 +2331,29 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             if (G.cells[u].level > 0) { patch_lower[&p - patches.data()] = 1; break; }
 
     // ---- footprints
+    // Each patch occupies a small fraction of a long part's raster. Index
+    // its row-major columns once: every layer, clip zone and shingle mask
+    // then produces exactly the same row runs without scanning the whole bed.
+    std::vector<std::vector<int>> patch_columns(patches.size()), handoff_columns(patches.size());
+    std::vector<int> eligible_columns;
+    auto index_column = [](std::vector<int> &columns, int col) {
+        if (columns.empty() || columns.back() != col) columns.push_back(col);
+    };
+    for (size_t u = 0; u < NN; ++u) {
+        const Cell &c = G.cells[u];
+        if (c.ok && c.patch >= 0) {
+            index_column(patch_columns[c.patch], c.col);
+            index_column(eligible_columns, c.col);
+        }
+        if (cov_of[u] >= 0) index_column(handoff_columns[cov_of[u]], c.col);
+    }
     std::vector<double> slice_zs;
     for (const Layer *l : layers) slice_zs.push_back(l->slice_z);
+    std::vector<int> lay(G.cells.size(), -1);
     for (Patch &p : patches) {
         const int pid = int(&p - patches.data());
         // The outline under the patch: the lslices of the lowest layer the patch touches.
+        if (progress) progress(CurvedTopPhase::BuildFootprints, size_t(pid), patches.size());
         const double zbot = p.smin - P.T + 0.5 * P.h;
         int lb = 0;
         while (lb < int(layers.size()) - 1 && layers[lb]->print_z <= zbot) ++ lb;
@@ -1739,7 +2368,25 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                                ex.holes.end());
             return out;
         };
-        const ExPolygons tiles = smooth(cells_to_expolygons(G, [pid](const Cell &c) { return c.ok && c.patch == pid; }));
+        // Only a standalone finishing skin can move its boundary without
+        // disturbing lower-course ramps or the handoff between height bands.
+        // Retain the shared grid contour for stacked or tilted shells.
+        ExPolygons tiles = cells_to_expolygons(G, [pid](const Cell &c) {
+            return c.ok && c.patch == pid;
+        }, &patch_columns[pid]);
+        const bool finishing = P.n == 1 && P.tilt == 0.;
+        if (finishing)
+            for (ExPolygon &ex : tiles) {
+                trace_patch_steps(ex.contour, coord_t(scale_(G.g)));
+                for (Polygon &hole : ex.holes)
+                    trace_patch_steps(hole, coord_t(scale_(G.g)));
+            }
+        tiles = smooth(tiles);
+        if (finishing) {
+            p.axis = finishing_axis(G, p, tiles, P.tip_r + .5 * nozzle, terrace_allowance);
+            if (p.axis)
+                trim_swept_steps(tiles, p.axis->span, G.g);
+        }
         // The real outline of the top (0.1.9, thin tops): a column under a top is solid from its span's bottom up to S,
         // so near its edge the top lies inside the slice of the highest layer under S there. The lowest layer's
         // outline alone let a top that narrows upward (a bow tip) overhang its own wall.
@@ -1749,7 +2396,6 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // planar top under the gap showed 0.2-0.4 mm low.
         ExPolygons outline;
         {
-            std::vector<int> lay(G.cells.size(), -1);
             std::vector<int> used;
             for (int u : p.cells) {
                 const int L = int(std::upper_bound(slice_zs.begin(), slice_zs.end(), double(G.cells[u].s) - 1e-3) - slice_zs.begin()) - 1;
@@ -1758,7 +2404,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             }
             sort_remove_duplicates(used);
             for (int L : used) {
-                const ExPolygons tl = cells_to_expolygons(G, [&](const Cell &c) { return c.patch == pid && c.ok && lay[&c - G.cells.data()] == L; });
+                const ExPolygons tl = cells_to_expolygons(G, [&](const Cell &c) { return c.patch == pid && c.ok && lay[&c - G.cells.data()] == L; }, &patch_columns[pid]);
                 append(real, intersection_ex(offset_ex(tl, float(scale_(2. * G.g))), layers[L]->lslices));
                 append(outline, layers[L]->lslices);
             }
@@ -1767,19 +2413,27 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         }
         p.real      = real;
         p.footprint = smooth(opening_ex(intersection_ex(reach_outline(tiles, outline, 1.5 * G.g), real), float(scale_(0.5 * G.g))));
+        if (p.axis && p.axis->crown)
+            for (ExPolygon &tile : p.footprint)
+                trim_crown_border(tile, p.axis->span, G.g);
         // Never over the cells of another top at about the same height (the next height band along a rim): growing to
         // the outline ran 0.4 mm along the rim's edges into the band printed before, 0.22 mm into it (0.1.9).
         {
             const double lo = p.smin - 1., hi = p.smax + 1.;
-            const ExPolygons others = cells_to_expolygons(G, [pid, lo, hi](const Cell &c) { return c.ok && c.patch >= 0 && c.patch != pid && c.s >= lo && c.s <= hi; });
+            const ExPolygons others = cells_to_expolygons(G, [pid, lo, hi](const Cell &c) { return c.ok && c.patch >= 0 && c.patch != pid && c.s >= lo && c.s <= hi; }, &eligible_columns);
             if (! others.empty())
                 p.footprint = diff_ex(p.footprint, others);
         }
         p.layer_footprint.assign(P.n, ExPolygons());
         for (int k = 0; k < P.n; ++ k) {
-            const ExPolygons tk = smooth(cells_to_expolygons(G, [pid, k](const Cell &c) { return c.ok && c.patch == pid && c.kmin <= k; }));
-            p.layer_footprint[k] = k == P.n - 1 ? p.footprint :
-                smooth(opening_ex(intersection_ex(reach_outline(tk, outline, 1.5 * G.g), p.footprint), float(scale_(0.5 * G.g))));
+            if (k == P.n - 1) {
+                p.layer_footprint[k] = p.footprint;
+                continue;
+            }
+            const ExPolygons tk = smooth(cells_to_expolygons(G, [pid, k](const Cell &c) {
+                return c.ok && c.patch == pid && c.kmin <= k;
+            }, &patch_columns[pid]));
+            p.layer_footprint[k] = smooth(opening_ex(intersection_ex(reach_outline(tk, outline, 1.5 * G.g), p.footprint), float(scale_(0.5 * G.g))));
         }
         p.fp0       = p.footprint;
         p.outer     = p.footprint;
@@ -1807,7 +2461,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             auto strip = [&](int k) {
                 return intersection_ex(offset_ex(cells_to_expolygons(G, [&](const Cell &c) {
                     const size_t u = size_t(&c - G.cells.data());
-                    return cov_of[u] == pid && c.kmax <= k; }), fuse), from);
+                    return cov_of[u] == pid && c.kmax <= k; }, &handoff_columns[pid]), fuse), from);
             };
             const ExPolygons all = strip(P.n - 1);
             for (int k = 0; k < P.n; ++ k) {
@@ -1824,7 +2478,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             for (int k = 0; k < P.n; ++ k) {
                 const ExPolygons sk = offset_ex(cells_to_expolygons(G, [&](const Cell &c) {
                     const size_t u = size_t(&c - G.cells.data());
-                    return c.ok && c.patch == pid && cov_of[u] >= 0 && c.kmax <= k; }), fuse);
+                    return c.ok && c.patch == pid && cov_of[u] >= 0 && c.kmax <= k; }, &patch_columns[pid]), fuse);
                 if (sk.empty())
                     continue;
                 pa.layer_footprint[k] = opening_ex(diff_ex(pa.layer_footprint[k], sk), float(scale_(0.5 * G.g)));
@@ -1837,7 +2491,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     for (Patch &patch : patches) {
         ExPolygons excluded;
         for (const CurvedDomain &domain : rejected)
-            if (patch.smin <= domain.max_z && patch.smax >= domain.min_z)
+            if (domain.first_allowed >= P.n && patch.smin <= domain.max_z && patch.smax >= domain.min_z)
                 append(excluded, domain.footprint);
         if (excluded.empty()) continue;
         excluded = union_ex(excluded);
@@ -1879,6 +2533,11 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         }
     }
 
+    // Analyse and clip a single continuous skin. Only inside the crest
+    // do we replace extra native layers, using their exact section planes.
+    // The common shell depth elsewhere (also used for solid backing) is one.
+    const int courses = graded ? std::min(3, nonplanar_layer_count(rc, P.h)) : P.n;
+    const GradedCrown crown{print_zs.back(), P.h, courses};
     const auto t_shell = std::chrono::steady_clock::now();
 
     // ---- curved shells. Built BEFORE the clipping: planar material is removed only where the top
@@ -1907,8 +2566,14 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     std::vector<int> shell_pid; // the top of each entry in shells
     std::vector<ExPolygons> patch_cover(patches.size()); // per top: what its top curved layer covers
     std::vector<std::map<size_t, Polygons>> transition_corridors(layers.size());
+    const auto corridor_bands = nonplanar_corridor_bands(gantry);
+    // Validation allows sub-EPSILON inversions; only exact ordering proves
+    // that an unreachable band and everything after it can be skipped.
+    const bool ordered_bands = std::is_sorted(gantry.slices.begin(), gantry.slices.end(),
+        [](const auto &a, const auto &b) { return a.height < b.height; });
 
-    for (const Patch &p : patches) {
+    for (Patch &p : patches) {
+        if (progress) progress(CurvedTopPhase::BuildShells, size_t(&p - patches.data()), patches.size());
         if (p.outer.empty())
             continue;
         const int    pid    = int(&p - patches.data());
@@ -1949,6 +2614,45 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         auto fill_inset_for = [&](const Flow &fill) {
             return float(loop_offset.back() + 0.5 * last_loop_flow.scaled_width() + 0.5 * fill.scaled_width() - 0.15 * fill.scaled_width());
         };
+        if (P.n == 1 && P.tilt == 0. && cfg.nonplanar_max_angle.value == 0. &&
+            trim_finishing_notches(p.footprint, float(loop_offset.front()), fill_inset_for(top_flow) + .5f * top_flow.scaled_spacing())) {
+            if (p.footprint.empty())
+                continue;
+            // Keep every footprint tied to the accepted, connected core.
+            p.layer_footprint.back() = p.outer = p.fp0 = p.footprint;
+        }
+        if (graded) {
+            // Nest the ramps only after the edge of the final skin is fixed.
+            // Each lower cap replaces the native terrace it starts from.
+            if (courses < 2 || patches.size() != 1 || !p.axis ||
+                p.host != int(layers.size()) - 1 || patch_lower.front() || !held_islands.empty() ||
+                p.footprint.size() != 1 || !p.footprint.front().holes.empty()) {
+                skip = "no single exposed crest";
+                return stats;
+            }
+            MeshSlicingParamsEx cap_params;
+            cap_params.closing_radius = object.config().slice_closing_radius.value;
+            const auto caps = slice_mesh_ex(its, {float(crown.edge() - zmin)}, cap_params, check_cancel);
+            if (caps.empty()) {
+                skip = "no material at the crest";
+                return stats;
+            }
+            const ExPolygons cap = intersection_ex(caps.front(), p.footprint);
+            if (cap.size() != 1 || !cap.front().holes.empty() || offset_ex(cap, -float(scale_(nozzle))).empty()) {
+                skip = "the crest has no continuous interior";
+                return stats;
+            }
+            for (int depth = 1; depth < courses; ++depth) {
+                const auto &support = layers[size_t(p.host - depth - 1)]->lslices;
+                if (!diff_ex(cap, support).empty()) {
+                    skip = "the crest has insufficient solid backing";
+                    return stats;
+                }
+                p.layer_footprint.insert(p.layer_footprint.begin(), cap);
+            }
+            p.handoff.resize(courses);
+            out.graded_courses = courses;
+        }
 
         double top_angle = cfg.top_layer_direction.value >= 0. ? cfg.top_layer_direction.value : cfg.solid_infill_direction.value;
         if (cfg.nonplanar_top_surface_direction_enable.value)
@@ -1958,6 +2662,16 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         };
         const InfillPattern top_pattern   = line_pattern(cfg.top_surface_pattern.value);
         const InfillPattern solid_pattern = line_pattern(cfg.internal_solid_infill_pattern.value);
+        const bool auto_axis = p.axis && top_pattern != ipConcentric &&
+            !cfg.nonplanar_top_surface_direction_enable.value && cfg.top_layer_direction.value < 0. &&
+            cfg.solid_infill_direction.value == PrintRegionConfig::defaults().solid_infill_direction.value;
+        if (auto_axis)
+            top_angle = Geometry::rad2deg(p.axis->span) + (p.axis->crown ? 90. : 0.);
+        const CrownRails rails = auto_axis && !graded && cfg.nonplanar_max_angle.value == 0. && n_loops > 1 ?
+            crown_rails(p, fill_inset_for(top_flow), top_flow.scaled_spacing(), coord_t(loop_offset.front())) : CrownRails{};
+        const auto &chord = rails.chord, &flank = rails.flank;
+        const int extra = flank.empty() ? 0 : 1;
+        const int keep = chord.empty() ? n_loops : (flank.empty() ? 1 : n_loops - extra);
         double top_flow_scale = 1.;
         if (cfg.nonplanar_top_surface_flow_ratio_enable.value && cfg.top_solid_infill_flow_ratio.get_at(0) > EPSILON)
             top_flow_scale = cfg.nonplanar_top_surface_flow_ratio.value / cfg.top_solid_infill_flow_ratio.get_at(0);
@@ -1985,40 +2699,79 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // planar material or leave a void under its top one.
         bool band_failed = false;
         try {
-            for (int k = 0; k < P.n; ++ k) {
-                const bool top = k == P.n - 1;
-                for (int li = 0; li < n_loops; ++ li) {
-                    const ExPolygons    loops = offset_ex(p.layer_footprint[k], -float(loop_offset[li]));
+            for (int k = 0; k < courses; ++ k) {
+                const bool top = k == courses - 1;
+                for (int li = 0; li < n_loops + extra; ++ li) {
+                    const double        inset = li < n_loops ? loop_offset[li] : loop_offset.back() + perim_flow.scaled_spacing();
+                    const ExPolygons    loops = offset_ex(p.layer_footprint[k], -float(inset));
                     const ExtrusionRole role  = li == 0 ? erExternalPerimeter : erPerimeter;
                     const Flow         *lf    = li == 0 ? &ext_flow : &perim_flow;
                     auto add_loop = [&](const Polygon &poly) {
-                        if (top) { jobs.push_back({ poly.points, k, role, lf, 1., true }); return; }
                         Polyline closed(poly.points);
                         closed.points.push_back(poly.points.front());
-                        Polylines kept = intersection_pl(Polylines{ closed }, wall_band);
+                        if ((top && li < keep) || (graded && !top && li == 0)) {
+                            jobs.push_back({ poly.points, k, role, lf, 1., true });
+                            if (top) top_loop_lines.push_back(std::move(closed));
+                            return;
+                        }
+                        Polylines kept;
+                        if (!top)               kept = intersection_pl(Polylines{closed}, wall_band);
+                        else if (li == n_loops) kept = intersection_pl(Polylines{closed}, flank);
+                        else                    kept = diff_pl(Polylines{closed}, chord);
                         if (kept.size() == 1 && std::abs(kept.front().length() - closed.length()) < scale_(0.01)) {
                             jobs.push_back({ poly.points, k, role, lf, 1., true });
+                            if (top) top_loop_lines.push_back(std::move(closed));
                             return;
                         }
                         for (Polyline &pl : kept)
-                            if (pl.length() > scale_(0.8))
+                            if (pl.length() > scale_(0.8)) {
                                 jobs.push_back({ pl.points, k, role, lf, 1., false });
+                                if (top) top_loop_lines.push_back(std::move(pl));
+                            }
                     };
                     for (const ExPolygon &ex : loops) {
                         add_loop(ex.contour);
                         for (const Polygon &hole : ex.holes)
                             add_loop(hole);
-                        if (top) {
-                            Polyline c(ex.contour.points); c.points.push_back(ex.contour.points.front()); top_loop_lines.push_back(c);
-                            for (const Polygon &hole : ex.holes) { Polyline hl(hole.points); hl.points.push_back(hole.points.front()); top_loop_lines.push_back(hl); }
-                        }
                     }
                 }
                 const Flow      &flow      = top ? top_flow : solid_flow;
                 // Inside the wall band the fill stops at the last loop; at an inner (kmin ramp) edge it runs to the edge.
-                const ExPolygons fill_area = top ? offset_ex(p.layer_footprint[k], -fill_inset_for(flow)) :
+                ExPolygons fill_area = top ? offset_ex(p.layer_footprint[k], -fill_inset_for(flow)) :
                     intersection_ex(offset_ex(p.layer_footprint[k], -float(0.5 * flow.scaled_spacing())), offset_ex(p.outer, -fill_inset_for(flow)));
-                const double     angle     = top_angle + (((P.n - 1 - k) % 2) ? 90. : 0.);
+                if (graded && !top)
+                    fill_area = intersection_ex(fill_area,
+                        offset_ex(p.layer_footprint[k], -float(ext_flow.scaled_width() + .35 * flow.scaled_width())));
+                if (top && !chord.empty()) {
+                    const float inset = float(loop_offset[keep - 1] +
+                        .5 * (keep == 1 ? ext_flow : perim_flow).scaled_width() + .35 * flow.scaled_width());
+                    fill_area = union_ex(fill_area, intersection_ex(chord, offset_ex(p.footprint, -inset)));
+                    if (!flank.empty()) {
+                        const float inner = fill_inset_for(flow) + perim_flow.scaled_spacing();
+                        fill_area = diff_ex(fill_area, diff_ex(flank, offset_ex(p.footprint, -inner)));
+                    }
+                }
+                if (graded && top && auto_axis && p.axis->crown && !p.axis->shallow) {
+                    const auto spacing = float(flow.scaled_spacing());
+                    const auto span = get_extents_rotated(p.footprint.front().contour, -p.axis->span).size().x();
+                    // Run across the crown but stay one tip and a bead
+                    // radius clear of the average steep shoulder. Crossing
+                    // that slope requires frequent sub-bead restarts.
+                    const double shoulder = span > 0 ?
+                        .5 * (Slic3r::area(p.footprint) - Slic3r::area(p.layer_footprint[courses - 2])) / span : 0.;
+                    const double rail_width = shoulder + scale_(P.tip_r + .5 * flow.width());
+                    for (int i = 1; i <= 12 && fill_inset_for(flow) + i * spacing <= rail_width; ++i) {
+                        auto next = offset_ex(p.footprint, -fill_inset_for(flow) - spacing * i);
+                        if (next.size() != 1 || !next.front().holes.empty()) break;
+                        for (const auto &ex : fill_area) {
+                            jobs.push_back({ex.contour.points, k, erTopSolidInfill, &flow, top_flow_scale, true});
+                            top_fill_lines.emplace_back(ex.contour.points);
+                            top_fill_lines.back().points.push_back(ex.contour.points.front());
+                        }
+                        fill_area = std::move(next);
+                    }
+                }
+                const double     angle     = top_angle + (((courses - 1 - k) % 2) ? 90. : 0.);
                 for (const ExPolygon &ex : fill_area) {
                     Polylines lines;
                     // The configured pattern first; a fill that comes back empty or throws falls back to plain monotonic lines.
@@ -2051,14 +2804,17 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             // narrow for a line, and the planar top under them is cut (tt_5: 20 mm2 of internal solid showing). Medial-axis
             // lines, metered to the strip width, like a planar gap fill. On every curved layer (0.1.9, thin tops: a rim
             // narrower than two walls gets the loops that fit and a centre line where none does).
-            for (int k = P.n - 1; k >= 0; -- k) {
+            for (int k = courses - 1; k >= 0; -- k) {
                 if (nonplanar_top_band_test_hook != nullptr)
                     nonplanar_top_band_test_hook();
-                const bool top = k == P.n - 1;
+                const bool top = k == courses - 1;
                 const Flow &gflow = top ? top_flow : solid_flow;
                 Polygons beads;
                 if (top) {
-                    beads = offset(top_fill_lines, float(0.5 * top_flow.scaled_width()));
+                    // Chord endpoints are round beads. Butt caps leave a
+                    // false gap-fill zigzag along the entire curved seam.
+                    beads = offset(top_fill_lines, float(0.5 * top_flow.scaled_width()), DefaultLineJoinType,
+                                   DefaultLineMiterLimit, chord.empty() ? DefaultEndType : etOpenRound);
                     append(beads, offset(top_loop_lines, float(0.5 * perim_flow.scaled_width())));
                 } else
                     for (const Job &job : jobs)
@@ -2070,13 +2826,11 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 ExPolygons gap_area = diff_ex(top ? p.footprint : p.layer_footprint[k], union_(beads));
                 // A deeper layer ends early on the clearance ramp, where the planar part stands higher: its gap fill keeps a
                 // bead away from that edge (it ran 0.12 mm under Benchy's planar wall there).
-                if (! top)
+                if (!top && !graded && !gap_area.empty())
                     gap_area = diff_ex(gap_area, offset_ex(diff_ex(p.outer, p.handoff[k].empty() ? p.layer_footprint[k] :
                                                                    union_ex(p.layer_footprint[k], p.handoff[k])), float(gflow.scaled_width())));
                 const ExPolygons gaps = opening_ex(gap_area, float(scale_(0.05)));
-                for (const ExPolygon &gap : gaps) {
-                    ThickPolylines tps;
-                    gap.medial_axis(scale_(0.1), scale_(1.2), &tps);
+                const auto append_gap = [&](const ThickPolylines &tps) {
                     for (const ThickPolyline &tp : tps) {
                         if (tp.points.size() < 2 || tp.length() < scale_(0.3))
                             continue;
@@ -2087,6 +2841,33 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                         jobs.push_back({ tp.points, k, top ? erTopSolidInfill : erSolidInfill, &gflow, (top ? top_flow_scale : 1.) * scale_w, false });
                         jobs.back().gap = true;
                         if (top) top_fill_lines.push_back(Polyline(tp.points));
+                    }
+                };
+                // Voronoi work is independent between gap islands. Bound the
+                // number in flight and commit paths and failures in their
+                // original order so the whole-band fallback is unchanged.
+                constexpr size_t axis_batch = 8;
+                for (size_t first = 0; first < gaps.size(); first += axis_batch) {
+                    const size_t count = std::min(axis_batch, gaps.size() - first);
+                    std::array<ThickPolylines, axis_batch> axes;
+                    std::array<std::exception_ptr, axis_batch> failures;
+                    const auto compute_axis = [&](size_t i) {
+                        try {
+                            gaps[first + i].medial_axis(scale_(0.1), scale_(1.2), &axes[i]);
+                        } catch (const Slic3r::CriticalException &) {
+                            failures[i] = std::current_exception();
+                        }
+                    };
+#ifdef SLIC3R_DEBUG
+                    // MedialAxis writes numbered SVG dumps using a static counter.
+                    for (size_t i = 0; i < count; ++i) compute_axis(i);
+#else
+                    if (count == 1) compute_axis(0);
+                    else tbb::parallel_for(size_t(0), count, compute_axis);
+#endif
+                    for (size_t i = 0; i < count; ++i) {
+                        if (failures[i]) std::rethrow_exception(failures[i]);
+                        append_gap(axes[i]);
                     }
                 }
             }
@@ -2126,7 +2907,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     Polylines lines;
                     try { lines = f->fill_surface(&sf, fp); } catch (const Slic3r::CriticalException &) { lines.clear(); }
                     for (const Polyline &pl : lines) {
-                        Job j{ pl.points, P.n - 1, erIroning, &top_flow, 1., false };
+                        Job j{ pl.points, courses - 1, erIroning, &top_flow, 1., false };
                         j.mm3    = nozzle * ih;
                         j.width  = Flow::rounded_rectangle_extrusion_width_from_spacing(float(nozzle), float(ih));
                         j.height = float(ih);
@@ -2173,7 +2954,6 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // Lift every toolpath (in parallel): samples and heights first, then one path per toolpath, metered per segment.
         std::vector<std::vector<std::unique_ptr<ExtrusionPath>>> lifted(jobs.size());
         std::vector<std::vector<char>>              job_keep(jobs.size()); // empty: every sample is printed
-        std::vector<double>                         job_top(jobs.size(), -1e30);
         std::vector<std::vector<Vec2d>>             job_xy(jobs.size());
         std::vector<std::vector<double>>            job_z(jobs.size());
         const double tlim_env = std::tan(std::min(89., P.max_angle + 3.) * M_PI / 180.);
@@ -2190,7 +2970,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             for (size_t j = range.begin(); j < range.end(); ++ j) {
                 const Job   &job   = jobs[j];
                 const int    k     = job.k;
-                const double depth = (P.n - 1 - k) * P.h;
+                const double depth = (courses - 1 - k) * P.h;
                 Points pts = job.pts;
                 if (job.closed && ! pts.empty()) pts.push_back(pts.front());
                 if (pts.size() < 2)
@@ -2280,7 +3060,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 // upper envelope), so a step is bridged a little above the surface instead of dipping into material.
                 upper_envelope(xy, z, tlim_env);
                 for (double &v : z)
-                    v -= depth;
+                    v = graded ? crown.lift(v, courses - 1 - k) : v - depth;
                 // A closed loop starts (and ends) at its flattest point: a seam on a slope shows as a step
                 // where the start and the end of the bead meet at different heights in the preview.
                 if (job.closed && xy.size() > 3) {
@@ -2308,7 +3088,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // curved layer (the gap beside the bead is narrower than a line) and raised to it in the layers under the top. Any
         // other path whose centre runs over an earlier bead (within half its width) is raised to it (never lowered, by at
         // most half a layer), then the upper slope envelope again.
-        tbb::parallel_for(tbb::blocked_range<int>(0, P.n), [&](const tbb::blocked_range<int> &range) {
+        tbb::parallel_for(tbb::blocked_range<int>(0, courses), [&](const tbb::blocked_range<int> &range) {
             constexpr double cg = 0.1; // mm, height map cell
             const double     tol = 0.03, max_raise = 0.5 * P.h;
             for (int k = range.begin(); k < range.end(); ++ k) {
@@ -2334,7 +3114,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     // (a whole layer missing along a shingled band seam), while a raised one is just covered by the
                     // next curved layer.
                     const bool   thin = job.gap || len < 2.;
-                    const bool   trim = thin && k == P.n - 1;
+                    const bool   trim = thin && k == courses - 1;
                     const double r  = (thin ? 0.75 : 0.5) * (job.width > 0.f ? double(job.width) : job.flow->width());
                     const int    rc = int(std::ceil(r / cg));
                     bool raised = false;
@@ -2396,9 +3176,6 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     }
                     const std::vector<Vec2d>  xy(xy_all.begin() + ra, xy_all.begin() + rb + 1);
                     const std::vector<double> z(z_all.begin() + ra, z_all.begin() + rb + 1);
-                    // Constant flow (metering the first layer is complicated for very little gain). The planar
-                    // part is the model sliced as if its top were T lower, so the gap under the first curved layer is one
-                    // layer on average (h/2 .. 3h/2).
                     auto seg_ratio = [](size_t) { return 1.; };
                     // Vertices + per-segment flow; a vertex is dropped only if every sample its chord replaces
                     // stays within kCollinearTol and the flow on both sides agrees within kFlowStep.
@@ -2432,11 +3209,8 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     auto path = std::make_unique<ExtrusionPath>(job.role, base_mm3, job.width > 0.f ? job.width : float(job.flow->width()),
                                                                 job.height > 0.f ? job.height : float(P.h));
                     Polyline3 pl3;
-                    double    zt = -1e30;
-                    for (const Vec3d &q : run) {
+                    for (const Vec3d &q : run)
                         pl3.append(Point3(coord_t(scale_(q.x())), coord_t(scale_(q.y())), coord_t(scale_(q.z() - hz))));
-                        zt = std::max(zt, q.z());
-                    }
                     path->polyline        = std::move(pl3);
                     path->z_contoured     = true;
                     path->nonplanar_shell = true;
@@ -2452,14 +3226,13 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                         for (auto it = path->polyline.points.rbegin(); it != path->polyline.points.rend(); ++it)
                             original_points.emplace_back(unscale<double>(it->x()), unscale<double>(it->y()),
                                                          unscale<double>(it->z()));
-                        if (!check_toolpath_self_clearance(original_points, path->width, gantry, path->height,
+                        if (!self_check.check(original_points, path->width, path->height,
                                 nullptr, [&object] {
                                     if (object.print()->canceled()) throw CanceledException();
                                 }))
                             path->reverse();
                     }
                     lifted[j].push_back(std::move(path));
-                    job_top[j] = std::max(job_top[j], zt);
                 }
             }
         });
@@ -2467,19 +3240,100 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // One child collection per curved layer k, in print order: the G-code writes each as its own layer.
         auto shell = std::make_unique<ExtrusionEntityCollection>();
         shell->no_sort = true;
-        for (int k = 0; k < P.n; ++ k) {
+        for (int k = 0; k < courses; ++ k) {
             auto layer_k = new ExtrusionEntityCollection();
             layer_k->no_sort = true;
             shell->entities.push_back(layer_k);
         }
-        bool any = false;
+        // Recheck the actual finishing roads. A large eligible raster patch
+        // can shrink to isolated dots during clearance trimming and lifting.
+        // Decide before assigning any paths or cutting the planar foundation.
         Polygons retained_top_beads;
         for (size_t j = 0; j < lifted.size(); ++ j)
-            for (std::unique_ptr<ExtrusionPath> &path : lifted[j]) {
-                if (jobs[j].k == P.n - 1 && path->role() != erIroning)
+            if (jobs[j].k == courses - 1)
+                for (const auto &path : lifted[j]) {
+                    if (path->role() == erIroning) continue;
                     append(retained_top_beads, offset(Polylines{path->polyline.to_polyline()}, float(scale_(0.5 * path->width)),
                         jtRound, DefaultLineMiterLimit, etOpenRound));
-                stats.max_shell_z = std::max(stats.max_shell_z, job_top[j]);
+                }
+        if (cfg.nonplanar_max_angle.value == 0. && P.tilt == 0. &&
+            std::all_of(p.handoff.begin(), p.handoff.end(), [](const ExPolygons &area) { return area.empty(); })) {
+            // In a fragmented automatic result require space for a small
+            // continuous skin or a long ridge. Do not discard individual
+            // segments of a complete surface or one side of a shared seam.
+            // Test islands before closing the half-line gaps: closing may
+            // otherwise hide a disconnected dot next to a sound skin.
+            ExPolygons islands = union_ex(retained_top_beads);
+            const double bead = top_flow.scaled_width();
+            const auto useful = [&](const ExPolygon &island) {
+                check_cancel();
+                const double area = island.area();
+                if (area < kMinimumPatchArea * sqr(scale_(1.))) return false;
+                const BoundingBox box = get_extents(island);
+                if ((patches.size() > 1 || islands.size() > 1) &&
+                    area < sqr(8. * bead) && box.size().cast<double>().norm() < 24. * bead)
+                    return false;
+                // Two flat remnants at different heights are not a slope.
+                // A non-ironing road lies entirely in one connected bead
+                // union, so a single point identifies the owning island.
+                coord_t low = std::numeric_limits<coord_t>::max(), high = std::numeric_limits<coord_t>::lowest();
+                for (size_t j = 0; j < lifted.size(); ++j) {
+                    if (jobs[j].k != courses - 1 || jobs[j].role == erIroning) continue;
+                    for (const auto &path : lifted[j]) {
+                        if (islands.size() > 1 && (!box.contains(path->first_point()) || !island.contains(path->first_point())))
+                            continue;
+                        for (const Point3 &point : path->polyline.points) {
+                            low = std::min(low, point.z());
+                            high = std::max(high, point.z());
+                        }
+                        if (double(high) - double(low) > scale_(kMinimumPatchRiseLayers * P.h))
+                            return true;
+                    }
+                }
+                return false;
+            };
+            const auto rejected_first = std::partition(islands.begin(), islands.end(), useful);
+            if (rejected_first == islands.begin())
+                continue;
+            // On a single finishing pass a detached island owns no lower
+            // courses. Every non-ironing path belongs to one bead union.
+            if (courses == 1 && rejected_first != islands.end()) {
+                for (auto &paths : lifted)
+                    paths.erase(std::remove_if(paths.begin(), paths.end(), [&](const auto &path) {
+                        return std::any_of(rejected_first, islands.end(),
+                            [&](const ExPolygon &e) { return e.contains(path->first_point()); });
+                    }), paths.end());
+                islands.erase(rejected_first, islands.end());
+                retained_top_beads = to_polygons(islands);
+            }
+        }
+        if (graded) {
+            // A missing ramp is not an optional fill: its successor
+            // depends on this backing for both support and metering.
+            for (int k = 0; k < courses; ++k) {
+                check_cancel();
+                Polygons beads;
+                for (size_t j = 0; j < lifted.size(); ++j)
+                    if (jobs[j].k == k && jobs[j].role != erIroning)
+                        for (const auto &path : lifted[j])
+                            append(beads, offset(Polylines{path->polyline.to_polyline()}, float(scale_(.5 * path->width)),
+                                                 jtRound, DefaultLineMiterLimit, etOpenRound));
+                const auto rest = diff_ex(p.layer_footprint[k], union_(beads));
+                const double area = Slic3r::area(p.layer_footprint[k]);
+                if (area <= 0. || Slic3r::area(rest) > .03 * area || !offset_ex(rest, -float(scale_(.5 * nozzle))).empty()) {
+                    skip = "the slanted layer would leave a gap under the crest";
+                    return stats;
+                }
+                BOOST_LOG_TRIVIAL(debug) << "Graded course " << k << " size " << area * sqr(SCALING_FACTOR)
+                    << " unfilled " << Slic3r::area(rest) * sqr(SCALING_FACTOR);
+            }
+        }
+        bool any = false;
+        for (size_t j = 0; j < lifted.size(); ++ j)
+            for (std::unique_ptr<ExtrusionPath> &path : lifted[j]) {
+                for (const Point3 &point : path->polyline.points)
+                    stats.max_shell_z = std::max(stats.max_shell_z, hz + unscale<double>(point.z()));
+                out.path_domains.emplace(path.get(), NpCached::Origin{out.domains.size(), jobs[j].k});
                 static_cast<ExtrusionEntityCollection *>(shell->entities[jobs[j].k])->entities.push_back(path.release());
                 ++ stats.shell_paths;
                 any = true;
@@ -2492,50 +3346,85 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // rather than projecting the entire roof down through the object.
         std::vector<const ExtrusionPath *> transition_paths;
         collect_paths(shell.get(), transition_paths);
-        for (const ExtrusionPath *path : transition_paths) {
-            out.path_domains.emplace(path, out.domains.size() - 1);
-            const auto &points = path->polyline.points;
-            for (size_t i = 1; i < points.size(); ++i) {
+        // A perimeter can span thousands of samples. Divide its independent
+        // sweeps into short runs to bound memory and avoid a single long
+        // path blocking all the other workers. Collect in source order:
+        // Clipper's shared-edge rounding can depend on polygon order.
+        using PathMasks = std::map<size_t, Polygons>;
+        struct SweepRun { const Points3 *points; size_t first, end; };
+        const auto sweep = [&](const SweepRun &run, PathMasks &masks) {
+            const auto &points = *run.points;
+            for (size_t i = run.first; i < run.end; ++i) {
                 check_cancel();
                 const double lowest_z = hz + unscale<double>(std::min(points[i-1].z(), points[i].z()));
                 const auto first = std::upper_bound(print_zs.begin(), print_zs.end(), lowest_z);
-                if (first == print_zs.end() || size_t(first - print_zs.begin()) > size_t(p.host)) continue;
+                if (first == print_zs.end() || size_t(first - print_zs.begin()) > size_t(p.native_host)) continue;
                 const Point from(points[i-1].x(), points[i-1].y()), to(points[i].x(), points[i].y());
-                std::vector<std::pair<double, Polygons>> band_sweeps;
-                for (const auto &band : gantry.slices) {
-                    if (lowest_z + band.height >= print_zs[size_t(p.host)]) continue;
+                const auto last = print_zs.begin() + p.native_host + 1;
+                std::vector<std::pair<size_t, Polygons>> band_sweeps;
+                auto first_reachable = first;
+                for (size_t b = 0; b < corridor_bands.size(); ++b) {
+                    const auto &band = corridor_bands[b];
+                    first_reachable = std::upper_bound(ordered_bands ? first_reachable : first, last, lowest_z + band.height);
+                    if (ordered_bands && first_reachable == last) break;
+                    if (first_reachable == last || lowest_z + band.ceiling < *first_reachable) continue;
                     Polygons swept;
-                    for (const Polygon &shape : band.polygons)
+                    swept.reserve(band.hulls.size());
+                    for (const Polygon &shape : band.hulls)
                         swept.push_back(swept_toolhead_polygon(shape, from, to));
-                    band_sweeps.emplace_back(band.height, std::move(swept));
+                    band_sweeps.emplace_back(b, std::move(swept));
                 }
-                for (size_t l = size_t(first - print_zs.begin()); l <= size_t(p.host); ++l) {
+                for (size_t l = size_t(first - print_zs.begin()); l <= size_t(p.native_host); ++l) {
                     Polygons swept;
-                    for (const auto &[height, polygons] : band_sweeps)
-                        if (lowest_z + height < print_zs[l]) append(swept, polygons);
+                    for (const auto &[b, polygons] : band_sweeps)
+                        if (lowest_z + corridor_bands[b].height < print_zs[l] && lowest_z + corridor_bands[b].ceiling >= print_zs[l])
+                            append(swept, polygons);
                     // Bound integer rounding and make_slices()'s region-union
                     // safety offset. This expands the correction mask, never
                     // the permitted tool/material contact or modeled cut. Use
                     // the physical XY sweep, not a circumscribed radial reach:
                     // a wide Y gantry must not shave an untouched X neighbor.
-                    const Polygons corridor = offset(union_(swept), float(2. * ClipperSafetyOffset + 4.), jtSquare);
-                    append(transition_corridors[l][size_t(std::max(0, patch_regions[pid]))], corridor);
+                    if (swept.size() > 1) swept = union_(swept);
+                    append(masks[l], offset(swept, float(2. * ClipperSafetyOffset + 4.), jtSquare));
                 }
             }
+        };
+        std::array<SweepRun, 64> runs;
+        size_t run_count = 0;
+        const auto flush_runs = [&] {
+            std::vector<PathMasks> masks(run_count);
+            tbb::parallel_for(size_t(0), masks.size(), [&](size_t i) {
+                sweep(runs[i], masks[i]);
+            });
+            const size_t region_id = size_t(std::max(0, patch_regions[pid]));
+            for (auto &path_masks : masks)
+                for (auto &[layer, polygons] : path_masks)
+                    append(transition_corridors[layer][region_id], std::move(polygons));
+            run_count = 0;
+        };
+        constexpr size_t run_length = 8;
+        for (const auto *path : transition_paths) {
+            const auto &points = path->polyline.points;
+            for (size_t i = 1; i < points.size(); i += run_length) {
+                runs[run_count++] = {&points, i, std::min(points.size(), i + run_length)};
+                if (run_count == runs.size()) flush_runs();
+            }
         }
+        if (run_count) flush_runs();
         {
             // What the top curved layer covers: only there is the planar part "under the shell" (no top of its own).
             // Lifting can trim short top paths. Only retained beads may own
             // replacement material; source fill lines include discarded runs.
             patch_cover[pid] = closing_ex(retained_top_beads, float(0.5 * top_flow.scaled_spacing()));
             append(out.cover, patch_cover[pid]);
+            out.fill_inset = fill_inset_for(top_flow);
         }
         shells.emplace_back(layerm, std::move(shell));
         BOOST_LOG_TRIVIAL(info) << "Curved patch " << pid << " surface " << p.smin << ".." << p.smax
             << " lift minimum " << p.smin_lift << " host " << p.host << " angle " << P.max_angle << " tip " << P.tip_r;
         shell_pid.push_back(pid);
         ++ stats.patches;
-        stats.curved_layers = std::max<size_t>(stats.curved_layers, size_t(P.n));
+        stats.curved_layers = std::max<size_t>(stats.curved_layers, size_t(courses));
     }
 
     const auto t_clip = std::chrono::steady_clock::now();
@@ -2638,7 +3527,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         std::vector<int> kv;
         for (int u : p.cells) kv.push_back(G.cells[u].kclip);
         sort_remove_duplicates(kv);
-        for (int l = 0; l <= p.host && l < int(layers.size()); ++ l)
+        for (int l = 0; l <= p.native_host && l < int(layers.size()); ++ l)
             for (int kq : kv) {
                 const double zc = foundation_slice_z(*layers[l]) + (P.n - kq) * P.h;
                 if (zc > p.smin - 1e-6) zs_sorted.push_back(float(zc));
@@ -2674,7 +3563,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         for (size_t q = 0; q < kvals.size(); ++ q) {
             if (kvals[q] == 0) continue;
             const int kq = kvals[q];
-            zone[q] = intersection_ex(cells_to_expolygons(G, [pid, kq](const Cell &c) { return c.ok && c.patch == pid && c.kclip == kq; }), fp_plus);
+            zone[q] = intersection_ex(cells_to_expolygons(G, [pid, kq](const Cell &c) { return c.ok && c.patch == pid && c.kclip == kq; }, &patch_columns[pid]), fp_plus);
             append(ramp, zone[q]);
         }
         for (size_t q = 0; q < kvals.size(); ++ q)
@@ -2688,7 +3577,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             ExPolygons rest = intersection_ex(diff_ex(fp_plus, ramp), patch_cover[pid]);
             for (size_t q = kvals.size(); q -- > 0 && ! rest.empty();) {
                 const int        kq   = kvals[q];
-                const ExPolygons part = intersection_ex(rest, offset_ex(cells_to_expolygons(G, [pid, kq](const Cell &c) { return c.ok && c.patch == pid && c.kclip == kq; }),
+                const ExPolygons part = intersection_ex(rest, offset_ex(cells_to_expolygons(G, [pid, kq](const Cell &c) { return c.ok && c.patch == pid && c.kclip == kq; }, &patch_columns[pid]),
                                                                         float(scale_(3. * G.g))));
                 if (part.empty()) continue;
                 zone[q] = union_ex(zone[q], part);
@@ -2698,7 +3587,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // Slice planes to cut at.
         std::vector<float>               zs;
         std::vector<std::pair<int, int>> want; // (layer, zone)
-        for (int l = 0; l <= p.host && l < int(layers.size()); ++ l)
+        for (int l = 0; l <= p.native_host && l < int(layers.size()); ++ l)
             for (size_t q = 0; q < kvals.size(); ++ q) {
                 const double zc = foundation_slice_z(*layers[l]) + (P.n - kvals[q]) * P.h;
                 if (zc <= p.smin - 1e-6 || zone[q].empty()) continue; // the whole footprint is above: nothing to cut
@@ -2711,7 +3600,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         // are cut).
         float max_bot = -1e30f;
         for (int u : p.cells) max_bot = std::max(max_bot, G.cells[u].bot);
-        const ExPolygons pcells = cells_to_expolygons(G, [pid](const Cell &c) { return c.ok && c.patch == pid; });
+        const ExPolygons pcells = cells_to_expolygons(G, [pid](const Cell &c) { return c.ok && c.patch == pid; }, &patch_columns[pid]);
         int excl_layer = -1;
         ExPolygons excl;
         for (size_t w = 0; w < want.size(); ++ w) {
@@ -2722,7 +3611,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 if (excl_layer != l) {
                     excl_layer = l;
                     const double sz = layers[l]->slice_z;
-                    const ExPolygons hollow = cells_to_expolygons(G, [pid, sz](const Cell &cc) { return cc.ok && cc.patch == pid && double(cc.bot) > sz - 1e-6; });
+                    const ExPolygons hollow = cells_to_expolygons(G, [pid, sz](const Cell &cc) { return cc.ok && cc.patch == pid && double(cc.bot) > sz - 1e-6; }, &patch_columns[pid]);
                     excl.clear();
                     if (! hollow.empty()) {
                         excl = diff_ex(offset_ex(hollow, float(scale_(1.5 * G.g))), diff_ex(pcells, hollow));
@@ -2737,6 +3626,11 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 c = diff_ex(c, diff_ex(flat_caps[l], flat_cap_cover[pid][size_t(l)]));
             append(cut[l], std::move(c));
         }
+    }
+    if (graded && !shells.empty()) {
+        const Patch &crest = patches.front();
+        for (int depth = 1; depth < courses; ++depth)
+            append(cut[crest.host - depth], crest.layer_footprint[courses - 1 - depth]);
     }
     // Hold-back: a held island leaves its layer (it is printed after its top's shell, see below). Only for a top that got a
     // shell: otherwise nothing would print it.
@@ -2776,7 +3670,34 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
             transition_z.push_back(float(layers[l]->print_z - zmin - 1e-4));
         }
     check_cancel();
-    const auto transition_sections = transition_z.empty() ? std::vector<ExPolygons>() : slice_mesh_ex(its, transition_z, sp);
+    auto transition_sections = transition_z.empty() ? std::vector<ExPolygons>() :
+        slice_mesh_ex(its, transition_z, sp, check_cancel);
+    // Thousands of overlapping head sweeps can make a single polygon union
+    // quadratic. Reduce nearby sweeps in groups, but never separate a hole
+    // from its parent contour. Final clearance still uses the original head.
+    const auto merge_corridor = [&](Polygons &masks) {
+        constexpr size_t batch = 64;
+        if (masks.size() <= 4 * batch ||
+            std::any_of(masks.begin(), masks.end(), [](const Polygon &p) { return p.area() <= 0.; }))
+            return union_ex(masks);
+        Polygons reduced, group;
+        group.reserve(batch);
+        for (Polygon &mask : masks) {
+            group.push_back(std::move(mask));
+            if (group.size() == batch) {
+                check_cancel();
+                append(reduced, union_(group));
+                group.clear();
+            }
+        }
+        append(reduced, std::move(group));
+        return union_ex(reduced);
+    };
+    out.transition_corridors.resize(layers.size());
+    out.transition_sections.resize(layers.size());
+    for (size_t l = 0; l < layers.size(); ++l)
+        if (transition_section_index[l] != size_t(-1))
+            out.transition_sections[l] = std::move(transition_sections.at(transition_section_index[l]));
     {
         std::atomic<size_t> nclipped(0);
         tbb::parallel_for(tbb::blocked_range<int>(0, int(layers.size())), [&](const tbb::blocked_range<int> &range) {
@@ -2795,7 +3716,7 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                 // so those conversions cannot leave an outward stair sliver.
                 // This does not relax the tool/material collision test.
                 const ExPolygons section = transition_section_index[l] == size_t(-1) ? ExPolygons() :
-                    offset_ex(transition_sections[transition_section_index[l]], -float(SCALED_EPSILON));
+                    offset_ex(out.transition_sections[l], -float(SCALED_EPSILON));
                 out.cut[l].clear();
                 bool any = false;
                 Polygons retained_regions;
@@ -2805,8 +3726,12 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
                     // A wide gantry band may sweep over another material or
                     // a disabled modifier. It is an obstacle, not permission
                     // to change that region's planar geometry.
-                    const ExPolygons seam = corridor == transition_corridors[l].end() ? ExPolygons() :
-                        closing_ex(union_ex(corridor->second), float(SCALED_EPSILON));
+                    ExPolygons seam;
+                    if (corridor != transition_corridors[l].end()) {
+                        auto &combined = out.transition_corridors[l][ri];
+                        combined = merge_corridor(corridor->second);
+                        seam = closing_ex(combined, float(SCALED_EPSILON));
+                    }
                     if (seam.empty() && intersection_ex(to_expolygons(layerm->slices.surfaces), base_cut).empty()) {
                         append(retained_regions, to_polygons(layerm->slices.surfaces));
                         continue;
@@ -2852,7 +3777,6 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
         });
         stats.clipped_layers = nclipped;
     }
-    out.transition_corridors = std::move(transition_corridors);
 
     // Held islands: after the shell of their top, one more child collection per layer (the G-code writes every child as its own
     // layer), flat at the layer's own print_z, on the island's layer below: walls and solid lines.
@@ -2971,7 +3895,9 @@ static NonplanarTopStats np_build(PrintObject &object, const sla::IndexedMesh &m
     BOOST_LOG_TRIVIAL(info) << "Nonplanar layers: " << stats.patches << " patch(es), " << stats.curved_layers << " curved layers, "
                             << stats.shell_paths << " shell paths, " << stats.clipped_layers << " clipped layers, max shell z "
                             << stats.max_shell_z << ", planar kept (no curved cover) " << stats.kept_planar_mm2 << " mm2; ms: analysis "
-                            << stats.ms_analysis << ", shells " << stats.ms_shells << ", clip " << stats.ms_clip;
+                            << stats.ms_analysis << ", shells " << stats.ms_shells << ", clip " << stats.ms_clip
+                            << "; grid " << ms(t_begin, t_grid) << ", patches " << ms(t_grid, t_patches)
+                            << ", clearance " << clr_ms << " (" << clr_calls << " calls, " << clr_passes << " passes)";
     return stats;
 }
 
@@ -3059,9 +3985,10 @@ struct SliceTransaction {
 class NativeClearanceLayer final : public Layer {
 public:
     std::shared_ptr<const ExPolygons> cut;
-    NativeClearanceLayer(const Layer &source, const ExPolygons &removed) :
+    const bool width_probe;
+    NativeClearanceLayer(const Layer &source, const ExPolygons &removed, bool width_only = false) :
         Layer(source.id(), const_cast<PrintObject *>(source.object()), source.height,
-              source.print_z, source.slice_z), cut(std::make_shared<ExPolygons>(removed))
+              source.print_z, source.slice_z), cut(std::make_shared<ExPolygons>(removed)), width_probe(width_only)
     {
         lower_layer = source.lower_layer;
         upper_layer = source.upper_layer;
@@ -3078,50 +4005,46 @@ public:
     ~NativeClearanceLayer() override = default;
 };
 
+bool nonplanar_width_probe(const Layer &layer)
+{
+    const auto *candidate = dynamic_cast<const NativeClearanceLayer *>(&layer);
+    return candidate && candidate->width_probe;
+}
+
 // A native bead can reach into the tool corridor from a centerline outside it.
 // Extend only the staircase correction by the measured native bead radius;
 // the true model section and all foreign material regions remain untouched.
-static void correct_native_transition_reach(PrintObject &object, NpCached &cached,
-                                            const indexed_triangle_set &mesh)
+static void correct_native_transition_reach(PrintObject &object, NpCached &cached, const CurvedTopProgress &progress)
 {
-    // Slice only active transition layers in one mesh traversal. Their order,
-    // float conversion and section parameters match the single-layer query;
-    // native perimeters still use each layer's current, corrected neighbors.
+    // Reuse the same unshrunk model sections as the transition preflight.
+    // Native perimeters still use each layer's current, corrected neighbors.
     std::vector<size_t> active_layers;
-    std::vector<float> section_z;
     for (size_t li = 0; li < cached.transition_corridors.size(); ++li) {
         if (cached.transition_corridors[li].empty()) continue;
         if (object.print()->canceled()) throw CanceledException();
         active_layers.push_back(li);
-        section_z.push_back(float(object.layers()[li]->print_z -
-            object.slicing_parameters().object_print_z_min - 1e-4));
     }
-    MeshSlicingParamsEx params;
-    params.closing_radius = object.config().slice_closing_radius.value;
-    const auto sections = section_z.empty() ? std::vector<ExPolygons>() :
-        slice_mesh_ex(mesh, section_z, params, [&object] {
-            if (object.print()->canceled()) throw CanceledException();
-        });
-    const ExPolygons empty_section;
     for (size_t index = 0; index < active_layers.size(); ++index) {
+        if (progress) progress(CurvedTopPhase::PrepareClearance, index, active_layers.size());
         if (object.print()->canceled()) throw CanceledException();
         const size_t li = active_layers[index];
         Layer &layer = *object.layers()[li];
-        NativeClearanceLayer native(layer, cached.cut.at(li));
+        NativeClearanceLayer native(layer, cached.cut.at(li), true);
         native.make_perimeters();
-        const ExPolygons &section = index < sections.size() ? sections[index] : empty_section;
+        const ExPolygons &section = cached.transition_sections.at(li);
         bool changed = false;
         for (const auto &[ri, corridor] : cached.transition_corridors[li]) {
             if (object.print()->canceled()) throw CanceledException();
             if (ri >= native.regions().size()) continue;
+            const LayerRegion &region = *native.regions()[ri];
             std::vector<const ExtrusionPath *> paths;
-            collect_paths(&native.regions()[ri]->perimeters, paths);
-            collect_paths(&native.regions()[ri]->thin_fills, paths);
+            collect_paths(&region.perimeters, paths);
+            collect_paths(&region.thin_fills, paths);
             double radius = 0.;
             for (const ExtrusionPath *path : paths)
                 if (std::isfinite(path->width)) radius = std::max(radius, 0.5 * path->width);
             if (radius <= 0.) continue;
-            const ExPolygons seam = offset_ex(union_ex(corridor), float(scale_(radius)), jtRound);
+            const ExPolygons seam = offset_ex(corridor, float(scale_(radius)), jtRound);
             Surfaces kept;
             for (const Surface &surface : layer.regions()[ri]->slices.surfaces) {
                 const ExPolygons removed = diff_ex(intersection_ex(surface.expolygon, seam), section);
@@ -3147,52 +4070,93 @@ static void correct_native_transition_reach(PrintObject &object, NpCached &cache
             layer.lslices_bboxes.push_back(get_extents(polygon));
     }
     cached.transition_corridors.clear();
+    cached.transition_sections.clear();
+}
+
+struct NativeBead {
+    PrintedToolpathObstacle obstacle;
+    std::optional<ExtrusionRole> variable_role;
+};
+
+// Offsetting and unioning footprints is as independent as generating the
+// native layer. Do both in its worker, retaining exact deposition order:
+// variable paths first, then the planar envelopes by bead height.
+static std::vector<NativeBead> native_beads(const Layer &layer, const ExPolygons &cut)
+{
+    NativeClearanceLayer native(layer, cut);
+    native.make_perimeters();
+    std::vector<NativeBead> beads;
+    std::map<double, Polygons> coverage;
+    for (const LayerRegion *region : native.regions()) {
+        std::vector<const ExtrusionPath *> paths;
+        collect_paths(&region->perimeters, paths);
+        collect_paths(&region->thin_fills, paths);
+        for (const ExtrusionPath *path : paths) {
+            if (path->z_contoured) {
+                // The writer uses the actual Z offsets at brick entrance
+                // ramps. Keep the low end distinct from the high end.
+                std::vector<Vec3d> points;
+                points.reserve(path->polyline.points.size());
+                for (const Point3 &point : path->polyline.points)
+                    points.emplace_back(unscale<double>(point.x()), unscale<double>(point.y()),
+                                        layer.print_z + unscale<double>(point.z()));
+                if (points.size() >= 2)
+                    beads.push_back({make_printed_toolpath_obstacle(points, path->width + 2. * EPSILON), path->role()});
+                continue;
+            }
+            double top = layer.print_z;
+            for (const Point3 &point : path->polyline.points)
+                top = std::max(top, layer.print_z + unscale<double>(point.z()));
+            append(coverage[top], path->polygons_covered_by_width(float(SCALED_EPSILON)));
+        }
+    }
+    for (const auto &[top, polygons] : coverage)
+        if (!polygons.empty())
+            beads.push_back({PrintedToolpathObstacle(top, union_(polygons)), std::nullopt});
+    return beads;
 }
 
 static bool shell_clearance_valid(const PrintObject &object, const NpCached &cached,
                                   const SequentialGantryGeometry &gantry, const indexed_triangle_set &mesh,
                                   std::string &failure, std::string &first_detailed_collision,
                                   std::vector<CurvedDomain> &rejected, std::vector<CurvedDomain> &rejected_owners,
-                                  NonplanarTopFailure &failure_kind,
-                                  bool refine_locally)
+                                  NonplanarTopFailure &failure_kind, std::shared_ptr<const NonplanarCollision> &witness,
+                                  bool refine_locally, const CurvedTopProgress &progress, bool model_only)
 {
     std::vector<const CurvedDomain *> failed_domains;
+    std::vector<bool> fully_rejected(cached.domains.size(), false);
     bool detailed_collision_reported = false;
     std::map<std::pair<size_t, std::string>, size_t> collision_counts;
-    const auto pass_begin = std::chrono::steady_clock::now();
-    auto last_report = pass_begin;
-    double native_seconds = 0., self_seconds = 0., deposition_seconds = 0., transition_seconds = 0.;
-    size_t native_layers = 0, self_queries = 0, deposition_queries = 0, transition_queries = 0;
-    const auto seconds_since = [](const auto &begin) {
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-    };
-    const auto report_timing = [&](size_t owner, bool force) {
-        if (!force && seconds_since(last_report) < 30.) return;
-        last_report = std::chrono::steady_clock::now();
-        BOOST_LOG_TRIVIAL(info) << "Curved clearance timing: owner " << owner << ", wall " << seconds_since(pass_begin) <<
-            "s, native " << native_seconds << "s/" << native_layers << ", self " << self_seconds << "s/" << self_queries <<
-            ", deposition " << deposition_seconds << "s/" << deposition_queries <<
-            ", transitions " << transition_seconds << "s/" << transition_queries;
-    };
-    auto reject_at = [&](const CurvedDomain *owner, const Vec3d &point, const Vec3d *start = nullptr, double width = 0.) {
+    auto reject_at = [&](const CurvedDomain *owner, const Vec3d &point, const Vec3d *start = nullptr, double width = 0., int course = -1) {
         if (owner == nullptr) {
             rejected.clear();
             return false;
         }
         const Point xy = Point::new_scale(point.x(), point.y());
         const CurvedDomain &domain = *owner;
-        CurvedDomain excluded = domain;
+        const size_t domain_index = size_t(owner - cached.domains.data());
+        if (fully_rejected[domain_index]) return true;
+        CurvedDomain excluded{{}, domain.min_z, domain.max_z, domain.layer};
         if (refine_locally && start != nullptr) {
             const Polyline segment(Points{Point::new_scale(start->x(), start->y()), xy});
-            const double radius = 0.5 * width + std::sqrt(2.) * cached.grid_pitch;
+            const double radius = 0.5 * width + cached.exclusion_padding;
+            // Sub-grid round caps otherwise leave thousands of nearly
+            // coincident edges in the next offset. Bound their chord error
+            // in mm and grow outwards by the same amount. This mask only
+            // selects candidates; it never alters the actual head sweep.
             excluded.footprint = intersection_ex(domain.footprint,
-                offset(Polylines{segment}, float(scale_(radius)), jtRound, DefaultLineMiterLimit, etOpenRound));
-            if (excluded.footprint.empty()) {
-                // A lifted/smoothed endpoint can be outside the raster
-                // ownership mask. Its known owner remains rejectable;
-                // unrelated patches must not be discarded with it.
-                excluded.footprint = domain.footprint;
-            }
+                offset(Polylines{segment}, float(scale_(radius + EPSILON)), jtRound, SCALED_EPSILON, etOpenRound));
+        }
+        // A transition failure, or a lifted segment outside its ownership
+        // mask, rejects the whole owner. More capsules cannot expand it.
+        const bool whole_domain = excluded.footprint.empty();
+        // Restoring a planar foundation under just the obstructed lower
+        // courses may save the roof. Rebuild and check the entire taper.
+        if (!whole_domain && model_only && cached.taper_rejected_courses && course >= 0 && course + 1 < cached.curved_layers)
+            excluded.first_allowed = course + 1;
+        if (whole_domain) {
+            fully_rejected[domain_index] = true;
+            excluded.footprint = domain.footprint;
         }
         const auto found = std::find(failed_domains.begin(), failed_domains.end(), &domain);
         if (found == failed_domains.end()) {
@@ -3204,37 +4168,104 @@ static bool shell_clearance_valid(const PrintObject &object, const NpCached &cac
         } else {
             // Collect independent exclusion capsules without repeatedly
             // re-clipping the growing union for every failed segment.
-            append(rejected[size_t(found - failed_domains.begin())].footprint,
-                   std::move(excluded.footprint));
+            CurvedDomain &previous = rejected[size_t(found - failed_domains.begin())];
+            previous.first_allowed = std::max(previous.first_allowed, excluded.first_allowed);
+            ExPolygons &footprint = previous.footprint;
+            if (whole_domain)
+                footprint = std::move(excluded.footprint);
+            else
+                footprint.insert(footprint.end(), std::make_move_iterator(excluded.footprint.begin()),
+                                  std::make_move_iterator(excluded.footprint.end()));
         }
         return true;
     };
     std::vector<PrintedToolpathObstacle> obstacles;
-    std::vector<const PrintedToolpathObstacle *> candidate_obstacles;
-    std::vector<size_t> candidate_indices;
+    // A later segment may replace a clipped window. Keep the selected
+    // window alive until that segment's exact query has completed.
+    struct Selection {
+        std::vector<const PrintedToolpathObstacle *> candidates;
+        std::vector<size_t> indices;
+        std::vector<std::shared_ptr<const PrintedToolpathObstacle>> windows;
+    };
+    constexpr size_t segment_batch = 8;
+    std::array<Selection, segment_batch> selections;
     // Entries are immutable after append; the selector caches their bounds,
     // never their addresses, and refreshes pointers after vector growth.
     ToolheadObstacleBroadphase obstacle_filter(gantry);
-    const auto deposition_collision = [&](const Vec3d &start, const Vec3d &end, double height) {
+    // A large native perimeter envelope can contain thousands of contours.
+    // Nearby sub-millimetre moves repeatedly query the same tiny part of it.
+    // Discard only vertices outside a box enclosing the full reachable sweep,
+    // using the same winding-preserving reduction as intersection_clipped().
+    // Keep sloped/variable-height beads and the exact collision tests intact.
+    struct LocalEnvelope {
+        BoundingBox window;
+        std::shared_ptr<const PrintedToolpathObstacle> obstacle;
+    };
+    std::unordered_map<size_t, LocalEnvelope> local_envelopes;
+    const NonplanarSelfClearance self_check(gantry);
+    const auto &band_bounds = self_check.bounds();
+    if (band_bounds.empty()) {
+        failure = "curved shell has invalid toolhead geometry";
+        rejected.clear();
+        return false;
+    }
+    const auto select_obstacles = [&](const Vec3d &start, const Vec3d &end, Selection &selection) {
+        auto &[candidate_obstacles, candidate_indices, windows] = selection;
+        windows.clear();
+        obstacle_filter.select(start, end, obstacles, candidate_obstacles, candidate_indices);
+        if (local_envelopes.size() > 64) local_envelopes.clear();
+        const double low_z = std::min(start.z(), end.z());
+        const Point from = Point::new_scale(start.x(), start.y()), to = Point::new_scale(end.x(), end.y());
+        for (size_t i = 0; i < candidate_obstacles.size(); ++i) {
+            const auto &source = *candidate_obstacles[i];
+            if (source.line_width != 0. || source.polygons.empty() ||
+                (source.polygons.size() < 8 && source.polygons.front().points.size() < 128))
+                continue;
+            BoundingBox query;
+            for (size_t j = 0; j < band_bounds.size(); ++j) {
+                if (low_z + gantry.slices[j].height > source.top_z + EPSILON) continue;
+                query.merge(band_bounds[j].min + from);
+                query.merge(band_bounds[j].max + from);
+                query.merge(band_bounds[j].min + to);
+                query.merge(band_bounds[j].max + to);
+            }
+            if (!query.defined) continue;
+            query.offset(SCALED_EPSILON + 3);
+            auto &local = local_envelopes[candidate_indices[i]];
+            if (!local.window.defined || !local.window.contains(query)) {
+                local.window = query;
+                local.window.offset(scale_(4.));
+                auto clip = ClipperUtils::clip_clipper_polygons_with_subject_bbox(source.polygons, local.window);
+                clip.erase(std::remove_if(clip.begin(), clip.end(), [](const Polygon &p) {
+                    return p.points.size() < 3;
+                }), clip.end());
+                local.obstacle = std::make_shared<PrintedToolpathObstacle>(source.top_z, std::move(clip));
+            }
+            if (model_only && refine_locally) windows.push_back(local.obstacle);
+            candidate_obstacles[i] = local.obstacle.get();
+        }
+    };
+    const auto deposition_collision = [&](const Vec3d &start, const Vec3d &end, double height,
+                                           const Selection &selection) {
         if (gantry.empty() || !start.allFinite() || !end.allFinite() || !std::isfinite(height) || height <= 0.)
             return check_nonplanar_deposition_clearance(start, end, gantry, obstacles, height);
-        obstacle_filter.select(start, end, obstacles, candidate_obstacles, candidate_indices);
-        auto hit = check_nonplanar_deposition_clearance(start, end, gantry, candidate_obstacles, height);
+        auto hit = check_nonplanar_deposition_clearance(start, end, gantry, selection.candidates, height);
         if (hit) {
-            if (hit.obstacle_index >= candidate_indices.size())
+            if (hit.obstacle_index >= selection.indices.size())
                 return check_nonplanar_deposition_clearance(start, end, gantry, obstacles, height);
-            hit.obstacle_index = candidate_indices[hit.obstacle_index];
+            hit.obstacle_index = selection.indices[hit.obstacle_index];
         }
         return hit;
     };
     const auto departure_collision = [&](const Vec3d &start, const Vec3d &end,
                                          const Vec3d &endpoint, double height) {
-        obstacle_filter.select(start, end, obstacles, candidate_obstacles, candidate_indices);
-        auto hit = check_nonplanar_departure_clearance(start, end, endpoint, gantry, candidate_obstacles, height);
+        auto &selection = selections.front();
+        select_obstacles(start, end, selection);
+        auto hit = check_nonplanar_departure_clearance(start, end, endpoint, gantry, selection.candidates, height);
         if (hit) {
-            if (hit.obstacle_index >= candidate_indices.size())
+            if (hit.obstacle_index >= selection.indices.size())
                 return check_nonplanar_departure_clearance(start, end, endpoint, gantry, obstacles, height);
-            hit.obstacle_index = candidate_indices[hit.obstacle_index];
+            hit.obstacle_index = selection.indices[hit.obstacle_index];
         }
         return hit;
     };
@@ -3249,34 +4280,76 @@ static bool shell_clearance_valid(const PrintObject &object, const NpCached &cac
     const PrintConfig &config = object.print()->config();
     const double maximum_z = config.nonplanar_virtual_max_z.value > 0. ?
         std::min(config.printable_height.value, config.nonplanar_virtual_max_z.value) : config.printable_height.value;
-    double lowest_shell_z = std::numeric_limits<double>::max();
-    size_t last_owner = 0;
+    std::vector<double> lowest_remaining_z(object.layers().size(), std::numeric_limits<double>::infinity());
+    size_t last_owner = 0, path_count = 0, paths_checked = 0;
     for (const auto &shell : cached.shells) {
         last_owner = std::max(last_owner, shell.layer);
         std::vector<const ExtrusionPath *> paths;
         collect_paths(shell.shell.get(), paths);
+        path_count += paths.size();
         for (const ExtrusionPath *path : paths)
             for (const Point3 &point : path->polyline.points)
-                lowest_shell_z = std::min(lowest_shell_z, object.layers()[shell.layer]->print_z +
-                                                        unscale<double>(point.z()));
+                lowest_remaining_z[shell.layer] = std::min(lowest_remaining_z[shell.layer],
+                    object.layers()[shell.layer]->print_z + unscale<double>(point.z()));
     }
+    for (size_t li = last_owner; li > 0; --li)
+        lowest_remaining_z[li - 1] = std::min(lowest_remaining_z[li - 1], lowest_remaining_z[li]);
+    // These clones only read the final corrected neighbours. Generate native
+    // perimeters (often most of this check) concurrently, but consume them and
+    // report errors in deposition order. Keep at most four clones alive.
+    constexpr size_t native_batch = 4;
+    std::array<std::vector<NativeBead>, native_batch> prepared;
+    std::array<std::exception_ptr, native_batch> native_errors;
+    const auto needs_native = [&](size_t li) {
+        const Layer &layer = *object.layers()[li];
+        return !model_only && !layer.lslices.empty() &&
+            (!cached.cut.at(li).empty() || layer.print_z + layer.height >= lowest_remaining_z[li] - EPSILON);
+    };
+    std::vector<size_t> native_layers_needed;
+    for (size_t i = 0; i <= last_owner; ++i)
+        if (needs_native(i)) native_layers_needed.push_back(i);
+    size_t next_native = 0;
     for (size_t li = 0; li <= last_owner && li < object.layers().size(); ++li) {
         if (object.print()->canceled()) throw CanceledException();
+        const bool with_native = next_native < native_layers_needed.size() && native_layers_needed[next_native] == li;
+        if (with_native && next_native % native_batch == 0) {
+            const size_t end = std::min(native_layers_needed.size(), next_native + native_batch);
+            size_t completed = next_native;
+            std::mutex report_mutex;
+            if (progress) progress(CurvedTopPhase::NativeWalls, completed, native_layers_needed.size());
+            tbb::parallel_for(next_native, end, [&](size_t j) {
+                const size_t i = native_layers_needed[j];
+                try {
+                    prepared[j % native_batch] = native_beads(*object.layers()[i], cached.cut.at(i));
+                } catch (const InvalidArgument &) {
+                    native_errors[j % native_batch] = std::current_exception();
+                }
+                if (progress) {
+                    std::lock_guard<std::mutex> lock(report_mutex);
+                    progress(CurvedTopPhase::NativeWalls, ++completed, native_layers_needed.size());
+                }
+            });
+        }
         // Ordinary paths between owner layers are routed by the G-code writer;
         // only shell-to-shell transitions on this layer are ordered here.
         have_previous = false;
         const Layer &layer = *object.layers()[li];
         if (!layer.lslices.empty()) {
-            obstacles.emplace_back(layer.print_z, to_polygons(layer.lslices));
+            if (model_only && !cached.transition_corridors[li].empty())
+                obstacles.emplace_back(layer.print_z, to_polygons(intersection_ex(layer.lslices, cached.transition_sections[li])));
+            else
+                obstacles.emplace_back(layer.print_z, to_polygons(layer.lslices));
             planar_obstacles.push_back(true);
             obstacle_sources.push_back("slice envelope");
-            // Lower courses cannot meet the nozzle. One native layer of headroom
-            // includes raised brick perimeters; actual path Z is retained below.
-            if (layer.print_z + layer.height >= lowest_shell_z - EPSILON) {
-                const auto native_begin = std::chrono::steady_clock::now();
-                NativeClearanceLayer native(layer, cached.cut.at(li));
+            // A native layer can only obstruct the current or a later shell.
+            // Their connecting routes never descend below either endpoint.
+            // One native layer of headroom includes raised brick perimeters.
+            // Still validate native topology wherever the shell clipped it.
+            if (with_native) {
+                const size_t slot = next_native++ % native_batch;
+                auto native = std::move(prepared[slot]);
                 try {
-                    native.make_perimeters();
+                    if (native_errors[slot]) std::rethrow_exception(native_errors[slot]);
                 } catch (const InvalidArgument &error) {
                     failure = "native perimeter generation could not validate the clipped curved foundation at layer " +
                         std::to_string(li) + ": " +
@@ -3285,52 +4358,16 @@ static bool shell_clearance_valid(const PrintObject &object, const NpCached &cac
                     rejected.clear();
                     return false;
                 }
-                // A raised brick perimeter must not raise the obstacle height
-                // of every ordinary perimeter on this layer. Keep each path's
-                // full-width envelope at its own conservative maximum Z.
-                std::map<double, Polygons> bead_coverage;
-                for (const LayerRegion *region : native.regions()) {
-                    std::vector<const ExtrusionPath *> paths;
-                    collect_paths(&region->perimeters, paths);
-                    collect_paths(&region->thin_fills, paths);
-                    for (const ExtrusionPath *path : paths) {
-                        if (path->z_contoured) {
-                            std::vector<Vec3d> points;
-                            points.reserve(path->polyline.points.size());
-                            for (const Point3 &point : path->polyline.points)
-                                points.emplace_back(unscale<double>(point.x()), unscale<double>(point.y()),
-                                    layer.print_z + unscale<double>(point.z()));
-                            if (points.size() >= 2) {
-                                // Brick entrance ramps use these exact stored Z
-                                // offsets in the writer. Do not raise their low
-                                // end to the highest bead elsewhere on the path.
-                                obstacles.push_back(make_printed_toolpath_obstacle(points, path->width + 2. * EPSILON));
-                                native_bead_obstacles.push_back(obstacles.back());
-                                native_bead_sources.push_back("layer " + std::to_string(li) + ", " +
-                                    ExtrusionEntity::role_to_string(path->role()) + ", variable Z");
-                                planar_obstacles.push_back(false);
-                                obstacle_sources.push_back("native 3D bead");
-                                printed_top = std::max(printed_top, obstacles.back().top_z);
-                            }
-                            continue;
-                        }
-                        double bead_top = layer.print_z;
-                        for (const Point3 &point : path->polyline.points)
-                            bead_top = std::max(bead_top, layer.print_z + unscale<double>(point.z()));
-                        append(bead_coverage[bead_top], path->polygons_covered_by_width(float(SCALED_EPSILON)));
-                    }
-                }
-                for (const auto &[bead_top, coverage] : bead_coverage) {
-                    if (coverage.empty()) continue;
-                    obstacles.emplace_back(bead_top, union_(coverage));
+                for (NativeBead &bead : native) {
+                    obstacles.push_back(std::move(bead.obstacle));
                     native_bead_obstacles.push_back(obstacles.back());
-                    native_bead_sources.push_back("layer " + std::to_string(li) + ", flat perimeter/thin-fill envelope");
-                    planar_obstacles.push_back(true);
-                    obstacle_sources.push_back("native bead");
-                    printed_top = std::max(printed_top, bead_top);
+                    native_bead_sources.push_back("layer " + std::to_string(li) + ", " +
+                        (bead.variable_role ? ExtrusionEntity::role_to_string(*bead.variable_role) + ", variable Z" :
+                                              "flat perimeter/thin-fill envelope"));
+                    planar_obstacles.push_back(!bead.variable_role);
+                    obstacle_sources.push_back(bead.variable_role ? "native 3D bead" : "native bead");
+                    printed_top = std::max(printed_top, obstacles.back().top_z);
                 }
-                native_seconds += seconds_since(native_begin);
-                ++native_layers;
             }
         }
         printed_top = std::max(printed_top, layer.print_z);
@@ -3339,6 +4376,7 @@ static bool shell_clearance_valid(const PrintObject &object, const NpCached &cac
             std::vector<const ExtrusionPath *> paths;
             collect_paths(shell.shell.get(), paths);
             for (const ExtrusionPath *path : paths) {
+                if (progress) progress(CurvedTopPhase::CheckClearance, paths_checked++, path_count);
                 if (object.print()->canceled()) throw CanceledException();
                 std::vector<Vec3d> points;
                 for (const Point3 &p : path->polyline.points)
@@ -3354,20 +4392,16 @@ static bool shell_clearance_valid(const PrintObject &object, const NpCached &cac
                 size_t collision_segment = 0;
                 const auto provenance = cached.path_domains.find(path);
                 const CurvedDomain *owner = provenance != cached.path_domains.end() &&
-                    provenance->second < cached.domains.size() && cached.domains[provenance->second].layer == li ?
-                    &cached.domains[provenance->second] : nullptr;
-                const bool already_rejected = !refine_locally && owner != nullptr &&
-                    std::find(failed_domains.begin(), failed_domains.end(), owner) != failed_domains.end();
+                    provenance->second.domain < cached.domains.size() && cached.domains[provenance->second.domain].layer == li ?
+                    &cached.domains[provenance->second.domain] : nullptr;
+                const bool already_rejected = owner != nullptr && fully_rejected[size_t(owner - cached.domains.data())];
                 std::vector<size_t> failed_segments;
                 bool self_collision = false;
-                if (!already_rejected) {
-                    const auto self_begin = std::chrono::steady_clock::now();
-                    collision = check_toolpath_self_clearance(points, path->width, gantry, path->height,
+                if (!model_only && !already_rejected) {
+                    collision = self_check.check(points, path->width, path->height,
                         &collision_segment, [&object] {
                             if (object.print()->canceled()) throw CanceledException();
                         });
-                    self_seconds += seconds_since(self_begin);
-                    ++self_queries;
                     if (collision) {
                         if (collision_segment == 0 || collision_segment >= points.size()) {
                             failure = "curved shell has invalid self-clearance geometry";
@@ -3379,20 +4413,46 @@ static bool shell_clearance_valid(const PrintObject &object, const NpCached &cac
                         ++collision_counts[{collision.slice_index, "own curved path prefix"}];
                     }
                 }
-                for (size_t i = 1; !already_rejected && i < points.size() && (!collision || refine_locally); ++i) {
-                    if (object.print()->canceled()) throw CanceledException();
-                    const auto deposition_begin = std::chrono::steady_clock::now();
-                    const auto hit = deposition_collision(points[i-1], points[i], path->height);
-                    deposition_seconds += seconds_since(deposition_begin);
-                    ++deposition_queries;
-                    if (hit) {
+                // Only the model preflight has immutable polygons (no lazy
+                // bead footprints). Local refinement always checks every
+                // segment. Select windows and consume results in source
+                // order so parallelism cannot alter witnesses or retries.
+                for (size_t i = 1; !already_rejected && i < points.size() && (!collision || refine_locally);) {
+                    const size_t count = model_only && refine_locally ? std::min(segment_batch, points.size() - i) : 1;
+                    std::array<ToolheadCollision, segment_batch> hits;
+                    for (size_t j = 0; j < count; ++j) {
+                        if (object.print()->canceled()) throw CanceledException();
+                        select_obstacles(points[i+j-1], points[i+j], selections[j]);
+                    }
+                    const auto check_segment = [&](size_t j) {
+                        hits[j] = deposition_collision(points[i+j-1], points[i+j], path->height, selections[j]);
+                    };
+                    if (count == 1)
+                        check_segment(0);
+                    else
+                        tbb::parallel_for(size_t(0), count, check_segment);
+                    for (size_t j = 0; j < count; ++j) {
+                        const auto &hit = hits[j];
+                        if (!hit) continue;
                         ++collision_counts[{hit.slice_index, hit.obstacle_index < obstacle_sources.size() ?
                             obstacle_sources[hit.obstacle_index] : "unknown"}];
-                        failed_segments.push_back(i);
-                        if (!collision) { collision = hit; collision_segment = i; }
+                        failed_segments.push_back(i + j);
+                        if (!collision) { collision = hit; collision_segment = i + j; }
                     }
+                    i += count;
                 }
                 if (collision) {
+                    if (!witness && collision_segment > 0 && collision_segment < points.size()) {
+                        const auto keep = [&](const PrintedToolpathObstacle &obstacle) {
+                            witness = std::make_shared<NonplanarCollision>(points[collision_segment - 1],
+                                points[collision_segment], gantry, collision.slice_index, obstacle);
+                        };
+                        if (self_collision && collision.obstacle_index < points.size() - 1)
+                            keep(make_printed_toolpath_obstacle({points[collision.obstacle_index],
+                                points[collision.obstacle_index + 1]}, path->width));
+                        else if (!self_collision && collision.obstacle_index < obstacles.size())
+                            keep(obstacles[collision.obstacle_index]);
+                    }
                     if (self_collision) {
                         failure = "curved shell intersects its own earlier extrusion at owner layer " +
                             std::to_string(li) + ", segment " + std::to_string(collision_segment) +
@@ -3410,7 +4470,7 @@ static bool shell_clearance_valid(const PrintObject &object, const NpCached &cac
                         std::to_string(points[collision_segment].y()) + ", segment start Z " +
                         std::to_string(points[collision_segment - 1].z()) + ", path height " +
                         std::to_string(path->height) + ", role " + ExtrusionEntity::role_to_string(path->role());
-                    if (!self_collision && !detailed_collision_reported && collision.obstacle_index < planar_obstacles.size() &&
+                    if (!model_only && !self_collision && !detailed_collision_reported && collision.obstacle_index < planar_obstacles.size() &&
                         planar_obstacles[collision.obstacle_index]) {
                         detailed_collision_reported = true;
                         // Distinguish a discretized stair from real neighboring
@@ -3447,14 +4507,20 @@ static bool shell_clearance_valid(const PrintObject &object, const NpCached &cac
                             first_detailed_collision = failure;
                     }
                     for (size_t segment : failed_segments)
-                        if (!reject_at(owner, points[segment], &points[segment - 1], path->width)) return false;
+                        if (!reject_at(owner, points[segment], &points[segment - 1], path->width,
+                                       owner ? provenance->second.course : -1)) return false;
                 }
+                if (model_only)
+                    continue;
                 ToolheadCollision travel_collision;
                 bool travel_failed = false;
                 Vec3d rejected_start = Vec3d::Zero(), rejected_end = Vec3d::Zero();
-                const auto transition_begin = std::chrono::steady_clock::now();
-                if (!already_rejected && !collision && have_previous) ++transition_queries;
-                if (!already_rejected && !collision && have_previous && plan_nonplanar_transition(previous, points.front(), printed_top,
+                // One rejection rolls back the complete candidate. Continue
+                // collecting independent deposition failures for the retry,
+                // but don't plan thousands of travels that won't be used.
+                // An accepted pass checks every connection from scratch.
+                const bool check_travel = failed_domains.empty() && have_previous;
+                if (check_travel && plan_nonplanar_transition(previous, points.front(), printed_top,
                         maximum_z, 0.2,
                         [&](const Vec3d &a, const Vec3d &b) {
                             ToolheadCollision hit = departure_collision(a, b, previous, previous_height);
@@ -3474,7 +4540,6 @@ static bool shell_clearance_valid(const PrintObject &object, const NpCached &cac
                         ", gantry band " + std::to_string(travel_collision.slice_index);
                     if (!reject_at(owner, points.front())) return false;
                 }
-                transition_seconds += seconds_since(transition_begin);
                 // Keep every candidate bead as an obstacle, even in a rejected
                 // domain. This pass never certifies a partly failed candidate;
                 // all rejected areas are restored and the whole plan rechecked.
@@ -3489,21 +4554,169 @@ static bool shell_clearance_valid(const PrintObject &object, const NpCached &cac
                 // impossible departure: this entire pass is rolled back and
                 // the remaining paths and their new connections are rechecked.
                 have_previous = !already_rejected && !collision && !travel_failed;
-                report_timing(li, false);
             }
         }
     }
-    for (CurvedDomain &domain : rejected)
-        domain.footprint = union_ex(domain.footprint);
+    // Thousands of small failed segments can belong to different patches.
+    // Process independent owners together, keeping every owner's entire
+    // polygon input and its ordering unchanged. Bound concurrent Clipper
+    // allocations, just as for the native wall batch above.
+    const size_t workers = std::min(native_batch, rejected.size());
+    tbb::parallel_for(size_t(0), workers, [&](size_t worker) {
+        for (size_t i = worker; i < rejected.size(); i += workers) {
+            if (object.print()->canceled()) throw CanceledException();
+            rejected[i].footprint = union_ex(rejected[i].footprint);
+        }
+    });
     for (const auto &[source, count] : collision_counts)
         BOOST_LOG_TRIVIAL(info) << "Curved clearance collisions: band " << source.first << ", " <<
             source.second << ", segments " << count;
-    report_timing(last_owner, true);
+    if (progress) progress(CurvedTopPhase::CheckClearance, path_count, path_count);
     return failed_domains.empty();
 }
 
+// A band is only a conservative ordering device. Near a crest the contact
+// limit may allow more of one stroke to run continuously. Join contiguous
+// pieces of one lifted line only after testing every inverted dependency:
+// delaying an early piece adds obstacles to it, advancing a late piece
+// adds an obstacle to the intervening beads. Preserve entry and exit.
+// No XYZ segment or flow moves to a different road. The ordinary full
+// check below still validates deposition, self-contact and all new travels.
+static void join_finishing_strokes(NonplanarBandSchedule &schedule, double owner_z,
+                                   const SequentialGantryGeometry &gantry, const NonplanarSelfClearance &head, double quantum,
+                                   const std::function<void()> &cancel, bool graded)
+{
+    auto &paths = schedule.paths;
+    if (schedule.band_height <= 0. || paths.size() < 3) return;
+    const double margin = 2. * quantum + 8. * SCALING_FACTOR;
+    const auto at = [owner_z](const Point3 &p) {
+        return Vec3d(unscale<double>(p.x()), unscale<double>(p.y()), owner_z + unscale<double>(p.z()));
+    };
+    // Bound work even for a dense surface full of short moves.
+    size_t budget = 8000000;
+    struct Extent {
+        BoundingBox box;
+        coord_t low = std::numeric_limits<coord_t>::max();
+        coord_t high = std::numeric_limits<coord_t>::lowest();
+        void add(const ExtrusionPath &path) {
+            for (const Point3 &p : path.polyline.points) {
+                box.merge(p.to_point());
+                low = std::min(low, p.z());
+                high = std::max(high, p.z());
+            }
+        }
+    };
+    std::vector<Extent> bounds(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) bounds[i].add(paths[i].path);
+    std::vector<PrintedToolpathObstacle> obstacles;
+    const auto clear_after = [&](size_t next, size_t previous) {
+        if (budget == 0) return false;
+        --budget;
+        const auto &piece = paths[next].path, &other = paths[previous].path;
+        const double height = unscale<double>(bounds[previous].high) - unscale<double>(bounds[next].low) + margin;
+        if (height < schedule.band_height) return true;
+        BoundingBox near = bounds[next].box;
+        near.offset(coord_t(scale_(head.maximum_xy_reach(height) + .5 * other.width + margin)));
+        if (!near.overlap(bounds[previous].box)) return true;
+        const auto &line = other.polyline.points, &points = piece.polyline.points;
+        if (budget / (line.size() - 1) < points.size() - 1) return false;
+        budget -= (line.size() - 1) * (points.size() - 1);
+        obstacles.clear();
+        const Vec3d pad(0., 0., margin);
+        for (size_t s = 1; s < line.size(); ++s)
+            obstacles.push_back(make_printed_toolpath_obstacle(
+                {at(line[s - 1]) + pad, at(line[s]) + pad}, other.width + 2. * margin));
+        for (size_t s = 1; s < points.size(); ++s)
+            if (check_nonplanar_deposition_clearance(at(points[s - 1]), at(points[s]), gantry, obstacles, piece.height))
+                return false;
+        return true;
+    };
+    std::vector<bool> joined(paths.size(), false);
+    for (size_t i = paths.size() - 1; i-- > 1 && budget > 0;) {
+        cancel();
+        const auto &piece = paths[i].path;
+        if (piece.role() != erTopSolidInfill && !graded) continue;
+        const auto &points = piece.polyline.points;
+        size_t j = i + 1;
+        for (; j < paths.size() && budget > 0; ++j) {
+            --budget;
+            if (joined[j] || paths[j].source_index != paths[i].source_index) continue;
+            const auto &other = paths[j].path.polyline.points;
+            if (points.front() == other.back() || points.back() == other.front()) break;
+        }
+        if (j == paths.size() || budget == 0) continue;
+        const bool follow = points.front() == paths[j].path.polyline.points.back();
+        if (follow && (j + 1 == paths.size() || !clear_after(i, j))) continue;
+        bool postpone = true, advance = j + 1 < paths.size();
+        for (size_t k = i + 1; k < j && (postpone || advance); ++k) {
+            if (joined[k]) continue;
+            postpone = postpone && clear_after(i, k);
+            advance = advance && clear_after(k, j);
+        }
+        if (!postpone && !advance) continue;
+        const size_t dst = postpone ? j : i, src = postpone ? i : j;
+        auto &to = paths[dst].path;
+        const auto &from = paths[src].path;
+        auto &out = to.polyline.points;
+        const auto &add = from.polyline.points;
+        // Keep the original direction even when both ends of a closed
+        // stroke meet; the tested fragment order fixes its starting point.
+        if (postpone == follow) {
+            out.insert(out.end(), add.begin() + 1, add.end());
+            to.np_flow.insert(to.np_flow.end(), from.np_flow.begin(), from.np_flow.end());
+        } else {
+            out.insert(out.begin(), add.begin(), add.end() - 1);
+            to.np_flow.insert(to.np_flow.begin(), from.np_flow.begin(), from.np_flow.end());
+        }
+        bounds[dst].add(from);
+        joined[src] = true;
+    }
+    size_t retained = 0;
+    for (size_t i = 0; i < paths.size(); ++i)
+        if (!joined[i]) {
+            if (retained != i) paths[retained] = std::move(paths[i]);
+            bounds[retained] = bounds[i];
+            ++retained;
+        }
+    paths.erase(paths.begin() + retained, paths.end());
+    if (!graded) return;
+
+    // A low-to-high band can alternate between both shoulders of a long
+    // crown. Moving a stroke earlier changes *three* connectors. Keep
+    // nearby strokes together and don't trade them for more long jumps.
+    const auto link = [&](size_t a, size_t b, int &jumps) {
+        const auto &next = paths[b].path;
+        const Vec3d delta = at(paths[a].path.polyline.points.back()) - at(next.polyline.points.front());
+        const double length = delta.norm();
+        if (length >= 2. * next.width || std::abs(delta.z()) > next.height) ++jumps;
+        return length;
+    };
+    for (size_t i = 1; i + 2 < paths.size() && budget; ++i) {
+        cancel();
+        size_t best = i;
+        double saving = 0.;
+        for (size_t j = i + 1; j < std::min(paths.size() - 1, i + 64) && budget; ++j) {
+            --budget;
+            int before = 0, after = 0;
+            const double old_length = link(i - 1, i, before) + link(j - 1, j, before) + link(j, j + 1, before);
+            const double new_length = link(i - 1, j, after) + link(j, i, after) + link(j - 1, j + 1, after);
+            if (after > before || old_length - new_length <= saving + quantum) continue;
+            size_t k = i;
+            while (k < j && clear_after(k, j)) ++k;
+            if (k == j) {
+                best = j;
+                saving = old_length - new_length;
+            }
+        }
+        if (best != i) {
+            std::rotate(paths.begin() + i, paths.begin() + best, paths.begin() + best + 1);
+            std::rotate(bounds.begin() + i, bounds.begin() + best, bounds.begin() + best + 1);
+        }
+    }
+}
+
 static void repair_self_colliding_courses(const PrintObject &object, NpCached &cached,
-                                          const SequentialGantryGeometry &gantry)
+                                          const SequentialGantryGeometry &gantry, const CurvedTopProgress &progress)
 {
     // This repair only changes ordering inside one Cartesian curved course.
     // Other frames and ironing retain their existing handling and safety gates.
@@ -3515,89 +4728,443 @@ static void repair_self_colliding_courses(const PrintObject &object, NpCached &c
     const auto cancel = [&object] {
         if (object.print()->canceled()) throw CanceledException();
     };
-    for (NpCached::Shell &shell : cached.shells) {
-        const double owner_z = object.layers()[shell.layer]->print_z;
+    struct Course {
+        size_t layer;
+        ExtrusionEntityCollection *paths;
+    };
+    std::vector<Course> courses;
+    for (const NpCached::Shell &shell : cached.shells)
         for (ExtrusionEntity *entity : shell.shell->entities) {
             cancel();
             auto *course = dynamic_cast<ExtrusionEntityCollection *>(entity);
-            if (!course || !course->no_sort) continue;
-            std::vector<const ExtrusionPath *> paths;
-            std::vector<size_t> domains;
-            const size_t fragment_budget = std::min(max_course_fragments, remaining_fragments);
-            size_t source_segments = 0;
-            bool eligible = true;
-            for (const ExtrusionEntity *child : course->entities) {
+            if (course && course->no_sort) courses.push_back({shell.layer, course});
+        }
+    struct Repair {
+        std::vector<NpCached::Origin> domains;
+        NonplanarBandSchedule schedule;
+    };
+    const NonplanarSelfClearance self_check(gantry);
+    const auto plan = [&](const Course &course, size_t fragment_budget) -> std::optional<Repair> {
+        const double owner_z = object.layers()[course.layer]->print_z;
+        std::vector<const ExtrusionPath *> paths;
+        std::vector<NpCached::Origin> domains;
+        size_t source_segments = 0;
+        for (const ExtrusionEntity *child : course.paths->entities) {
+            cancel();
+            const auto *path = dynamic_cast<const ExtrusionPath *>(child);
+            if (!path || !path->nonplanar_shell || path->role() == erIroning) return std::nullopt;
+            if (path->polyline.points.size() < 2 ||
+                path->polyline.points.size() - 1 > fragment_budget - source_segments) return std::nullopt;
+            source_segments += path->polyline.points.size() - 1;
+            const auto &owners = std::as_const(cached.path_domains);
+            const auto owner = owners.find(path);
+            if (owner == owners.end() || owner->second.domain >= cached.domains.size() ||
+                cached.domains[owner->second.domain].layer != course.layer) return std::nullopt;
+            paths.push_back(path);
+            domains.push_back(owner->second);
+        }
+        if (paths.empty() || paths.size() > fragment_budget) return std::nullopt;
+        bool self_collision = false;
+        for (const ExtrusionPath *path : paths) {
+            std::vector<Vec3d> points;
+            points.reserve(path->polyline.points.size());
+            for (const Point3 &point : path->polyline.points) {
                 cancel();
-                const auto *path = dynamic_cast<const ExtrusionPath *>(child);
-                if (!path || !path->nonplanar_shell || path->role() == erIroning) { eligible = false; break; }
-                if (path->polyline.points.size() < 2 ||
-                    path->polyline.points.size() - 1 > fragment_budget - source_segments) { eligible = false; break; }
-                source_segments += path->polyline.points.size() - 1;
-                const auto owner = cached.path_domains.find(path);
-                if (owner == cached.path_domains.end() || owner->second >= cached.domains.size() ||
-                    cached.domains[owner->second].layer != shell.layer) { eligible = false; break; }
-                paths.push_back(path);
-                domains.push_back(owner->second);
+                points.emplace_back(unscale<double>(point.x()), unscale<double>(point.y()),
+                                    owner_z + unscale<double>(point.z()));
             }
-            if (!eligible || paths.empty() || paths.size() > fragment_budget) continue;
-            bool self_collision = false;
-            for (const ExtrusionPath *path : paths) {
-                std::vector<Vec3d> points;
-                points.reserve(path->polyline.points.size());
-                for (const Point3 &point : path->polyline.points) {
-                    cancel();
-                    points.emplace_back(unscale<double>(point.x()), unscale<double>(point.y()),
-                                        owner_z + unscale<double>(point.z()));
-                }
-                size_t segment = 0;
-                if (check_toolpath_self_clearance(points, path->width, gantry, path->height, &segment, cancel)) {
-                    self_collision = segment > 0;
-                    break;
-                }
+            size_t segment = 0;
+            if (self_check.check(points, path->width, path->height, &segment, cancel)) {
+                self_collision = segment > 0;
+                break;
             }
-            if (!self_collision && paths.size() > 1) {
-                constexpr size_t max_course_pairs = 262144;
-                const auto interpath_collision = nonplanar_course_has_interpath_collision(
-                    paths, owner_z, gantry, fragment_budget, max_course_pairs, cancel);
-                self_collision = interpath_collision.value_or(false);
-            }
-            if (!self_collision) continue;
-            auto schedule = schedule_nonplanar_course_bands(paths, owner_z, gantry, quantum,
-                fragment_budget, cancel);
-            if (!schedule || schedule->paths.empty() || schedule->paths.size() > fragment_budget) continue;
+        }
+        if (!self_collision && paths.size() > 1) {
+            constexpr size_t max_course_pairs = 262144;
+            const auto interpath_collision = nonplanar_course_has_interpath_collision(
+                paths, owner_z, gantry, fragment_budget, max_course_pairs, cancel);
+            self_collision = interpath_collision.value_or(false);
+        }
+        if (!self_collision) return std::nullopt;
+        auto schedule = schedule_nonplanar_course_bands(paths, owner_z, gantry, quantum,
+            fragment_budget, cancel);
+        if (!schedule || schedule->paths.empty() || schedule->paths.size() > fragment_budget ||
+            std::any_of(schedule->paths.begin(), schedule->paths.end(),
+                [&](const auto &fragment) { return fragment.source_index >= domains.size(); })) return std::nullopt;
+        if (cached.curved_layers == 1 && cached.taper_rejected_courses)
+            join_finishing_strokes(*schedule, owner_z, gantry, self_check, quantum, cancel, cached.graded_courses > 0);
+        return Repair{std::move(domains), std::move(*schedule)};
+    };
 
+    // Prepare independent repairs concurrently only while each worker is
+    // guaranteed the same budget it would receive in serial order. Apply in
+    // original course order, retaining ownership and exact acceptance checks.
+    for (size_t first = 0; first < courses.size() && remaining_fragments > 0;) {
+        if (progress) progress(CurvedTopPhase::RepairCourses, first, courses.size());
+        const size_t count = std::min({size_t(4), courses.size() - first,
+                                       std::max(size_t(1), remaining_fragments / max_course_fragments)});
+        const size_t budget = std::min(max_course_fragments, remaining_fragments);
+        std::array<std::optional<Repair>, 4> repairs;
+        if (count == 1)
+            repairs[0] = plan(courses[first], budget);
+        else
+            tbb::parallel_for(size_t(0), count, [&](size_t i) { repairs[i] = plan(courses[first + i], budget); });
+        for (size_t i = 0; i < count; ++i) {
+            if (!repairs[i]) continue;
+            auto &[domains, schedule] = *repairs[i];
+            const Course &course = courses[first + i];
             std::vector<std::unique_ptr<ExtrusionPath>> replacement;
-            std::vector<size_t> replacement_domains;
+            std::vector<NpCached::Origin> replacement_domains;
             std::vector<ExtrusionEntity *> entities;
-            replacement.reserve(schedule->paths.size());
-            replacement_domains.reserve(schedule->paths.size());
-            entities.reserve(schedule->paths.size());
-            for (auto &fragment : schedule->paths) {
-                if (fragment.source_index >= domains.size()) { eligible = false; break; }
+            replacement.reserve(schedule.paths.size());
+            replacement_domains.reserve(schedule.paths.size());
+            entities.reserve(schedule.paths.size());
+            for (auto &fragment : schedule.paths) {
                 replacement.push_back(std::make_unique<ExtrusionPath>(std::move(fragment.path)));
                 replacement_domains.push_back(domains[fragment.source_index]);
                 entities.push_back(replacement.back().get());
             }
-            if (!eligible) continue;
             // Original allocations remain alive until every new source-domain
             // association is established. Erase their keys before deletion so
             // later allocator address reuse cannot inherit stale ownership.
-            for (const ExtrusionPath *path : paths) cached.path_domains.erase(path);
+            for (const ExtrusionEntity *path : course.paths->entities)
+                cached.path_domains.erase(static_cast<const ExtrusionPath *>(path));
             for (size_t i = 0; i < replacement.size(); ++i)
                 cached.path_domains.emplace(replacement[i].get(), replacement_domains[i]);
-            course->entities.swap(entities);
+            course.paths->entities.swap(entities);
             for (auto &path : replacement) path.release();
             for (ExtrusionEntity *old : entities) delete old;
-            remaining_fragments -= schedule->paths.size();
-            BOOST_LOG_TRIVIAL(info) << "Curved course band repair: owner " << shell.layer << ", " <<
-                paths.size() << " paths to " << schedule->paths.size() << " fragments, band " << schedule->band_height;
+            remaining_fragments -= schedule.paths.size();
+            BOOST_LOG_TRIVIAL(info) << "Curved course band repair: owner " << course.layer << ", " <<
+                domains.size() << " paths to " << schedule.paths.size() << " fragments, band " << schedule.band_height;
         }
+        first += count;
     }
 }
 
-static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops, NonplanarTopFailure &failure,
-                                     int layer_count_override = 0, bool *used_exclusions = nullptr)
+// A late shell can be boxed in by the walls printed above its low edge.
+// Only reschedule a single, solid-backed roof in a single Cartesian print.
+// Keep the original paths until after the usual late order and all its
+// same-course repairs have failed. Never move a course across a dependency.
+static bool can_split_foundation(const PrintObject &object, const NpCached &cached)
 {
+    if (cached.curved_layers != 1 || cached.shells.size() != 1 || cached.domains.size() != 1 ||
+        cached.shells.front().shell->entities.size() != 1 || object.num_printing_regions() != 1 ||
+        object.print()->num_object_instances() != 1 || object.print()->object_extruders().size() != 1 ||
+        object.has_support_material() || object.print()->config().belt_printer.value || np_frame_tilt_deg(object) > 1e-6 ||
+        object.print()->nonplanar_support_tool_floor() > 0. || solid_layers_under_shell(object, 1) < 1)
+        return false;
+
+    const auto &config = object.printing_region(0).config();
+    if (config.perimeter_layering.value != PerimeterLayeringMode::Standard ||
+        config.top_surface_z_mode.value != TopSurfaceZMode::Disabled || config.zaa_enabled.value ||
+        config.seam_slope_type.value != SeamScarfType::None)
+        return false;
+
+    const double h = object.config().layer_height.value;
+    const auto &layers = object.layers();
+    if (!std::isfinite(h) || h <= EPSILON || layers.size() < 3) return false;
+    for (size_t i = 0; i < layers.size(); ++i)
+        if (std::abs(layers[i]->height - h) > SCALING_FACTOR ||
+            std::abs(layers[i]->print_z - h * (i + 1)) > SCALING_FACTOR) return false;
+    size_t remaining = 4096;
+    std::vector<const ExtrusionPath *> paths;
+    collect_paths(cached.shells.front().shell.get(), paths);
+    for (const auto *path : paths) {
+        const auto &points = path->polyline.points;
+        if (path->role() == erIroning || !path->nonplanar_shell || !path->z_contoured ||
+            !path->np_flow.empty() || std::abs(path->height - h) > SCALING_FACTOR ||
+            points.size() < 2 || points.size() > remaining) return false;
+        remaining -= points.size();
+    }
+    return !paths.empty();
+}
+
+// A very narrow projection may give a thin U-turn two *full-width*
+// perimeter beads. Merge only exact, opposing straight runs at matching
+// heights. The centred bead covers the complete original pair; its wider
+// footprint still has to pass the same bearing and clearance tests.
+static void collect_foundation_roads(const ExtrusionPath &path, ExtrusionPaths &out)
+{
+    const auto &points = path.polyline.points;
+    size_t from = 0;
+    const auto keep = [&](size_t end) {
+        if (end > from)
+            out.emplace_back(Polyline3(Points3(points.begin() + from, points.begin() + end + 1)), path);
+    };
+    if (path.role() == erExternalPerimeter) {
+        for (size_t j = 0; j + 3 < points.size(); ++j) {
+            const auto &a = points[j], &b = points[j + 1], &c = points[j + 2], &d = points[j + 3];
+            const Vec2d along = (b.head<2>() - a.head<2>()).cast<double>();
+            const Vec2d span = (c.head<2>() - b.head<2>()).cast<double>();
+            const double width = unscale_(span.norm());
+            if (width <= EPSILON || width > .25 * path.width || unscale_(along.norm()) < 2. * path.width ||
+                c.z() != b.z() || a.z() != d.z() || along.dot(span) != 0. ||
+                (c.head<2>() - d.head<2>()).cast<double>() != along) continue;
+            keep(j);
+            const Point3 start = Line3(b, c).midpoint(), end = Line3(a, d).midpoint();
+            out.emplace_back(Polyline3(Points3{start, end}), path);
+            out.back().width += width;
+            out.back().mm3_per_mm += width * path.height;
+            j += 2;
+            from = j + 1;
+        }
+    }
+    keep(points.size() - 1);
+}
+
+// The clipped foundation samples the model at the middle of each layer, so
+// its print height changes at half-layer boundaries. A road in [Z, Z+h]
+// can print after layer Z, before the next native walls. Its supporting
+// plane is Z-h for the lower half of the interval and Z for the upper half.
+static bool split_foundation(const PrintObject &object, NpCached &cached,
+                             const SequentialGantryGeometry &gantry,
+                             const ExtrusionEntityCollection &source)
+{
+    const auto cancel = [&] { if (object.print()->canceled()) throw CanceledException(); };
+    const auto &layers = object.layers();
+    const double h = object.config().layer_height.value;
+    const auto &params = object.slicing_parameters();
+    const auto &original = cached.shells.front();
+    const double owner_z = layers[original.layer]->print_z;
+    std::vector<const ExtrusionPath *> paths;
+    collect_paths(&source, paths);
+    ExtrusionPaths adjusted;
+    for (const auto *path : paths) collect_foundation_roads(*path, adjusted);
+    paths.clear();
+    for (const auto &path : adjusted) paths.push_back(&path);
+    auto trial = split_nonplanar_foundation_bands(paths, owner_z, gantry, h, 16384, cancel);
+    if (!trial) return false;
+
+    // Checking only the distance to the layer plane could leave a road
+    // above empty space. Require an unbroken retained supporting section,
+    // and a replacement cut immediately above it (the part assigned solid
+    // foundation by nonplanar_top_retype_surfaces). Account for integer
+    // interpolation at the common edge, not for a physical gap.
+    constexpr float rounding = 8.f;
+    std::map<size_t, ExPolygons> bearing, retained;
+    std::vector<NpCached::Shell> hosts;
+    std::vector<CurvedDomain> domains;
+    decltype(cached.path_domains) owners;
+    for (auto &part : trial->paths) {
+        cancel();
+        auto &p = part.path;
+        const auto &points = p.polyline.points;
+        double lo = std::numeric_limits<double>::max(), hi = 0.;
+        for (const auto &v : points) {
+            lo = std::min(lo, owner_z + unscale<double>(v.z()));
+            hi = std::max(hi, owner_z + unscale<double>(v.z()));
+        }
+        if (lo < 2. * h - SCALING_FACTOR || hi > owner_z + SCALING_FACTOR) return false;
+        const size_t lower = size_t(std::floor((lo + .25 * SCALING_FACTOR) / h)) - 1;
+        const size_t support = size_t(std::floor((.5 * (lo + hi) + .25 * SCALING_FACTOR) / h + .5)) - 2;
+        if (lower > original.layer || support > lower || support + 1 >= layers.size() || original.layer - support > 32 ||
+            hi > layers[lower]->print_z + h + SCALING_FACTOR) return false;
+        const double base = layers[support]->print_z;
+        if (lo < base + std::max(params.min_layer_height, .5 * h) - SCALING_FACTOR ||
+            hi > base + std::min(params.max_layer_height, 1.5 * h) + SCALING_FACTOR ||
+            hi - base >= p.width) return false;
+        const Polylines road{p.polyline.to_polyline()};
+        auto [foot, fresh] = bearing.try_emplace(support);
+        if (fresh)
+            foot->second = offset_ex(intersection_ex(layers[support]->lslices, cached.cut.at(support + 1)), rounding);
+        if (foot->second.empty() || !diff_pl(road, foot->second).empty()) return false;
+        for (size_t l = support + 1; l <= original.layer; ++l) {
+            cancel();
+            auto [area, inserted] = retained.try_emplace(l);
+            if (inserted) area->second = offset_ex(layers[l]->lslices, -rounding);
+            if (!intersection_pl(road, area->second).empty()) return false;
+        }
+
+        // Preserve the splitter's XY rounding correction.
+        for (size_t s = 1; s < points.size(); ++s) {
+            const double a = owner_z + unscale<double>(points[s - 1].z()) - base;
+            const double b = owner_z + unscale<double>(points[s].z()) - base;
+            p.np_flow[s - 1] *= float(curved_bead_ratio(h, p.width, a, b));
+        }
+        const auto shift = coord_t(std::llround(scaled<double>(owner_z - layers[lower]->print_z)));
+        for (auto &v : p.polyline.points) v.z() += shift;
+        if (hosts.empty() || hosts.back().layer != lower) {
+            if (!hosts.empty() && hosts.back().layer > lower) return false;
+            auto shell = std::make_unique<ExtrusionEntityCollection>();
+            shell->no_sort = true;
+            ExtrusionEntityCollection course;
+            course.no_sort = true;
+            shell->append(std::move(course));
+            hosts.push_back({lower, original.region, std::move(shell)});
+            domains.push_back(cached.domains.front());
+            domains.back().layer = lower;
+        }
+        auto *course = static_cast<ExtrusionEntityCollection *>(hosts.back().shell->entities.front());
+        course->append(std::move(p));
+        owners.emplace(static_cast<ExtrusionPath *>(course->entities.back()), NpCached::Origin{hosts.size() - 1, 0});
+    }
+    if (hosts.empty() || hosts.front().layer >= original.layer) return false;
+    cached.shells.swap(hosts);
+    cached.path_domains.swap(owners);
+    cached.domains.swap(domains);
+    return true;
+}
+
+double nonplanar_fin_service_floor(const PrintObject &object)
+{
+    const double floor = object.print()->nonplanar_support_tool_floor();
+    if (floor <= 0.) return floor;
+    std::lock_guard<std::mutex> lock(g_np_cache_mutex);
+    const auto it = g_np_cache.find(&object);
+    if (it == g_np_cache.end()) return floor;
+    return std::min(floor, it->second->service_floor);
+}
+
+bool nonplanar_services_end_before(const ToolOrdering &ordering, double host)
+{
+    if (!std::isfinite(host) || host <= 0.) return false;
+    std::optional<unsigned> last;
+    bool has_host = false;
+    for (const LayerTools &layer : ordering) {
+        if (!std::isfinite(layer.print_z)) return false;
+        for (unsigned tool : layer.extruders) {
+            if (layer.print_z >= host) {
+                // The supplied bound is host Z minus EPSILON. A higher
+                // same-tool layer cannot stand in for a missing host or
+                // for the tool that must already be active on entry.
+                if (!last || *last != tool) return false;
+                has_host |= layer.print_z <= host + 2. * EPSILON;
+            }
+            last = tool;
+        }
+    }
+    return has_host;
+}
+
+bool nonplanar_service_window_clear(const ToolOrdering &ordering, unsigned tool,
+                                    const std::vector<double> &hosts, double handoff_z)
+{
+    if (hosts.empty() || !std::isfinite(handoff_z) || handoff_z <= 0.) return false;
+    double previous = 0.;
+    for (double host : hosts) {
+        if (!std::isfinite(host) || host <= previous + EPSILON || host >= handoff_z - EPSILON) return false;
+        previous = host;
+    }
+    previous = 0.;
+    auto host = hosts.begin();
+    bool active = false;
+    bool complete = false;
+    for (const LayerTools &layer : ordering) {
+        // Custom layer code and per-layer remaps can alter the subsequent
+        // machine state without appearing in the plain extruder sequence.
+        if (!std::isfinite(layer.print_z) || layer.print_z <= previous ||
+            layer.custom_gcode || layer.extruder_override || !layer.mixed_filament_resolution.empty()) return false;
+        previous = layer.print_z;
+        if (complete) continue;
+        if (layer.print_z < hosts.front() - EPSILON) {
+            if (!layer.extruders.empty()) active = layer.extruders.back() == tool;
+            continue;
+        }
+        // Entry, each host and the first ordinary layer clear of the
+        // changed volume must use the already active body tool throughout.
+        if (!active || layer.extruders.size() != 1 || layer.extruders.front() != tool)
+            return false;
+        if (host != hosts.end() && layer.print_z >= *host - EPSILON) {
+            if (!layer.has_object || layer.print_z > *host + EPSILON) return false;
+            ++host;
+        }
+        complete = host == hosts.end() && layer.has_object && layer.print_z >= handoff_z;
+    }
+    return complete;
+}
+
+double nonplanar_service_handoff_z(const PrintObject &object, const ToolOrdering &ordering, const Layer *host)
+{
+    std::shared_ptr<const NpCached> cached;
+    {
+        std::lock_guard<std::mutex> lock(g_np_cache_mutex);
+        const auto found = g_np_cache.find(&object);
+        if (found == g_np_cache.end() || found->second->service_handoff_z <= 0.) return 0.;
+        cached = found->second;
+    }
+    if (cached->layers.size() != object.layers().size() || cached->layers.empty() ||
+        !std::equal(cached->layers.begin(), cached->layers.end(), object.layers().begin()) ||
+        (host && std::none_of(cached->shells.begin(), cached->shells.end(), [&](const auto &shell) {
+            return shell.layer < cached->layers.size() && cached->layers[shell.layer] == host;
+        })))
+        return 0.;
+    return nonplanar_service_window_clear(ordering, cached->service_tool, cached->service_hosts,
+                                         cached->service_handoff_z) ? cached->service_handoff_z : 0.;
+}
+
+// Meter after ordering, so quantizing the flow does not force extra
+// collision bands. Split the line at steps in its supporting surface:
+// one averaged extrusion across a terrace would overfill the high side.
+static bool meter_graded_crown(const PrintObject &object, NpCached &cached)
+{
+    if (cached.shells.size() != 1) return false;
+    const auto &shell = cached.shells.front();
+    const auto &courses = shell.shell->entities;
+    if (courses.size() < 2 || courses.size() != size_t(cached.graded_courses)) return false;
+    const GradedCrown ramp{object.layers()[shell.layer]->print_z, object.config().layer_height.value, int(courses.size())};
+    const auto &limits = object.slicing_parameters();
+    for (size_t k = 0; k < courses.size(); ++k) {
+        const int depth = int(courses.size() - k - 1);
+        const auto *course = dynamic_cast<const ExtrusionEntityCollection *>(courses[k]);
+        if (!course || course->entities.empty()) return false;
+        for (ExtrusionEntity *road : course->entities) {
+            if (object.print()->canceled()) throw CanceledException();
+            auto *path = dynamic_cast<ExtrusionPath *>(road);
+            if (!path || !path->nonplanar_shell) return false;
+            if (path->role() == erIroning) continue;
+            const auto &points = path->polyline.points;
+            if (points.size() < 2 || (!path->np_flow.empty() && path->np_flow.size() + 1 != points.size())) return false;
+            Points3 metered{points.front()};
+            std::vector<float> flows;
+            for (size_t i = 1; i < points.size(); ++i) {
+                const Point3 &a = points[i - 1], &b = points[i];
+                const double za = ramp.top + unscale<double>(a.z()), zb = ramp.top + unscale<double>(b.z());
+                const double low = std::min(za, zb), high = std::max(za, zb);
+                const double base = path->np_flow.empty() ? 1. : path->np_flow[i - 1];
+                const auto add = [&](const Point3 &end) {
+                    const Point3 &start = metered.back();
+                    if (start == end) return true;
+                    if (start.to_point() == end.to_point()) return false;
+                    const double from = ramp.top + unscale<double>(start.z()), to = ramp.top + unscale<double>(end.z());
+                    const int below = std::max(1, int(std::ceil((ramp.top - .5 * (from + to)) / ramp.h + .5)));
+                    const double h0 = ramp.thickness(from, depth, below), h1 = ramp.thickness(to, depth, below);
+                    if (std::min(h0, h1) < limits.min_layer_height - SCALING_FACTOR ||
+                        std::max(h0, h1) > limits.max_layer_height + SCALING_FACTOR ||
+                        std::max(h0, h1) >= path->width) return false;
+                    const float scale = float(base * curved_bead_ratio(ramp.h, path->width, h0, h1));
+                    if (!std::isfinite(scale) || scale <= 0.f) return false;
+                    metered.push_back(end);
+                    flows.push_back(scale);
+                    return true;
+                };
+                if (depth == 0 && high - low > SCALING_FACTOR) {
+                    const int first = std::max(1, int(std::ceil((ramp.top - high) / ramp.h + .5)));
+                    const int last = int(std::floor((ramp.top - low) / ramp.h + .5));
+                    for (int j = first; j <= last; ++j) {
+                        const double z = ramp.edge(zb < za ? j : first + last - j);
+                        if (low + SCALING_FACTOR >= z || high - SCALING_FACTOR <= z) continue;
+                        const Vec3d q = a.cast<double>() + (b.cast<double>() - a.cast<double>()) * ((z - za) / (zb - za));
+                        if (!add(Point3(coord_t(std::llround(q.x())), coord_t(std::llround(q.y())), coord_t(std::llround(q.z())))))
+                            return false;
+                    }
+                }
+                if (!add(b)) return false;
+            }
+            if (flows.empty()) return false;
+            path->polyline.points = std::move(metered);
+            path->np_flow = std::move(flows);
+        }
+    }
+    return true;
+}
+
+static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops, NonplanarTopDiagnostic &diagnostic,
+                                     const CurvedTopProgress &progress, int layer_count_override = 0,
+                                     bool *used_exclusions = nullptr, bool limit_tip_rise = false, double projected_floor = 0.,
+                                     bool graded = false)
+{
+    NonplanarTopFailure &failure = diagnostic.failure;
     if (used_exclusions != nullptr) *used_exclusions = false;
     failure = NonplanarTopFailure::Configuration;
     if (skipped_tops != nullptr)
@@ -3608,6 +5175,26 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
     }
     if (! nonplanar_top_requested(object) || object.layers().size() < 2)
         return std::string();
+    TriangleMesh tmesh;
+    std::vector<Layer::ContourZCeiling> ceilings;
+    np_object_mesh(object, tmesh, ceilings);
+    // A model with only horizontal upward-facing facets has no curved top
+    // to improve. This is an ordinary planar result, not a failed attempt.
+    const auto &mesh = tmesh.its;
+    const bool has_sloped_top = std::any_of(mesh.indices.begin(), mesh.indices.end(), [&](const auto &face) {
+        const Vec3f normal = (mesh.vertices[face[1]] - mesh.vertices[face[0]]).cross(
+                              mesh.vertices[face[2]] - mesh.vertices[face[0]]);
+        const float tolerance = 1e-5f * normal.norm();
+        return normal.z() > tolerance && normal.head<2>().norm() > tolerance;
+    });
+    if (!has_sloped_top)
+        return {};
+    const double original_floor = object.print()->nonplanar_support_tool_floor();
+    const double service_floor = projected_floor > 0. ? projected_floor : original_floor;
+    if (object.layers().back()->print_z <= service_floor) {
+        failure = NonplanarTopFailure::SupportToolChange;
+        return "curved hosts precede the last possible support material change";
+    }
     if (object.cut_segment() != nullptr)
         return "curved shells cannot yet be combined with cut-plane segments";
     if (object.slicing_parameters().raft_layers() != 0)
@@ -3621,9 +5208,6 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
         if (object.printing_region(r).config().nonplanar_layers.value &&
             object.printing_region(r).config().nonplanar_hold_back.value)
             return "held-back islands are not supported by this printer pipeline";
-    TriangleMesh                        tmesh;
-    std::vector<Layer::ContourZCeiling> ceilings;
-    np_object_mesh(object, tmesh, ceilings);
     // UNLAYERED_MOD -- test the slice FRAME, not the part. object_to_slice() is the frame's rotation
     // (layer_rotation_b/c, a cut segment's build normal, a belt) times the object's own placement
     // object.trafo(), so a part that is merely rotated on the plate -- auto-orient, a rotated import --
@@ -3636,7 +5220,7 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
             if (object.printing_region(r).config().nonplanar_layers.value)
                 rc = &object.printing_region(r).config();
         if (rc != nullptr) {
-            const double limit = nonplanar_effective_max_angle(*rc, object.print()->config());
+            const double limit = configured_curved_angle(*rc, object.print()->config());
             if (limit - tilt < kFlatSlopeDeg)
                 return "this chunk is tilted " + std::to_string(int(std::lround(tilt))) + " degrees, more than its nonplanar angle limit of " +
                        std::to_string(int(std::lround(limit))) + " degrees allows";
@@ -3646,29 +5230,41 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
         return std::string();
     sla::IndexedMesh imesh(tmesh);
     imesh.ground_level_offset(-tmesh.bounding_box().min.z());
+    const bool refined = projected_floor > 0.;
     std::vector<CurvedDomain> rejected;
     std::vector<CurvedDomain> locally_rejected_owners;
     bool promoted_local_exclusions = false;
+    bool local_retreat_promising = false;
     std::string clearance_failure;
     // Local exclusions may move the last failure to a different boundary.
     // Keep the first corroborated collision available even with info logging
     // disabled; otherwise its modeled/native evidence is silently overwritten.
     std::string first_detailed_collision;
     NonplanarTopFailure clearance_failure_kind = NonplanarTopFailure::Clearance;
+    Grid sampled_grid;
+    bool dense_host = false;
     // Restored planar patches can obstruct their neighbors. Rebuild and check
     // the complete candidate after each rejection, including all handoffs.
-    for (int attempt = 0; attempt < 8; ++attempt) {
+    constexpr size_t max_attempts = 8;
+    for (size_t attempt = 0; attempt < (graded ? 3 : max_attempts); ++attempt) {
+        if (progress) progress(CurvedTopPhase::Generate, 0, 0);
         BOOST_LOG_TRIVIAL(info) << "Curved planning " << object.model_object()->name << ": attempt " << attempt << " geometry";
         auto cached = std::make_shared<NpCached>();
+        cached->service_floor = service_floor;
         std::string skip;
         SliceTransaction transaction(object);
         failure = NonplanarTopFailure::SurfaceEligibility;
-        const NonplanarTopStats stats = np_build(object, imesh, tmesh.its, ceilings, *cached, skip, rejected, layer_count_override);
+        const NonplanarTopStats stats = np_build(object, imesh, tmesh.its, ceilings, *cached, skip, rejected,
+                                                layer_count_override, sampled_grid, progress, limit_tip_rise, gantry, graded);
         BOOST_LOG_TRIVIAL(info) << "Curved planning " << object.model_object()->name << ": candidate shells " << cached->shells.size()
             << ", analysis ms " << stats.ms_analysis << ", shell ms " << stats.ms_shells << ", clipping ms " << stats.ms_clip;
         if (skipped_tops != nullptr)
-            *skipped_tops = stats.skipped_tops + rejected.size();
+            *skipped_tops = stats.skipped_tops + rejected.size() + size_t(stats.before_support_tool_change);
         if (!skip.empty()) {
+            if (stats.before_support_tool_change && cached->shells.empty() && clearance_failure.empty()) {
+                failure = NonplanarTopFailure::SupportToolChange;
+                return "curved hosts precede the last possible support material change";
+            }
             BOOST_LOG_TRIVIAL(info) << "Nonplanar layers skipped for " << object.model_object()->name << ": " << skip;
             if (!clearance_failure.empty()) failure = clearance_failure_kind;
             return clearance_failure.empty() ? skip : clearance_failure;
@@ -3679,32 +5275,80 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
         }
         clearance_failure = "a curved shell exceeds the configured machine height";
         failure = NonplanarTopFailure::Clearance;
-        bool transition_valid = true;
-        try {
-            correct_native_transition_reach(object, *cached, tmesh.its);
-        } catch (const InvalidArgument &error) {
-            failure = NonplanarTopFailure::Geometry;
-            clearance_failure = "native perimeter generation could not validate the curved transition: " + std::string(error.what());
-            transition_valid = false;
-        }
-        if (transition_valid) repair_self_colliding_courses(object, *cached, gantry);
         std::vector<CurvedDomain> failed_domains;
         std::vector<CurvedDomain> failed_owners;
-        const bool refine_locally = attempt < 2 && !promoted_local_exclusions;
+        // New native perimeters appear along the edge of each restored
+        // patch. Give a shrinking boundary another local retreat instead of
+        // dropping its entire owner on the third pass. Leave two passes in
+        // the existing retry budget for complete-owner fallback.
+        const bool refine_locally = !promoted_local_exclusions &&
+            (attempt < 2 || (local_retreat_promising && attempt + 2 < max_attempts));
+        const auto check = [&](bool model_only) {
+            return shell_clearance_valid(object, *cached, gantry, tmesh.its, clearance_failure, first_detailed_collision,
+                failed_domains, failed_owners, failure, diagnostic.witness, refine_locally, progress, model_only);
+        };
+        // Intricate cuts can be much more expensive to turn into native
+        // perimeters than to test against the immutable model. Reject only
+        // where even the material left inside the exact section blocks a
+        // deposition. Passing this test never authorizes a curved path.
+        // Native wall generation is expensive on a dense course or when
+        // many host layers require repeated contour corrections. Keep the
+        // preflight for dense hosts as their remaining footprints shrink.
+        if (attempt == 0) {
+            dense_host = stats.shell_paths > 96;
+            for (const auto &shell : cached->shells) {
+                std::vector<const ExtrusionPath *> paths;
+                collect_paths(shell.shell.get(), paths);
+                size_t vertices = 0;
+                for (const auto *path : paths) vertices += path->polyline.points.size();
+                if (vertices > 8192) { dense_host = true; break; }
+            }
+        }
+        bool transition_valid = (!dense_host && cached->shells.size() <= (refined ? 8 : 32)) || check(true);
+        if (transition_valid) {
+            if (progress) progress(CurvedTopPhase::PrepareClearance, 0, 0);
+            try {
+                correct_native_transition_reach(object, *cached, progress);
+            } catch (const InvalidArgument &error) {
+                failure = NonplanarTopFailure::Geometry;
+                clearance_failure = "native perimeter generation could not validate the curved transition: " + std::string(error.what());
+                transition_valid = false;
+            }
+        }
+        std::optional<ExtrusionEntityCollection> foundation;
+        if (transition_valid && can_split_foundation(object, *cached))
+            foundation.emplace(*cached->shells.front().shell);
+        if (transition_valid) repair_self_colliding_courses(object, *cached, gantry, progress);
+        if (transition_valid && graded && !meter_graded_crown(object, *cached))
+            return "could not meter the slanted interior";
+        bool valid = transition_valid && check(false);
+        if (!valid && foundation && !failed_domains.empty() && failure == NonplanarTopFailure::Clearance &&
+            split_foundation(object, *cached, gantry, *foundation)) {
+            // A failed rescue must not replace the normal exclusion masks or
+            // erase the original diagnostic. Never commit the reordered roof
+            // without a fresh full native/deposition/transition pass.
+            repair_self_colliding_courses(object, *cached, gantry, progress);
+            std::vector<CurvedDomain> rejected_bands, owners;
+            std::string detail, first_hit;
+            NonplanarTopFailure kind = NonplanarTopFailure::Clearance;
+            std::shared_ptr<const NonplanarCollision> witness;
+            valid = shell_clearance_valid(object, *cached, gantry, tmesh.its, detail, first_hit,
+                rejected_bands, owners, kind, witness, false, progress, false);
+            if (valid && rejected.empty()) diagnostic.witness.reset();
+        }
         // Refine only the obstructed corridors first. If these create new
         // boundary conflicts, bounded whole-domain rejection remains available.
-        if (!transition_valid || !shell_clearance_valid(object, *cached, gantry, tmesh.its, clearance_failure, first_detailed_collision, failed_domains,
-                                   failed_owners, failure, refine_locally)) {
+        if (!valid) {
             if (!first_detailed_collision.empty() && clearance_failure != first_detailed_collision)
                 clearance_failure += "; first detailed collision: " + first_detailed_collision;
             clearance_failure_kind = failure;
-            if (failure == NonplanarTopFailure::Geometry && !promoted_local_exclusions && attempt < 7 &&
+            if (failure == NonplanarTopFailure::Geometry && !promoted_local_exclusions && attempt + 1 < max_attempts &&
                 !locally_rejected_owners.empty()) {
                 bool expands_exclusion = false;
                 for (const CurvedDomain &owner : locally_rejected_owners) {
                     Polygons previous;
                     for (const CurvedDomain &mask : rejected)
-                        if (mask.min_z <= owner.min_z && mask.max_z >= owner.max_z)
+                        if (mask.first_allowed >= owner.first_allowed && mask.min_z <= owner.min_z && mask.max_z >= owner.max_z)
                             append(previous, to_polygons(mask.footprint));
                     if (!diff_ex(owner.footprint, union_ex(previous)).empty()) {
                         expands_exclusion = true;
@@ -3724,16 +5368,76 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
                 }
             }
             if (failed_domains.empty()) return clearance_failure;
-            BOOST_LOG_TRIVIAL(info) << "Retaining " << failed_domains.size() << " planar patches: " << clearance_failure;
-            for (CurvedDomain &domain : failed_domains) rejected.push_back(std::move(domain));
+            local_retreat_promising = false;
+            if (refine_locally && failed_domains.size() == failed_owners.size()) {
+                for (size_t i = 0; i < failed_domains.size(); ++i) {
+                    const auto area = [](const ExPolygons &polys) {
+                        double sum = 0.;
+                        for (const ExPolygon &polygon : polys) sum += polygon.area();
+                        return sum;
+                    };
+                    if (area(failed_domains[i].footprint) < 0.5 * area(failed_owners[i].footprint)) {
+                        local_retreat_promising = true;
+                        break;
+                    }
+                }
+            }
+            size_t new_masks = 0;
+            for (CurvedDomain &domain : failed_domains) {
+                Polygons previous;
+                for (const CurvedDomain &mask : rejected)
+                    if (mask.first_allowed >= domain.first_allowed && mask.min_z <= domain.min_z && mask.max_z >= domain.max_z)
+                        append(previous, to_polygons(mask.footprint));
+                if (!previous.empty() && diff_ex(domain.footprint, union_(previous)).empty())
+                    continue;
+                rejected.push_back(std::move(domain));
+                ++new_masks;
+            }
+            // An unchanged exclusion set rebuilds identical curved geometry
+            // and fails the same clearance check. It cannot unlock any owner.
+            if (new_masks == 0) return clearance_failure;
+            BOOST_LOG_TRIVIAL(info) << "Retaining " << new_masks << " planar patches: " << clearance_failure;
             if (refine_locally) append(locally_rejected_owners, std::move(failed_owners));
             continue;
+        }
+        if (refined && object.layers().back()->print_z <= original_floor) {
+            // A shorter object can finish in a gap between support changes.
+            // Keep the checker active beyond its entire physical roof, not
+            // just the host layer, including the full requested depth of
+            // downward motion. A projected tool schedule is never enough:
+            // Print::process checks the actual order before committing it.
+            const auto &region = object.printing_region(0).config();
+            const double roof = std::max({stats.max_shell_z, object.layers().back()->print_z,
+                                          object.slicing_parameters().object_print_z_max});
+            cached->service_handoff_z = roof + std::max(region.nonplanar_max_height.value,
+                                                       2. * object.slicing_parameters().max_layer_height);
+            std::vector<unsigned> tools;
+            PrintRegion::collect_object_printing_extruders(object.print()->config(), region, false, tools);
+            if (tools.empty() || !std::all_of(tools.begin(), tools.end(), [&](unsigned tool) { return tool == tools.front(); }) ||
+                !std::isfinite(cached->service_handoff_z) || cached->service_handoff_z >= original_floor) {
+                failure = NonplanarTopFailure::SupportToolChange;
+                return "no ordinary layer clears the completed roof before the support change";
+            }
+            cached->service_tool = tools.front();
+            for (const auto &shell : cached->shells)
+                cached->service_hosts.push_back(object.layers()[shell.layer]->print_z);
+            std::sort(cached->service_hosts.begin(), cached->service_hosts.end());
+            cached->service_hosts.erase(std::unique(cached->service_hosts.begin(), cached->service_hosts.end()),
+                                        cached->service_hosts.end());
         }
         // Perimeter generation restores raw_slices before processing. Commit the
         // clipped foundation there as well, or it would rebuild the removed roof
         // beneath the curved courses. The transaction also protects this backup.
         for (Layer *layer : object.layers()) layer->backup_untyped_slices();
         for (const Layer *l : object.layers()) cached->layers.push_back(l);
+        if (refined) {
+            // The preflight is only a prediction. Compare actual material
+            // changes to the earliest host we kept, including changes in
+            // that same logical layer. Do not affect earlier brick layers.
+            cached->service_floor = original_floor;
+            for (const auto &shell : cached->shells)
+                cached->service_floor = std::min(cached->service_floor, object.layers()[shell.layer]->print_z - EPSILON);
+        }
         // Legacy Z contouring excludes the shell footprint instead of allocating
         // the imported dense proximity map for a second surface under the shell.
         std::lock_guard<std::mutex> lock(g_np_cache_mutex);
@@ -3745,25 +5449,110 @@ static std::string plan_nonplanar_top(PrintObject &object, size_t *skipped_tops,
     return clearance_failure;
 }
 
-std::string nonplanar_top_clip_slices(PrintObject &object, size_t *skipped_tops)
+// Reject cheap non-candidates before building a second height field. A
+// long last terrace can belong to a swept crest in any bed orientation;
+// finishing_axis checks the actual surface normals before we change it.
+static bool can_grade_crown(const PrintObject &object, int depth)
 {
-    bool all_automatic = true, multiple_layers = false;
+    const auto &layers = object.layers();
+    if (depth < 2 || object.num_printing_regions() != 1 || layers.size() <= size_t(std::min(depth, 3) + 1) ||
+        layers.back()->lslices.size() != 1 || object.print()->config().belt_printer.value)
+        return false;
+    const auto &region = object.printing_region(0).config();
+    const double h = object.config().layer_height.value;
+    const auto &params = object.slicing_parameters();
+    if (h <= EPSILON || region.nonplanar_max_height.value < (std::min(depth, 3) + 1) * h ||
+        params.min_layer_height > .5 * h + EPSILON || params.max_layer_height < 1.5 * h - EPSILON ||
+        (region.nonplanar_layer_count.value > 0 && depth > 3) ||
+        planar_top_layer_count(region, h) <= std::min(depth, 3))
+        return false;
+    for (const Layer *layer : layers)
+        if (layer->print_z >= layers.back()->print_z - region.nonplanar_max_height.value - h &&
+            std::abs(layer->height - h) > SCALING_FACTOR)
+            return false;
+    const MinAreaBoundigBox box(layers.back()->lslices.front());
+    const auto width = box.width(), height = box.height();
+    return std::min(width, height) > 0 && std::max(width, height) >= 4 * std::min(width, height);
+}
+
+std::string nonplanar_top_clip_slices(PrintObject &object, size_t *skipped_tops, const CurvedTopProgress &progress)
+{
+    bool all_automatic = true, automatic_angle = true;
+    int deepest = 1;
     for (size_t region = 0; region < object.num_printing_regions(); ++region) {
         const auto &config = object.printing_region(region).config();
         if (!config.nonplanar_layers.value) continue;
         all_automatic &= config.nonplanar_layer_count.value == 0;
-        multiple_layers |= nonplanar_layer_count(config, object.config().layer_height.value) > 1;
+        automatic_angle &= config.nonplanar_max_angle.value == 0.;
+        deepest = std::max(deepest, nonplanar_layer_count(config, object.config().layer_height.value));
     }
-    const bool compare_courses = all_automatic && multiple_layers;
+    const bool compare_courses = all_automatic && deepest > 1;
+    // Compare a partial success with at most one alternative. Preserve
+    // explicit angles and depths, including mixed auto/manual regions.
+    const double floor = object.print()->nonplanar_support_tool_floor();
+    const bool can_limit_slope = automatic_angle && nonplanar_top_requested(object) && np_frame_tilt_deg(object) <= 1e-6;
+    const bool compare_slopes = !compare_courses && can_limit_slope;
+    if (can_limit_slope && can_grade_crown(object, deepest)) {
+        NonplanarTopDiagnostic graded;
+        graded.detail = plan_nonplanar_top(object, skipped_tops, graded, progress, 1, nullptr, true, 0., true);
+        if (graded.detail.empty()) {
+            graded.failure = NonplanarTopFailure::None;
+            std::lock_guard<std::mutex> lock(g_np_cache_mutex);
+            if (g_np_cache.count(&object)) {
+                g_np_diagnostics[&object] = graded;
+                return {};
+            }
+        }
+    }
+    double projected_floor = 0.;
+    // During a retry tool planning is already in progress. In that case
+    // keep the original bound; the speculative branch must never recurse.
+    if (floor > 0. && nonplanar_top_requested(object) &&
+        object.print()->step_state_with_timestamp(psWipeTower).state == PrintStateBase::INVALID) {
+        const auto *plugins = object.print()->config().option<ConfigOptionStrings>("slicing_pipeline_plugin");
+        const auto objects = object.print()->objects();
+        const auto &printer = object.print()->config();
+        if ((!plugins || plugins->values.empty()) && object.num_printing_regions() == 1 &&
+            !printer.enable_prime_tower.value && !printer.manual_filament_change.value &&
+            !printer.single_extruder_multi_material.value &&
+            object.instances().size() == 1 && object.layers().size() > 1 &&
+            object.layers().back()->print_z + object.printing_region(0).config().nonplanar_max_height.value < floor &&
+            !object.get_shared_object() && !has_painted_support_fins(*object.model_object()) &&
+            std::none_of(objects.begin(), objects.end(), [&](const PrintObject *other) {
+                return other->cut_segment() || other->get_shared_object() == &object;
+            })) {
+            // A support interface underneath this object must already have
+            // returned to the model tool before its first curved host. The
+            // schedule is checked with actual contacts after support generation.
+            projected_floor = object.layers().front()->print_z;
+        }
+        const double projected = projected_floor > 0. ? 0. : projected_fin_return_z(object);
+        if (projected > 0.) {
+            const double horizon = support_tool_floor(*object.print(), &object, projected);
+            if ((!plugins || plugins->values.empty()) && horizon > 0. &&
+                horizon + 5. * object.config().layer_height.value < floor &&
+                std::none_of(objects.begin(), objects.end(), [&](const PrintObject *other) {
+                    return other != &object && (other->slicing_parameters().object_print_z_max >= horizon ||
+                                                has_painted_support_fins(*other->model_object()));
+                })) {
+                projected_floor = horizon;
+                BOOST_LOG_TRIVIAL(info) << "Projected fin service horizon " << horizon;
+            }
+        }
+    }
+    const bool compare = compare_courses || compare_slopes || projected_floor > 0.;
+    const int trial_count = compare_courses ? 1 : 0;
+    const bool may_finish = can_limit_slope && !all_automatic && deepest > 1 && object.num_printing_regions() == 1 &&
+        deepest < planar_top_layer_count(object.printing_region(0).config(), object.config().layer_height.value);
     std::unique_ptr<SliceTransaction> original;
-    if (compare_courses) original = std::make_unique<SliceTransaction>(object);
+    if (compare) original = std::make_unique<SliceTransaction>(object);
     NonplanarTopDiagnostic diagnostic;
     bool used_exclusions = false;
-    diagnostic.detail = plan_nonplanar_top(object, skipped_tops, diagnostic.failure, 0, &used_exclusions);
+    diagnostic.detail = plan_nonplanar_top(object, skipped_tops, diagnostic, progress, 0, &used_exclusions);
     // The accepted result now owns its slice state. The original is only a
     // reusable baseline for a trial, not an automatic rollback of that result.
     if (original) original->committed = true;
-    if (compare_courses && diagnostic.detail.empty() && used_exclusions) {
+    const auto compare_coverage = [&](int count, bool tip_limited) {
         std::shared_ptr<NpCached> accepted;
         {
             std::lock_guard<std::mutex> lock(g_np_cache_mutex);
@@ -3771,12 +5560,23 @@ std::string nonplanar_top_clip_slices(PrintObject &object, size_t *skipped_tops)
             if (found != g_np_cache.end()) accepted = found->second;
         }
         if (accepted) {
-            const auto covered_area = [](const NpCached &candidate) {
-                double area = 0.;
-                for (const ExPolygon &polygon : union_ex(candidate.cover)) area += polygon.area();
+            // A mixed stack can lose most of its useful skin to exclusions
+            // yet cover more nominal area in disconnected thin scraps. Count
+            // the surface inside the configured wall band first in this comparison.
+            // Long narrow roofs still compete by full coverage if neither
+            // plan contains a wide skin. Leave explicit all-curved stacks alone.
+            const bool prefer_skin = may_finish && count == 1 && tip_limited;
+            const auto covered_area = [&](const NpCached &candidate) {
+                std::pair<double, double> area{};
+                const ExPolygons surface = union_ex(candidate.cover);
+                for (const ExPolygon &polygon : surface) area.second += polygon.area();
+                if (prefer_skin && candidate.fill_inset > 0.f) {
+                    for (const ExPolygon &polygon : offset_ex(surface, -candidate.fill_inset))
+                        area.first += polygon.area();
+                }
                 return area;
             };
-            const double accepted_area = covered_area(*accepted);
+            const auto accepted_area = covered_area(*accepted);
             const size_t accepted_skipped = skipped_tops != nullptr ? *skipped_tops : 0;
             SliceTransaction accepted_slices(object);
             const auto restore_accepted = [&] {
@@ -3791,27 +5591,27 @@ std::string nonplanar_top_clip_slices(PrintObject &object, size_t *skipped_tops)
                     g_np_cache.erase(&object);
                     original->restore();
                 }
-                // A surviving sliver is not necessarily the best automatic
-                // result. Compare one fresh, fully checked finishing course
-                // after exact exclusions damaged the deeper candidate.
                 NonplanarTopDiagnostic trial;
-                trial.detail = plan_nonplanar_top(object, skipped_tops, trial.failure, 1);
+                trial.detail = plan_nonplanar_top(object, skipped_tops, trial, progress, count, nullptr,
+                                                  tip_limited, projected_floor);
                 std::shared_ptr<NpCached> candidate;
                 {
                     std::lock_guard<std::mutex> lock(g_np_cache_mutex);
                     const auto found = g_np_cache.find(&object);
                     if (found != g_np_cache.end()) candidate = found->second;
                 }
-                const double candidate_area = candidate ? covered_area(*candidate) : 0.;
+                const auto candidate_area = candidate ? covered_area(*candidate) : std::pair<double, double>{};
                 if (trial.detail.empty() && candidate && candidate_area > accepted_area) {
-                    BOOST_LOG_TRIVIAL(info) << "Automatic curved coverage selects one finishing course: " <<
-                        accepted_area * SCALING_FACTOR * SCALING_FACTOR << " -> " <<
-                        candidate_area * SCALING_FACTOR * SCALING_FACTOR << " mm2";
+                    BOOST_LOG_TRIVIAL(info) << "Automatic curved coverage selects " <<
+                        (count == 1 ? "one finishing course" : tip_limited ? "tip-limited slope" : "fin service bound") << ": " <<
+                        accepted_area.second * SCALING_FACTOR * SCALING_FACTOR << " -> " <<
+                        candidate_area.second * SCALING_FACTOR * SCALING_FACTOR << " mm2, interior " <<
+                        accepted_area.first * SCALING_FACTOR * SCALING_FACTOR << " -> " <<
+                        candidate_area.first * SCALING_FACTOR * SCALING_FACTOR << " mm2";
                     accepted_slices.committed = true;
                     diagnostic = std::move(trial);
                 } else {
-                    // Ties preserve the original deeper shell. Restore cache
-                    // and slices together even when the trial had no result.
+                    // Ties prefer the original plan and its conservative service bound.
                     restore_accepted();
                 }
             } catch (...) {
@@ -3819,16 +5619,51 @@ std::string nonplanar_top_clip_slices(PrintObject &object, size_t *skipped_tops)
                 throw;
             }
         }
+    };
+    if (compare && diagnostic.detail.empty() && used_exclusions)
+        compare_coverage(trial_count, compare_slopes);
+    if (compare && !diagnostic.detail.empty() &&
+        (diagnostic.failure == NonplanarTopFailure::Clearance || diagnostic.failure == NonplanarTopFailure::Geometry ||
+         (projected_floor > 0. && diagnostic.failure == NonplanarTopFailure::SupportToolChange))) {
+        // Failed transactions restore the planar slices before we retry.
+        if (!may_finish) original.reset();
+        // A single finishing course puts the planar foundation highest.
+        // If even the tip or a low shoulder is obstructed, first try an
+        // intermediate stack at a tip-limited angle. It leaves the adjacent
+        // foundation lower. A higher body collision favours a thin shell.
+        if (compare_courses && can_limit_slope && deepest >= 3 && diagnostic.witness &&
+            diagnostic.witness->band_height < object.config().layer_height.value &&
+            diagnostic.failure == NonplanarTopFailure::Clearance) {
+            diagnostic = {};
+            diagnostic.detail = plan_nonplanar_top(object, skipped_tops, diagnostic, progress, (deepest + 1) / 2,
+                                                   nullptr, true, projected_floor);
+        }
+        if (!diagnostic.detail.empty()) {
+            diagnostic = {};
+            diagnostic.detail = plan_nonplanar_top(object, skipped_tops, diagnostic, progress, trial_count, &used_exclusions,
+                                                   compare_slopes, projected_floor);
+        }
+        // A clearance retry can leave just a tiny island after excluding
+        // the main roof. Give a partially recovered mixed skin the same
+        // finishing-course option as a fully rejected one. Keep its exact
+        // validated state if the alternative fails or covers no more area.
+        if (may_finish && diagnostic.detail.empty() && used_exclusions)
+            compare_coverage(1, true);
     }
-    if (!diagnostic.detail.empty() &&
-        (diagnostic.failure == NonplanarTopFailure::Clearance || diagnostic.failure == NonplanarTopFailure::Geometry)) {
-        if (compare_courses) {
-            // The first strategy has returned: every failed slice transaction
-            // is already restored. A fresh bounded strategy can reserve the
-            // remaining top-shell thickness as native solid foundation without
-            // changing presets, explicit counts, or reusing rejected masks.
-            BOOST_LOG_TRIVIAL(info) << "Retrying automatic curved layers with one finishing course";
-            diagnostic.detail = plan_nonplanar_top(object, skipped_tops, diagnostic.failure, 1);
+    // Auto angle can exhaust both slope choices against the planar
+    // shoulders of a thin roof. If the user already requested a mixed
+    // solid/curved skin, move the obstructed courses into its solid
+    // foundation. Preserve a fully curved stack or an explicit angle.
+    if (may_finish && diagnostic.failure == NonplanarTopFailure::Clearance && !diagnostic.detail.empty()) {
+        const size_t saved_skipped = skipped_tops ? *skipped_tops : 0;
+        NonplanarTopDiagnostic finish;
+        finish.detail = plan_nonplanar_top(object, skipped_tops, finish, progress, 1, nullptr, true, projected_floor);
+        if (finish.detail.empty()) {
+            BOOST_LOG_TRIVIAL(info) << "Automatic curved clearance selects a single finishing course for "
+                                    << object.model_object()->name;
+            diagnostic = std::move(finish);
+        } else if (skipped_tops) {
+            *skipped_tops = saved_skipped;
         }
     }
     if (diagnostic.detail.empty()) diagnostic.failure = NonplanarTopFailure::None;

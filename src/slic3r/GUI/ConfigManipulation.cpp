@@ -23,6 +23,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <wx/msgdlg.h>
 #include <wx/string.h>
@@ -641,10 +642,7 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
     if (config->opt_bool("enable_support")) {
         auto   support_type = config->opt_enum<SupportType>("support_type");
         auto   support_style = config->opt_enum<SupportMaterialStyle>("support_style");
-        std::set<int> enum_set_normal = { smsDefault, smsGrid, smsSnug };
-        std::set<int> enum_set_tree   = { smsDefault, smsTreeSlim, smsTreeStrong, smsTreeHybrid, smsTreeOrganic };
-        auto &           set             = is_tree(support_type) ? enum_set_tree : enum_set_normal;
-        if (set.find(support_style) == set.end()) {
+        if (!support_style_matches_type(support_type, support_style)) {
             DynamicPrintConfig new_conf = *config;
             new_conf.set_key_value("support_style", new ConfigOptionEnum<SupportMaterialStyle>(smsDefault));
             apply(config, &new_conf);
@@ -655,7 +653,7 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
     // Reset filament overrides pointing at a slot that no longer exists. Support, brim and the wipe
     // tower additionally reject mixed slots: the engine consumes those keys directly, so a virtual
     // slot would reach the G-code unresolved, while the per-feature keys are resolved per layer.
-    static const char* physical_only_keys[] = { "support_filament", "support_interface_filament", "brim_filament", "brim_filament_id", "wipe_tower_filament" };
+    static const char* physical_only_keys[] = { "support_filament", "support_interface_filament", "support_fin_filament", "brim_filament", "brim_filament_id", "wipe_tower_filament" };
     auto reset_invalid_filament = [this, config, filament_cnt](const char* key, bool allow_mixed) {
         auto* opt = dynamic_cast<ConfigOptionInt*>(config->option(key, false));
         if (opt == nullptr)
@@ -667,8 +665,9 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
         if (!out_of_range && !is_mixed)
             return;
         DynamicPrintConfig new_conf = *config;
-        int new_value = 0;
-        if (out_of_range) {
+        const bool fin = std::string_view(key) == "support_fin_filament";
+        int new_value = fin ? -1 : 0;
+        if (!fin && out_of_range) {
             const DynamicPrintConfig *conf_temp = wxGetApp().plater()->config();
             if (conf_temp != nullptr && conf_temp->has(key))
                 new_value = conf_temp->opt_int(key);
@@ -786,9 +785,17 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     for (const char *key : {"shrinkage_slowdown_speed", "shrinkage_slowdown_min_speed",
                             "shrinkage_slowdown_long_run", "shrinkage_slowdown_corner_distance"})
         toggle_field(key, config->opt_bool("shrinkage_slowdown"));
-    const bool buried_relief = config->opt_bool("buried_top_relief");
-    const bool cosmetic_relief = config->opt_bool("cosmetic_top_relief") || buried_relief;
-    toggle_field("cosmetic_top_relief", !buried_relief);
+    const bool structural = config->opt_enum<LocalizedShrinkageStrategy>("localized_shrinkage_strategy") ==
+                            LocalizedShrinkageStrategy::StrengthPreserving;
+    for (const char *key : {"strength_bridge_span", "strength_bridge_speed", "strength_deck_density",
+                            "strength_solid_direction", "strength_solid_zones", "strength_wall_timing", "strength_deck_cooling"})
+        toggle_line(key, structural, -1, _L("Select the strength-preserving shrinkage strategy."));
+    toggle_field("strength_bridge_speed", structural && config->opt_float("strength_bridge_span") > 0.,
+                 -1, _L("Set a positive short internal bridge span."));
+    const bool buried_relief = !structural && config->opt_bool("buried_top_relief");
+    const bool cosmetic_relief = !structural && (config->opt_bool("cosmetic_top_relief") || buried_relief);
+    toggle_field("buried_top_relief", !structural, -1, _L("Strength-preserving mode keeps solid layers intact."));
+    toggle_field("cosmetic_top_relief", !structural && !buried_relief);
     toggle_field("cosmetic_top_relief_gap", cosmetic_relief);
     toggle_field("cosmetic_top_relief_spacing", cosmetic_relief);
     toggle_field("buried_top_relief_depth", buried_relief);
@@ -1200,6 +1207,12 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     // geometrically a flat bed and uses the ordinary plate brim, hence the separate
     // is_belt_tilted test.
     const auto *warp_mitigation = config->option<ConfigOptionBool>("automatic_warp_mitigation");
+    const auto *fan_limit = config->option<ConfigOptionPercent>("warp_long_layer_fan_limit");
+    toggle_field("warp_fan_feature_lead_time", fan_limit && fan_limit->value < 100., -1,
+        _L("To adjust the feature fan lead time, lower the ABS and ASA long-layer fan limit below 100 percent."));
+    for (const char *key : {"warp_balance_solid_infill", "warp_anchor_brim"})
+        toggle_field(key, warp_mitigation && warp_mitigation->value && !is_belt_tilted, -1,
+            _L("Enable automatic warp mitigation on a printer without a tilted belt to use this setting."));
     bool have_brim = config->opt_enum<BrimType>("brim_type") != btNoBrim ||
                      (warp_mitigation && warp_mitigation->value);
     const wxString brim_reason = _L("Select a brim type other than No brim to use this setting.");
@@ -1259,36 +1272,48 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     const wxString support_reason = is_belt_printer ? enable_support_reason :
                                                     _L("Enable support or add raft layers to edit this setting.");
 
-    toggle_field("slow_down_layer_above_dissimilar_support_interface", have_support_material, -1, support_reason);
-    const bool slow_support_contacts = have_support_material && config->opt_bool("slow_down_layer_above_dissimilar_support_interface");
+    SupportType support_type = config->opt_enum<SupportType>("support_type");
+    const bool fin_only = support_type == stFinAuto;
+    const bool ordinary_support = have_support_material && (!fin_only || have_raft);
+    const wxString interface_reason = fin_only && !have_raft ?
+        _L("Fins use the fin filament for their contacts, without support interfaces.") : support_reason;
+    toggle_field("slow_down_layer_above_dissimilar_support_interface", ordinary_support, -1, interface_reason);
+    const bool slow_support_contacts = ordinary_support && config->opt_bool("slow_down_layer_above_dissimilar_support_interface");
     for (const char *key : {"dissimilar_support_interface_speed", "dissimilar_support_interface_speed_layers"})
         toggle_field(key, slow_support_contacts, -1,
-                     !have_support_material ? support_reason : _L("Enable Slow dissimilar support contacts to edit this setting."));
+                     !ordinary_support ? interface_reason : _L("Enable Slow dissimilar support contacts to edit this setting."));
 
-    SupportType support_type = config->opt_enum<SupportType>("support_type");
     bool have_support_interface = config->opt_int("support_interface_top_layers") > 0 || config->opt_int("support_interface_bottom_layers") > 0;
     bool have_support_soluble = have_support_material && config->opt_float("support_top_z_distance") == 0;
     auto support_style = config->opt_enum<SupportMaterialStyle>("support_style");
+    const bool automatic_fins = fin_only ? config->opt_bool("enable_support") : config->opt_bool("support_stabilizing_fins");
+    toggle_field("support_type", have_support_material, -1, support_reason);
     for (auto el : { "support_style", "support_base_pattern",
         "support_base_pattern_spacing", "support_expansion", "support_angle",
         "support_interface_pattern", "support_interface_top_layers", "support_interface_bottom_layers",
         "bridge_no_support", "max_bridge_length", "support_top_z_distance", "support_bottom_z_distance",
-        "support_type", "support_on_build_plate_only", "support_critical_regions_only", "support_interface_not_for_body",
+        "support_on_build_plate_only", "support_critical_regions_only", "support_interface_not_for_body",
         "support_object_xy_distance", "support_object_first_layer_gap", "independent_support_layer_height"})
-        toggle_field(el, have_support_material, -1, support_reason);
-    toggle_field("support_threshold_angle", have_support_material && is_auto(support_type), -1,
+        toggle_field(el, have_support_material && !fin_only, -1, fin_only ? _L("Fin supports use the breakaway fin settings.") : support_reason);
+    const bool automatic_overhangs = !fin_only && is_auto(support_type);
+    toggle_field("support_threshold_angle", have_support_material && automatic_overhangs, -1,
                  !have_support_material ? support_reason : _L("Select an automatic support type to edit the threshold angle."));
-    toggle_field("support_threshold_overlap", config->opt_int("support_threshold_angle") == 0 && have_support_material && is_auto(support_type), -1,
+    toggle_field("support_threshold_overlap", config->opt_int("support_threshold_angle") == 0 && have_support_material && automatic_overhangs, -1,
                  !have_support_material ? support_reason : _L("Select an automatic support type and set the threshold angle to zero to edit threshold overlap."));
     //toggle_field("support_closing_radius", have_support_material && support_style == smsSnug);
 
     bool support_is_tree = config->opt_bool("enable_support") && is_tree(support_type);
     bool support_is_organic = support_is_tree && (support_style == smsTreeOrganic || support_style == smsDefault);
     bool support_is_normal_tree = support_is_tree && !support_is_organic;
-    toggle_field("support_tree_arc_shelves", support_is_normal_tree, -1,
-                 _L("Enable tree supports with the Slim, Strong or Hybrid style to use arc-grown shelves."));
-    toggle_field("support_tree_arc_shelf_max_span", support_is_normal_tree && config->opt_bool("support_tree_arc_shelves"), -1,
+    // A Normal default can still have explicitly painted tree contacts.
+    const bool can_use_arc_shelves = config->opt_bool("enable_support") && !fin_only && !support_is_organic && !is_belt_printer;
+    toggle_field("support_tree_arc_shelves", can_use_arc_shelves, -1,
+                 _L("Enable support with a non-Organic style to use arc-grown shelves on tree branches, including painted tree regions."));
+    toggle_field("support_tree_arc_shelf_max_span", can_use_arc_shelves && config->opt_bool("support_tree_arc_shelves"), -1,
                  _L("Enable arc-grown support shelves to edit their maximum span."));
+
+    toggle_line("support_fin_length", automatic_fins, -1,
+                _L("Only automatic fins use a fixed reach."));
 
     // hide settings that are not used by tree supports
     toggle_line("support_threshold_overlap", !support_is_tree, -1, _L("Threshold overlap is unavailable for tree supports.")); // ORCA: tree supports do not use Threshold Overlap
@@ -1310,12 +1335,12 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     toggle_line("bridge_no_support", !support_is_tree, -1, _L("Tree supports use maximum bridge length instead of the bridge support setting."));
     toggle_line("support_critical_regions_only", is_auto(support_type) && support_is_tree, -1, _L("Enable automatic tree supports to show this setting."));
 
-    for (auto el : { "support_interface_filament",
-        "support_interface_loop_pattern", "support_bottom_interface_spacing", "support_interface_top_temperature" })
-        toggle_field(el, have_support_material && have_support_interface, -1,
-                     !have_support_material ? support_reason : _L("Set top or bottom support interface layers above zero to edit this setting."));
+    const bool use_interface = ordinary_support && have_support_interface;
+    for (auto el : { "support_interface_filament", "support_interface_loop_pattern", "support_bottom_interface_spacing", "support_interface_top_temperature" })
+        toggle_field(el, use_interface, -1,
+                     !ordinary_support ? interface_reason : _L("Set top or bottom support interface layers above zero to edit this setting."));
 
-    bool can_ironing_support = have_raft || (have_support_material && config->opt_int("support_interface_top_layers") > 0);
+    bool can_ironing_support = have_raft || (use_interface && config->opt_int("support_interface_top_layers") > 0);
     toggle_field("support_ironing", can_ironing_support, -1, _L("Enable a raft, or enable supports with top interface layers, to use support ironing."));
     bool has_support_ironing = can_ironing_support && config->opt_bool("support_ironing");
     for (auto el : {"support_ironing_pattern", "support_ironing_flow", "support_ironing_spacing", "support_ironing_nonplanar" })
@@ -1331,8 +1356,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
         if (config->has(el))
             toggle_line(el, has_nonplanar_support_ironing);
     // Orca: Force solid support interface when using support ironing
-    toggle_field("support_interface_spacing", have_support_material && have_support_interface && !has_support_ironing, -1,
-                 !have_support_material ? support_reason :
+    toggle_field("support_interface_spacing", use_interface && !has_support_ironing, -1,
+                 !ordinary_support ? interface_reason :
                  !have_support_interface ? _L("Set top or bottom support interface layers above zero to edit interface spacing.") :
                                           _L("Support ironing requires a solid interface, so interface spacing cannot be edited."));
 
@@ -1350,7 +1375,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     //toggle_field("support_material_synchronize_layers", have_support_soluble);
 
     toggle_field("inner_wall_line_width", have_perimeters || have_skirt || have_brim, -1, _L("Enable walls, a skirt or a brim to edit inner wall line width."));
-    toggle_field("support_filament", have_support_material || have_skirt, -1, _L("Enable support, a raft, or a skirt to select the support filament."));
+    toggle_field("support_filament", automatic_fins || have_support_material || have_skirt, -1, _L("Enable support, a raft, or a skirt to select the support filament."));
 
     toggle_line("raft_contact_distance", have_raft && !have_support_soluble, -1,
                 !have_raft ? _L("Add raft layers to show raft contact distance.") : _L("Raft contact distance is unavailable when the top support Z distance is zero."));

@@ -46,8 +46,8 @@ void FillBedJob::prepare()
     m_selected.clear();
     m_unselected.clear();
     m_bedpts.clear();
-
-    params = init_arrange_params(m_plater);
+    m_curved_plate = -1;
+    m_gantry_config.clear();
 
     m_object_idx = m_plater->get_selected_object_idx();
     if (m_object_idx == -1)
@@ -61,6 +61,8 @@ void FillBedJob::prepare()
     int sel_ret = plate_list.select_plate_by_obj(m_object_idx, sel_id);
     BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(":select plate obj_id %1%, ins_id %2%, ret %3%}") % m_object_idx % sel_id % sel_ret;
 
+    // Arrange settings (notably by-object mode) belong to the destination.
+    params = init_arrange_params(m_plater);
     PartPlate* plate = plate_list.get_curr_plate();
     Model& model = m_plater->model();
     BoundingBox plate_bb = plate->get_bounding_box_crd();
@@ -68,9 +70,19 @@ void FillBedJob::prepare()
     int cur_plate_index = plate->get_index();
 
     ModelObject *model_object = m_plater->model().objects[m_object_idx];
-    if (model_object->instances.empty()) return;
+    if (size_t(sel_id) >= model_object->instances.size()) return;
 
-    const Slic3r::DynamicPrintConfig& global_config = wxGetApp().preset_bundle->full_config();
+    DynamicPrintConfig global_config = wxGetApp().preset_bundle->full_config();
+    const bool curved = resolve_curved_arrange_config(global_config, model, plate_list, ArrangeScope::FillBed, params);
+    ModelInstance *mi = model_object->instances[sel_id];
+    ArrangePolygon template_ap = get_instance_arrange_poly(mi, global_config);
+    set_arrange_polygon_bed_exclusion_extruders(template_ap, *model_object, *plate, global_config);
+    if (curved) {
+        if (sel_ret != 0 || plate->is_locked()) return;
+        m_curved_plate = cur_plate_index;
+        m_gantry_config.apply_only(global_config, {"sequential_print_gantry_model", "sequential_print_gantry_geometry",
+                                                   "printer_notes", "belt_printer"});
+    }
     m_selected.reserve(model_object->instances.size());
     for (size_t oidx = 0; oidx < model.objects.size(); ++oidx)
     {
@@ -79,7 +91,9 @@ void FillBedJob::prepare()
         {
             bool selected = (oidx == m_object_idx);
 
-            ArrangePolygon ap = get_instance_arrange_poly(mo->instances[inst_idx], global_config);
+            if (curved && selected && !plate->contain_instance(oidx, inst_idx)) continue;
+            ModelInstance *instance = mo->instances[inst_idx];
+            ArrangePolygon ap = instance == mi ? template_ap : get_instance_arrange_poly(instance, global_config);
             set_arrange_polygon_bed_exclusion_extruders(ap, *mo, *plate, global_config);
             BoundingBox ap_bb = ap.transformed_poly().contour.bounding_box();
             ap.name = mo->name;
@@ -172,18 +186,17 @@ void FillBedJob::prepare()
 
     double sc = scaled<double>(1.) * scaled(1.);
 
-    auto polys = offset_ex(m_selected.front().poly, params.min_obj_distance / 2);
-    ExPolygon poly = polys.empty() ? m_selected.front().poly : polys.front();
+    const ArrangePolygon &fill_template = curved ? template_ap : m_selected.front();
+    auto polys = offset_ex(fill_template.poly, params.min_obj_distance / 2);
+    ExPolygon poly = polys.empty() ? fill_template.poly : polys.front();
     double poly_area = poly.area() / sc;
-    const ArrangePolygon &fill_template = m_selected.front();
     double unsel_area = std::accumulate(m_unselected.begin(),
                                         m_unselected.end(), 0.,
-                                        [cur_plate_index, &fill_template](double s, const auto &ap) {
+                                        [bed = curved ? 0 : cur_plate_index, &fill_template](double s, const auto &ap) {
                                             //BBS: m_unselected instance is in the same partplate
                                             const bool exclusion_applies = !ap.is_bed_exclusion ||
                                                 bed_exclusion_applies(fill_template, ap);
-                                            return s + (ap.bed_idx == cur_plate_index && exclusion_applies) * ap.poly.area();
-                                            //return s + (ap.bed_idx == 0) * ap.poly.area();
+                                            return s + (ap.bed_idx == bed && exclusion_applies) * ap.poly.area();
                                         }) / sc;
 
     double fixed_area = unsel_area + m_selected.size() * poly_area;
@@ -192,16 +205,9 @@ void FillBedJob::prepare()
     // This is the maximum number of items, the real number will always be close but less.
     int needed_items = (bed_area - fixed_area) / poly_area;
 
-    //int sel_id = m_plater->get_selection().get_instance_idx();
-    // if the selection is not a single instance, choose the first as template
-    //sel_id = std::max(sel_id, 0);
-    ModelInstance *mi = model_object->instances[sel_id];
-    ArrangePolygon template_ap = get_instance_arrange_poly(mi, global_config);
-    set_arrange_polygon_bed_exclusion_extruders(template_ap, *model_object, *plate, global_config);
-
     for (int i = 0; i < needed_items; ++i) {
         ArrangePolygon ap = template_ap;
-        ap.poly = m_selected.front().poly;
+        if (!curved) ap.poly = m_selected.front().poly;
         ap.bed_idx = PartPlateList::MAX_PLATES_COUNT;
         ap.itemid = -1;
         ap.setter = [this, mi](const ArrangePolygon &p) {
@@ -212,6 +218,11 @@ void FillBedJob::prepare()
             } else {
                 ModelObject* newObj = m_plater->model().add_object(*mo);
                 newObj->name = mo->name +" "+ std::to_string(p.itemid);
+                if (m_curved_plate >= 0 && newObj->instances.size() > 1) {
+                    // A single packed polygon represents one copy of the selected instance.
+                    newObj->clear_instances();
+                    newObj->add_instance(*mi);
+                }
                 for (ModelInstance *new_instance : newObj->instances)
                     new_instance->apply_arrange_result(p.translation.cast<double>(), p.rotation);
             }
@@ -332,6 +343,22 @@ void FillBedJob::process(Ctl &ctl)
 
     } else {
         arrangement::arrange(m_selected, m_unselected, m_bedpts, params);
+        if (m_curved_plate >= 0 && !ctl.was_canceled()) {
+            // An existing instance that didn't fit would remain at its old
+            // position but be missing from collision checks. Keep the old layout.
+            if (std::any_of(m_selected.begin(), m_selected.end(),
+                            [](const ArrangePolygon &part) { return part.priority > 0 && part.bed_idx != 0; })) {
+                m_selected.clear();
+                return;
+            }
+            // Fill bed stops packing at the first overflow. Refine only the
+            // committed logical bed, with real cancellation still active.
+            m_selected.erase(std::remove_if(m_selected.begin(), m_selected.end(),
+                [](const ArrangePolygon &part) { return part.bed_idx != 0; }), m_selected.end());
+            params.stopcondition = [&ctl] { return ctl.was_canceled(); };
+            arrangement::update_curved_bands(params, m_selected, m_unselected, m_gantry_config);
+            arrangement::space_curved_roofs(m_selected, m_unselected, m_bedpts, params);
+        }
     }
 
     // finalize just here.
@@ -348,7 +375,7 @@ void FillBedJob::finalize(bool canceled, std::exception_ptr &eptr)
     if (canceled || eptr)
         return;
 
-    if (m_object_idx == -1) return;
+    if (m_object_idx == -1 || m_selected.empty()) return;
 
     ModelObject *model_object = m_plater->model().objects[m_object_idx];
     if (model_object->instances.empty()) return;
@@ -357,6 +384,7 @@ void FillBedJob::finalize(bool canceled, std::exception_ptr &eptr)
     PartPlateList& plate_list = m_plater->get_partplate_list();
     int plate_cols = plate_list.get_plate_cols();
     int cur_plate = plate_list.get_curr_plate_index();
+    if (m_curved_plate >= 0 && (cur_plate != m_curved_plate || plate_list.get_curr_plate()->is_locked())) return;
 
     size_t inst_cnt = model_object->instances.size();
 

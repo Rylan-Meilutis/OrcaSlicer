@@ -1156,14 +1156,22 @@ TEST_CASE("a target takes the settings its panel offers", "[Mcp]")
     const std::vector<std::string> range  = target_options("height_range", 1);
     CHECK(has(part, "wall_loops"));
     CHECK_FALSE(has(part, "layer_height"));
-    // A part takes what an object takes, and a height range what a part takes and the layer height.
+    // Segment directions belong to volumes only. All other part settings also
+    // apply to objects and height ranges, which add the layer height.
+    const Targets part_only{"layer_rotation_b", "layer_rotation_c"};
+    for (const std::string& key : part_only) {
+        INFO(key);
+        CHECK(targets_taking(key, 1) == Targets{"part"});
+    }
     for (const std::string& key : part) {
         INFO(key);
+        if (has(part_only, key))
+            continue;
         CHECK(has(object, key));
         CHECK(has(range, key));
     }
     CHECK(has(range, "layer_height"));
-    CHECK(range.size() == part.size() + 1);
+    CHECK(range.size() + part_only.size() == part.size() + 1);
     // The filament each row's filament column sets.
     for (const std::vector<std::string>* keys : {&object, &part, &range})
         CHECK(has(*keys, "extruder"));

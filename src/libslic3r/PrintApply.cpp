@@ -3,7 +3,9 @@
 #include "Geometry.hpp"
 #include "CustomGCode.hpp"
 #include "Config.hpp"
+#include "BedSurface.hpp"
 #include "Model.hpp"
+#include "NonplanarTop.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
 #include "Print.hpp"
@@ -13,6 +15,7 @@
 #include "FilamentMixer.hpp"
 #include "MachineTopology.hpp"
 #include "Slicing.hpp"
+#include "Support/SupportFin.hpp"
 #include "libslic3r.h"
 #include "PrintConfig.hpp"
 #include "WarpMitigation.hpp"
@@ -21,6 +24,7 @@
 #include "TriangleSelector.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <atomic>
 #include <boost/log/trivial.hpp>
@@ -258,6 +262,19 @@ static bool layer_height_ranges_equal(const t_layer_config_ranges &lr1, const t_
             return false;
     }
     return true;
+}
+
+// An explicit solid direction pins the raster even if its value equals
+// the inherited angle. The resolved PrintRegionConfig cannot express this.
+static bool solid_direction_pinned(const ModelObject &object)
+{
+    return object.config.has("solid_infill_direction") ||
+           std::any_of(object.volumes.begin(), object.volumes.end(), [](const ModelVolume *volume) {
+               return volume->config.has("solid_infill_direction");
+           }) ||
+           std::any_of(object.layer_config_ranges.begin(), object.layer_config_ranges.end(), [](const auto &range) {
+               return range.second.has("solid_infill_direction");
+           });
 }
 
 // Returns true if va == vb when all CustomGCode items that are not ToolChangeCode are ignored.
@@ -1331,7 +1348,11 @@ void Print::update_shrinkage_compensation(size_t num_extruders, std::vector<int>
         if (std::none_of(model_object->instances.begin(), model_object->instances.end(), [](const ModelInstance *mi) { return mi->is_printable(); }))
             continue;
         const PrintObjectConfig object_config = PrintObject::object_config_from_model_object(m_default_object_config, *model_object, num_extruders, variant_index);
-        if (PrintObject::has_support_material(object_config))
+        const bool fins = PrintObject::has_auto_fins(object_config) || has_painted_support_fins(*model_object);
+        if (fins && object_config.support_fin_filament.value > 0)
+            extruders.emplace_back(object_config.support_fin_filament.value - 1);
+        if (PrintObject::has_support(object_config) || PrintObject::has_raft(object_config) ||
+            (fins && object_config.support_fin_filament.value <= 0))
             append_support_extruders(object_config, (unsigned int)num_extruders, extruders);
         if (append_painted_everywhere_extruders(object_config, *model_object, extruders))
             continue;
@@ -1383,9 +1404,19 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: enter")%__LINE__;
     // Normalize the config.
     resolve_project_filament_bindings(new_full_config, project_default_filament(model));
-    if (const auto *automatic = new_full_config.option<ConfigOptionBool>("automatic_warp_mitigation");
-        purpose == ApplyPurpose::Normal && automatic && automatic->value)
-        apply_warp_mitigations(new_full_config, assess_warp_risk(new_full_config, model));
+    // Resolve on the private copy before thermal analysis and G-code expansion.
+    // A snapshot left unresolved is reported by Print::validate.
+    resolve_bed_surface(new_full_config);
+    if (m_full_print_config.has(bed_surface_key) && !new_full_config.has(bed_surface_key))
+        new_full_config.set_key_value(bed_surface_key, new ConfigOptionString(""));
+    if (m_full_print_config.has(bed_surface_work_key) && !new_full_config.has(bed_surface_work_key))
+        new_full_config.set_key_value(bed_surface_work_key, new ConfigOptionFloats{0.});
+    const auto *automatic = new_full_config.option<ConfigOptionBool>("automatic_warp_mitigation");
+    const bool auto_warp = purpose == ApplyPurpose::Normal && automatic && automatic->value;
+    const bool refresh_warp_brims = auto_warp || m_config.automatic_warp_mitigation.value;
+    const WarpRisk warp_risk = auto_warp ? assess_warp_risk(new_full_config, model) : WarpRisk{};
+    if (auto_warp)
+        apply_warp_mitigations(new_full_config, warp_risk, false);
 	new_full_config.option("print_settings_id",            true);
 	new_full_config.option("filament_settings_id",         true);
 	new_full_config.option("printer_settings_id",          true);
@@ -1987,15 +2018,38 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             model_object.assign_copy(model_object_new);
         } else {
             model_object_status.print_object_regions_status = ModelObjectStatus::PrintObjectRegionsStatus::Valid;
+            // Compare the raw overrides before synchronizing any configs.
+            // All retained instances of this object share these regions.
+            if (const auto *regions = model_object_status.print_object_regions; regions != nullptr) {
+                const bool balance = m_config.automatic_warp_mitigation.value && m_config.warp_balance_solid_infill.value &&
+                    model_object.layer_config_ranges.empty() &&
+                    std::none_of(model_object.volumes.begin(), model_object.volumes.end(),
+                                 [](const ModelVolume *volume) { return volume->is_region_modifier(); });
+                const bool adaptive = std::any_of(regions->all_regions.begin(), regions->all_regions.end(), [balance](const auto &region) {
+                    const PrintRegionConfig &cfg = region->config();
+                    return cfg.solid_infill_direction.value == 45. &&
+                           (balance || (cfg.localized_shrinkage_strategy.value == LocalizedShrinkageStrategy::StrengthPreserving &&
+                                        (cfg.strength_solid_direction.value || cfg.strength_solid_zones.value)));
+                });
+                if (adaptive && solid_direction_pinned(model_object) != solid_direction_pinned(model_object_new))
+                    for (const PrintObjectStatus &status : print_objects_range)
+                        update_apply_status(status.print_object->invalidate_step(posInfill));
+            }
             if (supports_differ || model_custom_supports_data_changed(model_object, model_object_new)) {
                 // First stop background processing before shuffling or deleting the ModelVolumes in the ModelObject's list.
                 if (supports_differ) {
                     this->call_cancel_callback();
                     update_apply_status(false);
                 }
-                // Invalidate just the supports step.
-                for (const PrintObjectStatus &print_object_status : print_objects_range)
-                    update_apply_status(print_object_status.print_object->invalidate_step(posSupportMaterial));
+                // Redrawing or removing a fin can change the projected contact
+                // layer even when the highest painted Z on the plate is fixed.
+                const bool fin_changed = nonplanar_support_tool_floor() > 0. &&
+                    (has_painted_support_fins(model_object) || has_painted_support_fins(model_object_new));
+                for (const PrintObjectStatus &print_object_status : print_objects_range) {
+                    PrintObject *object = print_object_status.print_object;
+                    update_apply_status(object->invalidate_step(fin_changed && nonplanar_top_requested(*object) ?
+                                                               posSlice : posSupportMaterial));
+                }
             }
             if (precise_seam_differ) {
                 // First stop background processing before shuffling or deleting the ModelVolumes in the ModelObject's list.
@@ -2020,8 +2074,9 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             bool object_config_changed = ! model_object.config.timestamp_matches(model_object_new.config);
 			if (object_config_changed)
 				model_object.config.assign_config(model_object_new.config);
-            if (! object_diff.empty() || object_config_changed || num_extruders_changed ) {
+            if (! object_diff.empty() || object_config_changed || num_extruders_changed || refresh_warp_brims) {
                 PrintObjectConfig new_config = PrintObject::object_config_from_model_object(m_default_object_config, model_object, num_extruders, print_variant_index);
+                apply_object_warp_brim(new_config, model_object_new, warp_risk, m_config.belt_printer.value);
                 for (const PrintObjectStatus &print_object_status : print_object_status_db.get_range(model_object)) {
                     t_config_option_keys diff = print_object_status.print_object->config().diff(new_config);
                     if (! diff.empty()) {
@@ -2114,10 +2169,12 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             // Generate a list of trafos and XY offsets for instances of a ModelObject
             // Producing the config for PrintObject on demand, caching it at print_object_last.
             const PrintObject *print_object_last = nullptr;
-            auto print_object_apply_config = [this, &print_object_last, model_object, num_extruders, &print_variant_index](PrintObject *print_object) {
-                print_object->config_apply(print_object_last ?
+            auto print_object_apply_config = [this, &print_object_last, model_object, num_extruders, &print_variant_index, &warp_risk](PrintObject *print_object) {
+                PrintObjectConfig config = print_object_last ?
                     print_object_last->config() :
-                    PrintObject::object_config_from_model_object(m_default_object_config, *model_object, num_extruders, print_variant_index));
+                    PrintObject::object_config_from_model_object(m_default_object_config, *model_object, num_extruders, print_variant_index);
+                apply_object_warp_brim(config, *model_object, warp_risk, m_config.belt_printer.value);
+                print_object->config_apply(config);
                 print_object_last = print_object;
             };
             if (old.empty()) {
@@ -2458,6 +2515,20 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                     // invalidate_step() drops the slicing parameters, and validate() reads them before slicing.
                     object->update_slicing_parameters();
                 }
+        }
+    }
+
+    // A support edit on one object can change the safe curved host layers
+    // on its neighbours. Rebuild only when the derived plate limit changes.
+    if (apply_status != APPLY_STATUS_UNCHANGED) {
+        const double floor = nonplanar_manual_support_tool_floor(*this);
+        if (std::abs(floor - nonplanar_support_tool_floor()) > EPSILON) {
+            for (PrintObject *object : m_objects)
+                if (nonplanar_top_requested(*object)) {
+                    update_apply_status(object->invalidate_step(posSlice));
+                    object->update_slicing_parameters();
+                }
+            m_nonplanar_support_tool_floor.store(floor, std::memory_order_relaxed);
         }
     }
 

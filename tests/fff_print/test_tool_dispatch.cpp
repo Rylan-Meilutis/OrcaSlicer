@@ -188,6 +188,12 @@ TEST_CASE("A sliced independent-tool job retains its motions during physical too
     mapped_model.objects[1]->config.set("extruder", 1);
     Print mapped_print;
     mapped_print.set_status_silent();
+    // This fixture constructs its target without PresetBundle. A
+    // resolved per-print fin binding must follow the same permutation
+    // as its material, even when this model has no fin paint.
+    REQUIRE(target.opt_int("support_fin_filament") == 1);
+    CHECK_FALSE(equivalent_tool_mapping_config(print.full_print_config(), target, {1,0}));
+    target.set("support_fin_filament", 2);
     mapped_print.apply(mapped_model, target);
     REQUIRE(equivalent_tool_mapping_config(print.full_print_config(), mapped_print.full_print_config(), {1,0}));
     // Config-only fixtures can omit identifiers that a PresetBundle normally

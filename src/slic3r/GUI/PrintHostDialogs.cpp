@@ -76,6 +76,8 @@
 #include "Flashforge.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
+#include "PartPlate.hpp"
+#include "Plater.hpp"
 #include "MsgDialog.hpp"
 #include "I18N.hpp"
 #include "MainFrame.hpp"
@@ -1920,6 +1922,10 @@ void ElegooPrintHostSendDialog::EndModal(int ret)
 
 BedType ElegooPrintHostSendDialog::appBedType() const
 {
+    if (auto *plater = wxGetApp().plater())
+        if (const auto *plate = plater->get_partplate_list().get_curr_plate())
+            if (auto type = plate->get_bed_type(true); type != btDefault)
+                return type;
     std::string str_bed_type = wxGetApp().app_config->get("curr_bed_type");
     int bed_type_value = atoi(str_bed_type.c_str());
     return static_cast<BedType>(bed_type_value);

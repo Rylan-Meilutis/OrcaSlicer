@@ -465,7 +465,7 @@ TEST_CASE("Temperature tower arc bridges retain coherent supported courses", "[F
     REQUIRE(count > 0);
 }
 
-TEST_CASE("External bridge overlap replaces density without changing strand flow", "[Fill][BridgeOverlap]")
+TEST_CASE("External bridge overlap matches the equivalent density including fitted strand flow", "[Fill][BridgeOverlap]")
 {
     auto bridge_paths = [](double overlap, double density) {
         Print print;
@@ -494,8 +494,10 @@ TEST_CASE("External bridge overlap replaces density without changing strand flow
     CHECK(overlap.first > normal.first);
     CHECK_THAT(overlap.first, Catch::Matchers::WithinAbs(density.first, 1e-6));
     CHECK_THAT(overlap.first, Catch::Matchers::WithinAbs(override_density.first, 1e-6));
-    CHECK_THAT(overlap.second / overlap.first,
-               Catch::Matchers::WithinRel(normal.second / normal.first, 1e-5));
+    // Bridge fitting can narrow the lines to fit one more strand. Match the
+    // fitted 125% reference, not the unrelated 100% line count and diameter.
+    CHECK_THAT(overlap.second, Catch::Matchers::WithinAbs(density.second, 1e-6));
+    CHECK_THAT(overlap.second, Catch::Matchers::WithinAbs(override_density.second, 1e-6));
 }
 
 TEST_CASE("Non-planar candidate marking preserves wall direction and rejected brick geometry",
@@ -1913,6 +1915,47 @@ TEST_CASE("Arc overhangs keep consecutive starts on the current side", "[Fill][A
     }
 }
 
+TEST_CASE("A grounded arc ledge stays continuous up to a retained wall", "[Fill][ArcOverhang][Travel][Regression]")
+{
+    const bool interrupted = GENERATE(false, true);
+    const auto rect = [](double x, double y, double w, double h) {
+        return ExPolygon(Points{Point::new_scale(x, y), Point::new_scale(x + w, y),
+                                Point::new_scale(x + w, y + h), Point::new_scale(x, y + h)});
+    };
+    const ExPolygon region = rect(0., 0., 20., 5.5);
+    const ExPolygons foundation{rect(0., 0., 20., 1.4)};
+    const ExPolygons walls = interrupted ? ExPolygons{rect(9.8, -1., 0.4, 3.)} : ExPolygons{};
+    Surface surface(stBottomBridge, region);
+    surface.bridge_angle = 0.;
+    std::unique_ptr<Fill> fill(Fill::new_from_type("arc-overhang"));
+    fill->spacing = 0.45;
+    fill->bounding_box = get_extents(region);
+    PrintRegionConfig config;
+    config.arc_overhang_recursive_fill.value = true;
+    config.arc_overhang_overlap.value = 25.;
+    FillParams params;
+    params.density = 1.f;
+    params.resolution = 0.003f;
+    params.config = &config;
+    params.extrusion_role = erArcOverhang;
+    params.arc_anchor_regions = &foundation;
+    params.arc_root_anchor_regions = &foundation;
+    params.arc_obstacle_regions = &walls;
+    Polylines prior;
+    params.arc_prior_paths = &prior;
+    const Polylines paths = fill->fill_surface(&surface, params);
+    REQUIRE_FALSE(paths.empty());
+    REQUIRE(paths.size() == prior.size());
+    const auto &starter = paths.front();
+    CHECK(starter.first_point().distance_to(starter.last_point()) > scale_(interrupted ? 8. : 17.));
+    CHECK(diff_pl(Polylines{starter}, foundation).empty());
+    if (interrupted)
+        CHECK(intersection_pl(paths, offset_ex(walls, -float(scale_(0.01)))).empty());
+    CHECK_FALSE(arc_paths_have_proper_crossing(paths));
+    for (size_t i = 0; i < paths.size(); ++i)
+        CHECK(paths[i].points == prior[i].points);
+}
+
 TEST_CASE("Primary arc overhangs cover the bottom and start on its perimeter", "[Fill][ArcOverhang][Coverage]")
 {
     const ExPolygon expolygon(Points{
@@ -2817,6 +2860,49 @@ TEST_CASE("Arc anchoring uses the retained wall width", "[Fill][ArcOverhang][Anc
     }
 }
 
+TEST_CASE("High-overlap arc families restart beyond the clipped parent bead", "[Fill][ArcOverhang][Recursive][Coverage]")
+{
+    // The near corner forces a second family to grow from printed beads,
+    // not from the narrow strip of lower-layer material along the left.
+    const ExPolygon region(Points{
+        Point::new_scale(0., 0.), Point::new_scale(9., 0.), Point::new_scale(9., 4.),
+        Point::new_scale(28., 4.), Point::new_scale(28., 14.), Point::new_scale(0., 14.)});
+    const ExPolygons foundation{ExPolygon(Points{
+        Point::new_scale(0., 0.), Point::new_scale(0.6, 0.),
+        Point::new_scale(0.6, 14.), Point::new_scale(0., 14.)})};
+    Surface surface(stBottomBridge, region);
+    surface.bridge_angle = 0.;
+    constexpr double width = 0.45;
+    std::unique_ptr<Fill> fill(Fill::new_from_type("arc-overhang"));
+    fill->spacing = width;
+    fill->bounding_box = get_extents(region);
+    PrintRegionConfig config;
+    config.arc_overhang_recursive_fill.value = true;
+    config.arc_overhang_overlap.value = 50.;
+    FillParams params;
+    params.density = 1.f;
+    params.resolution = 0.003f;
+    params.config = &config;
+    params.arc_anchor_regions = &foundation;
+    params.arc_root_anchor_regions = &foundation;
+    const Polylines paths = fill->fill_surface(&surface, params);
+    REQUIRE_FALSE(paths.empty());
+    CHECK_FALSE(arc_paths_have_proper_crossing(paths));
+
+    // No course may rely on a future bead or exceed the bonded reach.
+    const double reach = width * (1. - config.arc_overhang_overlap.value / 200.);
+    ExPolygons deposited = offset_ex(foundation, float(scale_(0.4 * width)));
+    for (const Polyline &path : paths) {
+        CHECK(diff_pl(Polylines{path}, deposited).empty());
+        append(deposited, union_ex(offset(path, float(scale_(reach + params.resolution)),
+                                          Slic3r::jtRound, scale_(0.0001), Slic3r::etOpenRound)));
+        deposited = union_ex(deposited);
+    }
+    ExPolygons covered = union_ex(offset(paths, float(scale_(0.5 * width))));
+    append(covered, foundation);
+    CHECK(opening_ex(diff_ex(ExPolygons{region}, union_ex(covered)), float(scale_(0.75 * width))).empty());
+}
+
 TEST_CASE("Recursive arc growth preserves coverage and coherent families", "[Fill][ArcOverhang][Recursive][Coverage]")
 {
     const bool narrow = GENERATE(false, true);
@@ -3104,6 +3190,44 @@ TEST_CASE("Short recursive bridge arcs remain attached to the deposited prefix",
     double missing = 0.;
     for (const ExPolygon &hole : holes) missing += std::abs(hole.area());
     CHECK(missing < 0.01 * std::abs(region.area()));
+}
+
+TEST_CASE("Opposing bridge crowns do not deposit the middle course twice", "[Fill][ArcOverhang][Narrow][Regression]")
+{
+    // At 25% overlap the two 0.3375 mm-pitch families would end with
+    // only about 0.10 mm between their crowns at this span.
+    constexpr double length = 28.04;
+    const auto strip = [](double y0, double y1) {
+        return ExPolygon(Points{Point::new_scale(0., y0), Point::new_scale(4.5, y0),
+                                Point::new_scale(4.5, y1), Point::new_scale(0., y1)});
+    };
+    const ExPolygons roots{strip(0., 0.6), strip(length - 0.6, length)};
+    Surface surface(stBottomBridge, strip(0., length));
+    surface.bridge_angle = 0.;
+    std::unique_ptr<Fill> fill(Fill::new_from_type("arc-overhang"));
+    fill->spacing = 0.45;
+    fill->bounding_box = get_extents(surface.expolygon);
+    PrintRegionConfig config;
+    config.arc_overhang_recursive_fill.value = true;
+    config.arc_overhang_overlap.value = 25.;
+    FillParams params;
+    params.density = 1.f;
+    params.resolution = 0.003f;
+    params.config = &config;
+    params.extrusion_role = erArcBridge;
+    params.arc_anchor_regions = params.arc_root_anchor_regions = &roots;
+    const Polylines paths = fill->fill_surface(&surface, params);
+    double lower = 0., upper = length;
+    for (const Polyline &path : paths) {
+        if (std::abs(path.first_point().x() - path.last_point().x()) < scale_(3.8)) continue;
+        const BoundingBox bounds = get_extents(path);
+        if (path.first_point().y() < scale_(0.5 * length))
+            lower = std::max(lower, unscale<double>(bounds.max.y()));
+        else
+            upper = std::min(upper, unscale<double>(bounds.min.y()));
+    }
+    CHECK(upper - lower >= 0.5 * fill->spacing - 2. * params.resolution);
+    CHECK(upper - lower <= fill->spacing);
 }
 
 TEST_CASE("Narrow bridge grows tight arcs from available end foundations", "[Fill][ArcOverhang][Narrow]")
@@ -3524,6 +3648,55 @@ TEST_CASE("Arc progress preserves paths and allows cancellation inside a family"
     };
     params.progress = &cancel;
     CHECK_THROWS_AS(filler->fill_surface(&surface, params), Cancelled);
+}
+
+TEST_CASE("Arc layer progress forwards ring and candidate checks inside an island",
+          "[Fill][ArcOverhang][Progress][LayerGenerationProgress]")
+{
+    TriangleMesh post = make_cube(10., 20., 1.);
+    TriangleMesh roof = make_cube(30., 20., 1.);
+    roof.translate(-10., 0., 1.);
+    post.merge(roof);
+    Print print;
+    Test::init_and_process_print({post}, print, {
+        {"layer_height", "0.2"}, {"initial_layer_print_height", "0.2"},
+        {"arc_overhang_enabled", "1"}, {"arc_overhang_recursive_fill", "1"},
+        {"arc_overhang_bridge_distance", "0"}, {"arc_overhang_min_overhang_distance", "0"},
+        {"enable_support", "0"}
+    });
+    const auto arc_paths = [](const Layer &layer) {
+        std::vector<Points3> paths;
+        for (const LayerRegion *region : layer.regions())
+            for (const ExtrusionPath *path : test_extrusion_paths(region->fills))
+                if (is_arc_fill(path->role())) paths.push_back(path->polyline.points);
+        return paths;
+    };
+    auto &layers = print.get_object(size_t(0))->layers();
+    const auto found = std::find_if(layers.begin(), layers.end(), [&](const Layer *layer) {
+        return !arc_paths(*layer).empty();
+    });
+    REQUIRE(found != layers.end());
+    Layer &layer = **found;
+    // Run both variants before the downstream path simplification pass.
+    layer.make_fills(nullptr);
+    const auto original = arc_paths(layer);
+    REQUIRE_FALSE(original.empty());
+    size_t rings = 0, checks = 0;
+    const FillProgressCallback count = [&](FillProgressStage stage, size_t current, size_t) {
+        if (stage == FillProgressStage::GenerateArcs && current > 0) ++rings;
+        if (stage == FillProgressStage::ValidateArcs) ++checks;
+    };
+    layer.make_fills(nullptr, nullptr, &count);
+    CHECK(arc_paths(layer) == original);
+    CHECK(rings > 1);
+    CHECK(checks > 1);
+
+    // A callback flattened to island ordinals would never see ValidateArcs.
+    struct Cancelled {};
+    const FillProgressCallback cancel = [](FillProgressStage stage, size_t, size_t) {
+        if (stage == FillProgressStage::ValidateArcs) throw Cancelled{};
+    };
+    CHECK_THROWS_AS(layer.make_fills(nullptr, nullptr, &cancel), Cancelled);
 }
 
 TEST_CASE("Recursive arc families cover a wide roof without unbounded root growth",
@@ -3995,6 +4168,14 @@ TEST_CASE("Arc anchors precede arcs and remaining walls follow the configured in
     const double expected_arc_length = unscale<double>(arc.length());
     arcs->append(arc);
     walls->append(make_path(erExternalPerimeter, -0.5, 0.5, 3.35));
+    // A fin seat on the far side of the same island must not disappear.
+    // The second wall crosses the arc twice; only the intersections belong
+    // to the arc. The third wall is fully covered and must not print twice.
+    walls->append(make_path(erOverhangPerimeter, -4., 4., -3.));
+    walls->append(make_path(erOverhangPerimeter, -4., 4., 1.675));
+    auto covered = arc;
+    covered.set_extrusion_role(erOverhangPerimeter);
+    walls->append(covered);
     region.fills.entities.push_back(arcs);
     auto *ordinary = new ExtrusionEntityCollection;
     ordinary->append(make_path(erSolidInfill, -3., 3., 3.));
@@ -4004,6 +4185,7 @@ TEST_CASE("Arc anchors precede arcs and remaining walls follow the configured in
     print.export_gcode(file.string(), &preview, nullptr);
     bool saw_arc = false, saw_fill = false;
     double early_wall = 0., late_wall = 0., arc_length = 0., fill_length = 0.;
+    double remote_wall = 0., crossing_wall = 0.;
     for (size_t i = 1; i < preview.moves.size(); ++i) {
         const auto &move = preview.moves[i];
         if (move.type != EMoveType::Extrude || std::abs(move.position.z() - 0.4f) > 0.001f)
@@ -4019,6 +4201,18 @@ TEST_CASE("Arc anchors precede arcs and remaining walls follow the configured in
             if (!infill_first) CHECK(late_wall > 0.);
             saw_fill = true;
             fill_length += length;
+        } else if (move.extrusion_role == erOverhangPerimeter) {
+            CHECK(saw_arc);
+            CHECK(saw_fill == infill_first);
+            const auto &start = preview.moves[i - 1].position;
+            CHECK_THAT(start.y(), Catch::Matchers::WithinAbs(move.position.y(), 0.001));
+            if (move.position.y() < center.y()) {
+                remote_wall += length;
+            } else {
+                crossing_wall += length;
+                for (const double x : {-0.5, 0.5})
+                    CHECK((start.x() - center.x() - x) * (move.position.x() - center.x() - x) > 0.);
+            }
         } else if (move.extrusion_role == erExternalPerimeter) {
             if (saw_arc) {
                 CHECK(saw_fill == infill_first);
@@ -4033,6 +4227,9 @@ TEST_CASE("Arc anchors precede arcs and remaining walls follow the configured in
     CHECK(late_wall > 0.);
     CHECK(saw_fill);
     CHECK_THAT(early_wall + late_wall, Catch::Matchers::WithinAbs(9., 0.005));
+    CHECK_THAT(remote_wall, Catch::Matchers::WithinAbs(8., 0.005));
+    CHECK(crossing_wall > 6.);
+    CHECK(crossing_wall < 8.);
     CHECK_THAT(arc_length, Catch::Matchers::WithinAbs(expected_arc_length, 0.005));
     CHECK_THAT(fill_length, Catch::Matchers::WithinAbs(6., 0.005));
 }
@@ -7637,6 +7834,37 @@ TEST_CASE("Detailed toolhead geometry limits non-planar surface angle", "[Fill][
                         path->role() == erTopSolidInfill)
                         has_planar_top_solid = true;
     CHECK(has_planar_top_solid);
+}
+
+TEST_CASE("Only projected top paths receive the Z-contoured preview role",
+          "[Fill][ContourZ][Regression]")
+{
+    const bool enabled = GENERATE(false, true);
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"top_surface_z_mode", enabled ? "z_contouring" : "disabled"},
+                                   {"zaa_enabled", enabled}, {"layer_height", 0.2}});
+    Print print;
+    Model model;
+    Test::init_print({shallow_top_wedge(8.)}, print, model, config);
+    GCodeProcessorResult result;
+    const std::string gcode = Test::gcode(print, &result);
+    const std::string label = ExtrusionEntity::role_to_string(erZContouredTop);
+    CHECK(ExtrusionEntity::string_to_role(label) == erZContouredTop);
+    CHECK((gcode.find(";TYPE:" + label) != std::string::npos) == enabled);
+    const auto present = [&](ExtrusionRole role) {
+        return std::any_of(result.moves.begin(), result.moves.end(), [role](const auto &move) {
+            return move.type == EMoveType::Extrude && move.extrusion_role == role;
+        });
+    };
+    CHECK(present(erZContouredTop) == enabled);
+    CHECK((result.plate_mass.contoured_top_length > 0.) == enabled);
+    CHECK(result.plate_mass.curved_top_length == 0.);
+    REQUIRE(result.object_masses.size() == 1);
+    CHECK_THAT(result.object_masses.front().contoured_top_length,
+               Catch::Matchers::WithinAbs(result.plate_mass.contoured_top_length, 1e-5));
+    CHECK_FALSE(present(erNonplanarSurface));
+    CHECK(present(erExternalPerimeter));
+    if (!enabled) CHECK(present(erTopSolidInfill));
 }
 
 TEST_CASE("Z contouring processes eight translated and rotated instances",

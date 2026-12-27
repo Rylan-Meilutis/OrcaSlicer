@@ -815,7 +815,7 @@ void ObjectList::update_filament_values_for_items(const size_t filaments_count)
         }
         m_objects_model->SetExtruder(extruder, item);
 
-        static const char *keys[] = {"support_filament", "support_interface_filament", "brim_filament_id"};
+        static const char *keys[] = {"support_filament", "support_interface_filament", "support_fin_filament", "brim_filament_id"};
         for (auto key : keys)
             if (object->config.has(key) && object->config.opt_int(key) > filaments_count)
                 object->config.erase(key);
@@ -886,7 +886,7 @@ void ObjectList::update_filament_values_for_items_when_delete_filament(const siz
         }
         m_objects_model->SetExtruder(extruder, item);
 
-        static const char *keys[] = {"support_filament", "support_interface_filament", "brim_filament_id"};
+        static const char *keys[] = {"support_filament", "support_interface_filament", "support_fin_filament", "brim_filament_id"};
         for (auto key : keys) {
             if (object->config.has(key)) {
                 if(object->config.opt_int(key) == filament_id + 1)
@@ -1479,6 +1479,8 @@ void ObjectList::paste_settings_into_list()
         assert(!config_cache.empty());
 
         auto keys = config_cache.keys();
+        if (item_type != itVolume)
+            keys.erase(std::remove_if(keys.begin(), keys.end(), SettingsFactory::is_part_only_option), keys.end());
         auto part_options = SettingsFactory::get_options(true);
         auto config       = &get_item_config(item);
         auto extruder     = config->option("extruder") ? config->option("extruder")->clone() : nullptr;

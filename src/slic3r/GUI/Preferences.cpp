@@ -302,8 +302,15 @@ private:
         const int index = selected();
         if (index < 0 || index >= static_cast<int>(m_sources.size()))
             return;
-        m_sources[index].enabled = !m_sources[index].enabled;
-        m_manager.set_sources(m_sources);
+        // A check can finish while this dialog is open. Never write the
+        // display snapshot over the latest offers and installed revisions.
+        auto current = m_manager.sources();
+        for (auto &source : current)
+            if (source.same_source(m_sources[index])) {
+                source.enabled = !source.enabled;
+                m_manager.set_sources(current);
+                break;
+            }
         refresh();
     }
 

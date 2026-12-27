@@ -129,6 +129,13 @@ std::vector<Vec3d> plan_nonplanar_transition(
         return route;
     if (!std::isfinite(printed_top_z))
         return {};
+    // A remote, taller feature need not determine every hop across a skin.
+    // Try a local lift first; it must pass the same departure, traverse and
+    // approach tests as a lift over the highest feature on the plate.
+    if (clearance > 0. && printed_top_z > local_z) {
+        route = route_at(local_z + clearance);
+        if (!route.empty()) return route;
+    }
     return route_at(std::max(local_z, printed_top_z + clearance));
 }
 

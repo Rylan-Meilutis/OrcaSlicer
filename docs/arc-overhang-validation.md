@@ -1,5 +1,50 @@
 # Recursive arc repair
 
+## Supported ledges and travel order
+
+For a one-sided recursive overhang, a long strip above the previous layer's
+perimeters can carry a continuous starter bead. The planner clips inset
+contours to that footprint and retained-wall clearances, then samples the
+entire starter against the footprint. A supported wall elsewhere on the same
+layer is not proof of a grounded ledge. Rings are clipped to the starter's
+pitch, not connected to it by new extrusions. When only one end of a ring
+fragment is supported, the planner tries its contiguous supported run as a
+unit; the same checks on the leads and bead body still apply.
+
+An established family can run out of bow where its outer ring meets a
+corner. A curved fragment that passes the primary bow test but misses the
+full-pitch child test may be re-fitted, splitting the extra bow between
+the tips and crown. The adjustment is limited by bead overlap and path
+resolution. The new curve must remain inside the surface, clear the walls,
+and pass the child bow and contact tests. This is not a free-air restart.
+
+For a two-ended bridge, the two fronts have independent embedded starts.
+If the final crowns would coincide, a small pitch reduction spread across
+each half leaves room for the joint. No step is reduced by more than 5%.
+This does not establish that a bridge will print without sag.
+
+Travel compaction moves a block of paths earlier only when the inflated
+bounds of every path in it are disjoint from all paths it passes. The first
+and last paths, translated primary bridge sequence, extrusion directions,
+and order of all potential bead contacts are preserved. The comparison is
+of direct link lengths, not an estimate of the time for firmware to execute
+the moves. Check exported G-code as well: a forced clearance hop or retract
+may still occur. A short direct travel within the same arc feature does not
+need a retract on a curved job if its departure is validated and it stays
+below both the profile threshold and two bead widths.
+
+Check the arc roles independently in a one-sided overhang and a bridge.
+Compare the short-path counts from `audit_arc_support.py`, crossings from
+`audit_arc_gcode.py`, sustained retraces from `audit_arc_overlap.py` and the
+remaining uncovered footprint. An improvement in travel or path count alone
+is not an acceptance criterion.
+
+The dated notes below record earlier reproductions, including failed
+experiments. For the current implementation, run the `[ArcOverhang]` tests
+in `fff_print_tests` and the three audits above on freshly exported G-code.
+Check the preview one layer at a time with **Line Type → Arc overhang**
+isolated, then restore the other roles to inspect the adjoining walls.
+
 ## Larger families and short-arc overlap (September 17, Downloads reproduction)
 
 Examined `~/Downloads/ksr_fdmtest_v4_0.2mm_PLA_Prusa CORE One HF_2h59m.gcode`.

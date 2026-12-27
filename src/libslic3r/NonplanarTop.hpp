@@ -30,6 +30,7 @@
 namespace Slic3r {
 
 class PrintObject;
+class Print;
 class PrintRegionConfig;
 class ConfigBase;
 class ExtrusionPath;
@@ -42,6 +43,7 @@ struct NonplanarTopStats
     size_t shell_paths    = 0;  // extrusion paths added
     size_t clipped_layers = 0;  // planar layers that lost material to a patch
     size_t skipped_tops   = 0;  // tops whose band failed to fill: dropped, their planar top surface kept
+    bool   before_support_tool_change = false;
     double max_shell_z    = 0;  // highest curved point, print frame
     double kept_planar_mm2 = 0; // area that met the clip rule but stayed planar: no top curved bead over it
     double ms_analysis    = 0;  // height field, patches, clearance
@@ -59,6 +61,10 @@ bool orient_nonplanar_path_uphill(ExtrusionPath &path);
 
 // True if any printing region of the object asks for nonplanar layers.
 bool nonplanar_top_requested(const PrintObject &object);
+
+// Lower host limit for roofs on a by-layer plate with an opaque change to a
+// manually assigned support material. Zero means no planning restriction.
+double nonplanar_manual_support_tool_floor(const Print &print);
 
 // Geometric slope eligibility. Detailed gantry sweeps separately certify clearance.
 double nonplanar_effective_max_angle(const PrintRegionConfig &region, const ConfigBase &printer);

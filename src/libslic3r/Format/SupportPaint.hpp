@@ -6,7 +6,8 @@
 
 namespace Slic3r {
 // TriangleSelector writes a depth-first nibble tree in reverse string order.
-// Preserve subdivisions while mapping typed support leaves to legacy ENFORCER.
+// Preserve subdivisions while mapping normal/tree leaves to legacy ENFORCER.
+// Fins have no legacy equivalent: omit their marks rather than creating columns.
 inline bool legacy_support_paint(const std::string &typed, std::string &legacy)
 {
     legacy.clear();
@@ -26,10 +27,10 @@ inline bool legacy_support_paint(const std::string &typed, std::string &legacy)
             pending += size_t(split + 1);
             legacy += "0123456789ABCDEF"[code];
         } else if (code == 12) {
-            // Extended leaf codes zero and one represent support states 3 and 4.
+            // Extended leaf codes zero through two represent normal, tree and fin.
             const int extended = nibble();
-            if (extended != 0 && extended != 1) return false;
-            legacy += '4';
+            if (extended < 0 || extended > 2) return false;
+            legacy += extended == 2 ? '0' : '4';
         } else {
             legacy += "0123456789ABCDEF"[code];
         }

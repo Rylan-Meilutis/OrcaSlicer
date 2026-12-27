@@ -9,6 +9,7 @@
 #include "libslic3r/ThermoelasticMesh.hpp"
 #include "libslic3r/ThermoelasticLayers.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -80,9 +81,6 @@ TEST_CASE("Rejected material contacts identify source moves without assigning ow
 
 TEST_CASE("G-code section studies retain explicit materials and partial deposition", "[ThermoelasticGCodeSections]")
 {
-    const bool was_bbl = GCodeProcessor::s_IsBBLPrinter;
-    const ScopeGuard restore([was_bbl] { GCodeProcessor::s_IsBBLPrinter = was_bbl; });
-    GCodeProcessor::s_IsBBLPrinter = false;
     ScopedTemporaryFile input(".gcode");
     {
         boost::nowide::ofstream stream(input.string());
@@ -91,6 +89,7 @@ TEST_CASE("G-code section studies retain explicit materials and partial depositi
         REQUIRE(stream.good());
     }
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     processor.process_file(input.string());
     const auto path = timed_deposition(processor.get_result());

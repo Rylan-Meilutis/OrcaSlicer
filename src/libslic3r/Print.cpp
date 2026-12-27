@@ -25,15 +25,20 @@
 #include <Eigen/Geometry>
 #include <set>
 #include "Slicing.hpp"
+#include "SlicePreparationProgress.hpp"
 #include <cstdlib>
 #include "TriangleSelector.hpp"
 #include "Support/TypedSupportPaint.hpp"
 #include "Support/SupportParameters.hpp"
+#include "Support/SupportFin.hpp"
+#include "NonplanarTopSlice.hpp"
+#include "GCode/ToolOrdering.hpp"
 #include "GCode/AdaptivePAProcessor.hpp"
 #include <exception>
 #include <ostream>
 #include "ExPolygon.hpp"
 #include "Layer.hpp"
+#include "LayerGenerationProgress.hpp"
 #include "FilamentGroup.hpp"
 #include <memory>
 #include "FilamentGroupUtils.hpp"
@@ -58,6 +63,7 @@
 #include <iterator>
 #include "TriangleMesh.hpp"
 #include "Config.hpp"
+#include "BedSurface.hpp"
 #include "Exception.hpp"
 #include "IMEXHelpers.hpp"
 #include "IMEXZones.hpp"
@@ -70,6 +76,7 @@
 #include "Extruder.hpp"
 #include "FilamentMixer.hpp"
 #include "Flow.hpp"
+#include "Fill/DeckDensity.hpp"
 #include "Geometry/ConvexHull.hpp"
 #include "I18N.hpp"
 #include "LifecycleEvents.hpp"
@@ -280,6 +287,8 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
     // Cache the plenty of parameters, which influence the G-code generator only,
     // or they are only notes not influencing the generated G-code.
     static std::unordered_set<std::string> steps_gcode = {
+        "warp_surface_reference", "warp_cooldown_minutes", "warp_bed_half_time",
+        "warp_chamber_half_time", "warp_ambient_temperature", "warp_chamber_convection", "warp_fan_convection", "warp_part_fan_radius",
         "shrinkage_slowdown", "shrinkage_slowdown_speed", "shrinkage_slowdown_min_speed",
         "shrinkage_slowdown_long_run", "shrinkage_slowdown_corner_distance",
         // Resolved role IDs independently invalidate the affected toolpaths.
@@ -295,6 +304,8 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "belt_printer_infinite_y",
         //BBS
         "additional_cooling_fan_speed",
+        "warp_long_layer_fan_limit",
+        "warp_fan_feature_lead_time",
         "reduce_crossing_wall",
         "max_travel_detour_distance",
         "printable_area",
@@ -361,6 +372,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "internal_solid_infill_acceleration",
         // BBS
         "supertack_plate_temp_initial_layer",
+        "satin_plate_temp_initial_layer",
         "cool_plate_temp_initial_layer",
         "textured_cool_plate_temp_initial_layer",
         "eng_plate_temp_initial_layer",
@@ -487,6 +499,21 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
     bool invalidated = false;
 
     for (const t_config_option_key &opt_key : opt_keys) {
+        // Flushing can reassign the supporting strands after infill generation.
+        if ((opt_key == "enable_prime_tower" || opt_key == "filament_diameter") && has_deck_density(*this))
+            osteps.emplace_back(posInfill);
+        // A filament edit can change whether an automatic outer brim may
+        // touch the model even when its configured width and gap are unchanged.
+        if (opt_key == "filament_type" && std::any_of(m_objects.begin(), m_objects.end(),
+                [](const PrintObject *object) { return object->config().warp_anchor_brim.value; }))
+            steps.emplace_back(psSkirtBrim);
+        if (opt_key == "warp_balance_solid_infill" ||
+            (m_config.warp_balance_solid_infill &&
+             (opt_key == "automatic_warp_mitigation" || opt_key == "filament_type" ||
+              opt_key == "chamber_temperature" || opt_key == "warp_ambient_temperature"))) {
+            osteps.emplace_back(posInfill);
+            if (opt_key == "warp_balance_solid_infill") continue;
+        }
         if (opt_key == "filament_type" &&
             std::any_of(m_objects.begin(), m_objects.end(), [](const PrintObject *object) {
                 return object->config().rooting.value || object->config().rooting_xy.value;
@@ -546,6 +573,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "sequential_print_gantry_model"
             || opt_key == "sequential_print_gantry_geometry"
             || opt_key == "nonplanar_toolhead_clearance_angle"
+            || opt_key == "nonplanar_service_z_drop"
             || opt_key == "enable_nonplanar"
             || opt_key == "nonplanar_virtual_max_angle"
             || opt_key == "nonplanar_virtual_max_z"
@@ -593,6 +621,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "nozzle_temperature"
             // BBS
             || opt_key == "supertack_plate_temp"
+            || opt_key == "satin_plate_temp"
             || opt_key == "cool_plate_temp"
             || opt_key == "textured_cool_plate_temp"
             || opt_key == "eng_plate_temp"
@@ -808,8 +837,11 @@ std::vector<unsigned int> Print::support_material_extruders() const
     auto num_extruders = (unsigned int)m_config.filament_diameter.size();
 
     for (PrintObject *object : m_objects) {
-        if (object->has_support_material() && append_support_extruders(object->config(), num_extruders, extruders))
-            support_uses_current_extruder = true;
+        if (!object->has_support_material()) continue;
+        const int fin = object->selected_fin_filament();
+        if (fin > 0) extruders.push_back(fin - 1);
+        if (!fin || object->has_support() || object->has_raft())
+            support_uses_current_extruder |= append_support_extruders(object->config(), num_extruders, extruders);
     }
 
     if (support_uses_current_extruder)
@@ -832,6 +864,9 @@ bool Print::append_support_extruders(const PrintObjectConfig &config, unsigned i
         unsigned int i = (unsigned int)config.support_filament - 1;
         extruders.emplace_back((i >= num_extruders) ? 0 : i);
     }
+    // Fins can inherit the support base, but never its interface.
+    if (!PrintObject::has_support(config) && !PrintObject::has_raft(config))
+        return uses_current_extruder;
     assert(config.support_interface_filament >= 0);
     if (config.support_interface_filament == 0)
         uses_current_extruder = true;
@@ -2051,11 +2086,16 @@ StringObjectException Print::check_multi_filament_valid(const Print& print)
                 }
             }
 
-            if (print_object->has_support_material()) { // extruder used by supports
-                auto num_extruders                 = (unsigned int) print_config.filament_diameter.size();
+            const int fin = print_object->selected_fin_filament();
+            if (fin > 0) obj_used_extruder_ids.insert(fin - 1);
+            const bool ordinary_support = print_object->has_support() || print_object->has_raft();
+            const auto num_extruders = (unsigned int)print_config.filament_diameter.size();
+            if (ordinary_support || (!fin && print_object->has_support_material())) {
                 assert(print_object->config().support_filament >= 0);
                 if (print_object->config().support_filament >= 1 && (unsigned int)print_object->config().support_filament < num_extruders + 1)
                     obj_used_extruder_ids.insert((unsigned int) print_object->config().support_filament - 1);//0-based extruder id
+            }
+            if (ordinary_support) {
                 assert(print_object->config().support_interface_filament >= 0);
                 if (print_object->config().support_interface_filament >= 1 && (unsigned int)print_object->config().support_interface_filament < num_extruders + 1)
                     obj_used_extruder_ids.insert((unsigned int) print_object->config().support_interface_filament - 1);
@@ -2310,6 +2350,8 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
 {
     if (const auto error = invalid_shrinkage_compensation(m_config))
         return *error;
+    if (!bed_surface_snapshot(m_full_print_config).empty())
+        return {L("The custom build surface could not be applied. Check its printer compatibility, temperature source and material offsets in Project Settings."), nullptr, "curr_bed_type"};
     auto add_warning = [warnings](StringObjectException w) {
         w.is_warning = true;
         if (warnings != nullptr)
@@ -2343,10 +2385,12 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                 if (warp_risk.elevated_objects.count(object->model_object()->id()) == 0)
                     return false;
                 const auto &cfg = object->config();
+                const auto width = warp_risk.automatic_brim_widths.find(object->model_object()->id());
+                const double suggested_width = width == warp_risk.automatic_brim_widths.end() ? warp_risk.brim_mm() : width->second;
                 const bool retained_ears = m_config.automatic_warp_mitigation && cfg.brim_type.value == btEar;
                 return cfg.raft_layers.value == 0 &&
                     ((cfg.brim_type.value != btOuterOnly && cfg.brim_type.value != btOuterAndInner && !retained_ears) ||
-                     cfg.brim_width.value < warp_risk.brim_mm() ||
+                     cfg.brim_width.value < suggested_width ||
                      (!m_config.automatic_warp_mitigation && cfg.brim_object_gap.value > 0.1));
             });
         if (sparse_adhesion && !m_config.belt_printer.value)
@@ -2354,7 +2398,15 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                  "automatic_warp_mitigation");
         else if (warnings != nullptr) {
             StringObjectException note;
-            note.string = L("Warp mitigations applied. Review and validate the changes before printing.");
+            const bool open_gap = m_config.automatic_warp_mitigation && std::any_of(m_objects.begin(), m_objects.end(),
+                [&](const PrintObject *object) {
+                    const auto &cfg = object->config();
+                    return cfg.raft_layers.value == 0 && !cfg.warp_anchor_brim && cfg.brim_object_gap.value > 0.1 &&
+                           warp_risk.automatic_brim_widths.count(object->model_object()->id()) != 0;
+                });
+            note.string = open_gap ?
+                L("Auto kept the brim gap. A wide brim may not touch the part. Check the first layer in Preview and review anchoring in Project Settings.") :
+                L("Check the first layer in Preview. A brim or raft does not guarantee bed adhesion.");
             note.opt_key = "automatic_warp_mitigation";
             // Keep this in the validation result so revalidation clears it, but
             // do not present an already mitigated condition as an action warning.
@@ -3043,10 +3095,14 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
         }
 
     // The brim filament is a physical tool. The GUI hides mixed slots from the option; this guards loaded projects and the CLI.
-    for (const PrintObject *object : m_objects)
+    for (const PrintObject *object : m_objects) {
+        if (const int fin = object->selected_fin_filament(); fin > 0 &&
+            size_t(fin - 1) < m_config.filament_is_mixed.values.size() && m_config.filament_is_mixed.values[fin - 1])
+            return { L("Select a physical filament for stabilizing fins."), object, "support_fin_filament" };
         if (const int brim_filament = object->config().brim_filament_id.value; brim_filament > 0 &&
             size_t(brim_filament - 1) < m_config.filament_is_mixed.values.size() && m_config.filament_is_mixed.values[brim_filament - 1])
             return { L("The brim filament cannot be a mixed filament."), object, "brim_filament_id" };
+    }
 
     if ((this->has_wipe_tower() || this->has_belt_purge_tower()) && ! m_objects.empty()) {
         // Orca: wipe_tower_filament (issue #10971) is inserted into the tool order after
@@ -3154,7 +3210,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
 			return true;
 		};
         for (PrintObject *object : m_objects) {
-            if (object->has_support_material()) {
+            if (object->has_support() || object->has_raft()) {
                 // BBS: remove useless logics and L()
 #if 0
 				if ((object->config().support_filament == 0 || object->config().support_interface_filament == 0) && max_nozzle_diameter - min_nozzle_diameter > EPSILON) {
@@ -3212,12 +3268,15 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
 
             // Do we have custom support data that would not be used?
             // Notify the user in that case.
-            if (! object->has_support()) {
+            if (!object->has_support()) {
                 for (const ModelVolume* mv : object->model_object()->volumes) {
                     bool has_enforcers = mv->is_support_enforcer() ||
                         (mv->is_model_part() && mv->supported_facets.has_facets(*mv, EnforcerBlockerType::ENFORCER));
                     if (has_enforcers) {
-                        warn(L("Support enforcers are used but support is not enabled. Please enable support."), "", object);
+                        if (object->config().enable_support.value && object->config().support_type.value == stFinAuto)
+                            warn(L("Fin (auto) does not generate normal or tree enforcers. Choose another support type to use these marks."), "support_type", object);
+                        else
+                            warn(L("Support enforcers are used but support is not enabled. Please enable support."), "", object);
                         break;
                     }
                 }
@@ -3990,6 +4049,11 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                    return range1.first == range2.first && range1.second.get() == range2.second.get();
                }))
             return false;
+        // A slice requested before Print::process() may already own a
+        // provisional roof. A tool-order retry must not free aliased layers.
+        const double floor = object1->print()->nonplanar_support_tool_floor();
+        if (floor > 0. && (nonplanar_fin_service_floor(*object1) < floor || nonplanar_fin_service_floor(*object2) < floor))
+            return false;
         return true;
     };
     int object_count = m_objects.size();
@@ -4072,7 +4136,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         else if (objects.size() > 1)
             parallel_for_first_error(objects.size(), 1, [&process, &objects](size_t i) { process(objects[i]); });
     };
-    if (!use_cache) {
+    const auto process_objects = [&] {
         // Fire the SlicingPipeline hook for `obj` iff it just (re)computed `pstep` this pass.
         auto hook_after = [this](PrintObject* obj, bool was_done, PrintObjectStep pstep, SlicingPipelineStepPlugin sstep) {
             if (m_pipeline_plugin_active && !was_done && obj->is_step_done(pstep))
@@ -4081,6 +4145,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         auto needs_slicing = [&need_slicing_objects](PrintObject *obj) { return need_slicing_objects.count(obj) != 0; };
 
         // SlicingPipeline: dedicated slice loop so the Slice boundary is hookable before perimeters.
+        SlicePreparationProgress slice_progress(*this, need_slicing_objects);
         for_each_object_step(needs_slicing, [&](PrintObject *obj) {
                 const bool was_done = obj->is_step_done(posSlice);
                 obj->slice();
@@ -4099,9 +4164,17 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             }, [](PrintObject *obj) {
                 if (obj->set_started(posSlice)) obj->set_done(posSlice);   // shared/duplicate — no hook
             });
+        // Each object has its own pool of layer workers. Count only work
+        // pending this pass, not cached steps or instances reusing a slice.
+        LayerGenerationProgress layer_progress;
+        for (const PrintObject *obj : need_slicing_objects) {
+            if (!obj->is_step_done(posPerimeters)) layer_progress.walls.total += obj->layer_count();
+            if (!obj->is_step_done(posPrepareInfill)) layer_progress.regions.total += obj->layer_count();
+            if (!obj->is_step_done(posInfill)) layer_progress.infill.total += obj->layer_count();
+        }
         for_each_object_step(needs_slicing, [&](PrintObject *obj) {
                 const bool was_done = obj->is_step_done(posPerimeters);
-                obj->make_perimeters();   // slice() inside is a no-op: posSlice already DONE
+                obj->make_perimeters(&layer_progress);   // slice() inside is a no-op: posSlice already DONE
                 hook_after(obj, was_done, posPerimeters, SlicingPipelineStepPlugin::posPerimeters);
             }, [](PrintObject *obj) {
                 if (obj->set_started(posPerimeters)) obj->set_done(posPerimeters);
@@ -4121,10 +4194,10 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 // built). infill() re-invokes prepare_infill() as a no-op once posPrepareInfill
                 // is DONE, so this is a mechanical split mirroring the slice/perimeters loop.
                 const bool prepare_was_done = obj->is_step_done(posPrepareInfill);
-                obj->prepare_infill();
+                obj->prepare_infill(&layer_progress);
                 hook_after(obj, prepare_was_done, posPrepareInfill, SlicingPipelineStepPlugin::posPrepareInfill);
                 const bool was_done = obj->is_step_done(posInfill);
-                obj->infill();
+                obj->infill(&layer_progress);
                 hook_after(obj, was_done, posInfill, SlicingPipelineStepPlugin::posInfill);
             }, [](PrintObject *obj) {
                 if (obj->set_started(posPrepareInfill))
@@ -4141,12 +4214,18 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                     obj->set_done(posIroning);
             });
 
-        // Z-Contouring
+        // Contouring visits objects serially. Weight this stage by layers
+        // which actually need work, excluding reused objects and cached steps.
+        size_t contour_layers = 0, contoured = 0;
+        for (PrintObject *obj : m_objects)
+            if (need_slicing_objects.count(obj) && obj->need_z_contouring() && !obj->is_step_done(posContouring))
+                contour_layers += obj->layer_count();
         for (PrintObject *obj : m_objects) {
             bool need_contouring = need_slicing_objects.count(obj) != 0 && obj->need_z_contouring();
             if (need_contouring) {
                 const bool was_done = obj->is_step_done(posContouring);
-                obj->contour_z();
+                obj->contour_z(contoured, contour_layers);
+                if (!was_done) contoured += obj->layer_count();
                 hook_after(obj, was_done, posContouring, SlicingPipelineStepPlugin::posContouring);
             } else {
                 if (obj->set_started(posContouring))
@@ -4195,8 +4274,10 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 if (obj->set_started(posDetectOverhangsForLift))
                     obj->set_done(posDetectOverhangsForLift);
             });
-    }
-    else {
+    };
+    if (!use_cache) {
+        process_objects();
+    } else {
         for (PrintObject *obj : m_objects) {
             if (re_slicing_objects.count(obj) == 0) {
                 if (obj->set_started(posSlice))
@@ -4237,7 +4318,13 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 
 
 
-    if (this->set_started(psWipeTower)) {
+    // Generated contacts can move when a curved shell clips the skin. Plan
+    // material order with the actual support geometry, not the forecast.
+    const auto plan_tool_order = [&] {
+        // Ordinary support generation and shared-layer copies are complete.
+        // Fins must participate in tool ordering and first-layer brim/skirt
+        // generation, but must never activate automatic overhang supports.
+        generate_support_fins(*this);
         {
             std::vector<std::set<int>> geometric_unprintables(m_config.nozzle_diameter.size());
             for (PrintObject* obj : m_objects) {
@@ -4268,7 +4355,51 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             m_tool_ordering.sort_and_build_data(*this, -1, false);
             if (m_tool_ordering.empty() || m_tool_ordering.last_extruder() == unsigned(-1))
                 throw Slic3r::SlicingError(L("The print is empty. The model is not printable with current print settings."));
-
+        }
+    };
+    if (this->set_started(psWipeTower)) {
+        plan_tool_order();
+        // A projected fin return and a short object's completed roof can
+        // both be provisional. Recheck every surviving window whenever
+        // regenerating support changes the tool schedule.
+        const double floor = nonplanar_support_tool_floor();
+        if (floor > 0.) {
+            size_t remaining = m_objects.size();
+            for (;;) {
+                std::vector<PrintObject *> retry;
+                for (PrintObject *object : m_objects) {
+                    const double start = nonplanar_fin_service_floor(*object);
+                    if (start >= floor) continue;
+                    const bool short_object = !object->layers().empty() && object->layers().back()->print_z <= floor;
+                    if (short_object ? nonplanar_service_handoff_z(*object, m_tool_ordering) > 0. :
+                                       nonplanar_services_end_before(m_tool_ordering, start)) continue;
+                    retry.push_back(object);
+                }
+                if (retry.empty()) break;
+                if (retry.size() > remaining)
+                    throw SlicingError(L("The support tool order could not be verified for curved top layers. Keep these regions planar."));
+                remaining -= retry.size();
+                BOOST_LOG_TRIVIAL(info) << "Support change intersects a curved window; rebuilding with the full paint envelope.";
+                m_tool_ordering.clear();
+                // A tool-order-only refresh may still have a completed skirt
+                // and export. Discard them and mark trial warnings stale, but
+                // never ask this worker to cancel itself. Restart the active
+                // step last so both cancellation and warning ownership work.
+                this->invalidate_step_from_worker(psWipeTower);
+                this->invalidate_step_from_worker(psSkirtBrim);
+                this->invalidate_gcode_export_from_worker();
+                {
+                    std::scoped_lock<std::mutex> lock(this->state_mutex());
+                    for (PrintObject *object : retry) object->invalidate_all_steps_without_cancel();
+                }
+                // With psWipeTower already started, each retry is strictly
+                // conservative: the retried objects cannot acquire another
+                // provisional window during this pass.
+                this->set_started(psWipeTower);
+                process_objects();
+                plan_tool_order();
+                this->throw_if_canceled();
+            }
         }
         this->set_done(psWipeTower);
         if (m_pipeline_plugin_active) run_pipeline_hook(SlicingPipelineStepPlugin::psWipeTower, nullptr);
@@ -4285,7 +4416,9 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     }
 
     if (this->set_started(psSkirtBrim)) {
-        this->set_status(70, L("Generating skirt & brim"));
+        // Auto-lift detection reports 71%; older percentages also suppress
+        // the new stage text in the slicing notification.
+        this->set_status(72, L("Generating skirt & brim"));
 
         if (time_cost_with_cache)
             start_time = (long long)Slic3r::Utils::get_current_time_utc();
@@ -5024,13 +5157,40 @@ void Print::_make_skirt()
             for (size_t i = 0; i < brim_instances.size(); ++i)
                 combined_brim_ids[find_brim_parent(i)].push_back(brim_instances[i]);
 
+            // Different filament or nozzle groups cannot share a brim. As for
+            // uncombined brims, give each patch to the first group only, but
+            // do this after merging and trimming to the nozzle's usable area.
+            std::vector<std::pair<BoundingBox, ExPolygons>> claimed;
+            auto append_group = [&](const std::vector<ObjectInstanceID> &instances, unsigned filament, ExPolygons area) {
+                if (area.empty())
+                    return;
+                const BoundingBox bounds = get_extents(area);
+                bool clipped = false;
+                for (const auto &[box, occupied] : claimed) {
+                    if (!bounds.overlap(box) || intersection_ex(area, occupied).empty())
+                        continue;
+                    area = diff_ex(area, occupied);
+                    if (area.empty())
+                        return;
+                    clipped = true;
+                }
+                if (!clipped && instances.size() == 1) {
+                    brims.push_back({ m_brimMapByInstance.at(instances.front()), instances, filament });
+                } else {
+                    auto paths = makeBrimInfillFromPlateCoordinates(area, *this, {});
+                    if (paths.empty())
+                        return;
+                    brims.push_back({ std::move(paths), instances, filament });
+                }
+                claimed.emplace_back(bounds, std::move(area));
+            };
+
             for (const auto& [_, instances] : combined_brim_ids) {
                 const std::optional<unsigned int> filament = brim_filament(instances.front());
                 if (!filament.has_value())
                     continue;
                 if (instances.size() == 1) {
-                    const ObjectInstanceID& instance = instances.front();
-                    brims.push_back({ m_brimMapByInstance.at(instance), { instance }, *filament });
+                    append_group(instances, *filament, m_objectBrimAreasByInstance.at(instances.front()));
                     continue;
                 }
 
@@ -5056,12 +5216,7 @@ void Print::_make_skirt()
                     std::max(0.0, skirt_first_layer_height()), Point(0, 0), exclusion_clearance);
                 if (!exclusions.empty())
                     combined_area = diff_ex(combined_area, exclusions);
-                if (combined_area.empty())
-                    continue;
-
-                Polygons islands_area;
-                brims.push_back({ makeBrimInfillFromPlateCoordinates(combined_area, *this, islands_area),
-                                  instances, *filament });
+                append_group(instances, *filament, std::move(combined_area));
             }
 
             return brims;
@@ -6553,6 +6708,9 @@ void Print::reload_gcode_moves(GCodeProcessorResult* result) const
     std::lock_guard<std::mutex> lock(result->result_mutex);
     result->moves      = std::move(reloaded.moves);
     result->lines_ends = std::move(reloaded.lines_ends);
+    // Each move indexes the snapshots from the same parse. A postprocessor
+    // may insert, remove or reorder fan and heater commands without moving XY.
+    result->temperature_targets = std::move(reloaded.temperature_targets);
     // Post-processing can change coordinates without changing the move count.
     // A field sampled for the old paths is not valid for the edited file.
     result->thermal_stress_mpa.clear();
@@ -6784,6 +6942,7 @@ const std::string PrintStatistics::TotalFilamentUsedWipeTowerValueMask = "; tota
 #define JSON_LAYER_REGION_FILL_EXPOLYGONS             "fill_expolygons"
 #define JSON_LAYER_REGION_FILL_SURFACES               "fill_surfaces"
 #define JSON_LAYER_REGION_FILL_NO_OVERLAP             "fill_no_overlap_expolygons"
+#define JSON_LAYER_REGION_HULL_LINE_DECKS             "hull_line_decks"
 #define JSON_LAYER_REGION_UNSUPPORTED_BRIDGE_EDGES    "unsupported_bridge_edges"
 #define JSON_LAYER_REGION_PERIMETERS                  "perimeters"
 #define JSON_LAYER_REGION_FILLS                  "fills"
@@ -6829,6 +6988,7 @@ const std::string PrintStatistics::TotalFilamentUsedWipeTowerValueMask = "; tota
 #define JSON_EXTRUSION_HEIGHT                  "height"
 #define JSON_EXTRUSION_ROLE                    "role"
 #define JSON_EXTRUSION_NO_EXTRUSION            "no_extrusion"
+#define JSON_EXTRUSION_SHRINKAGE_COMPENSATION  "shrinkage_compensation"
 #define JSON_EXTRUSION_LOOP_ROLE               "loop_role"
 
 
@@ -6923,6 +7083,8 @@ static void to_json(json& j, const ExtrusionPath& extrusion_path) {
     j[JSON_EXTRUSION_HEIGHT] = extrusion_path.height;
     j[JSON_EXTRUSION_ROLE] = extrusion_path.role();
     j[JSON_EXTRUSION_NO_EXTRUSION] = extrusion_path.is_force_no_extrusion();
+    if (extrusion_path.shrinkage_compensation)
+        j[JSON_EXTRUSION_SHRINKAGE_COMPENSATION] = true;
 }
 
 static bool convert_extrusion_to_json(json& entity_json, json& entity_paths_json, const ExtrusionEntity* extrusion_entity) {
@@ -7047,6 +7209,8 @@ static void to_json(json& j, const LayerRegion& layer_region) {
         fill_no_overlap_expolygons_json.push_back(std::move(fill_no_overlap_expolygon_json));
     }
     j.push_back({JSON_LAYER_REGION_FILL_NO_OVERLAP, std::move(fill_no_overlap_expolygons_json)});
+    if (!layer_region.hull_line_decks.empty())
+        j[JSON_LAYER_REGION_HULL_LINE_DECKS] = layer_region.hull_line_decks;
 
     //unsupported_bridge_edges
     for (const Polyline& poly_line : layer_region.unsupported_bridge_edges)
@@ -7204,6 +7368,7 @@ static void from_json(const json& j, ExtrusionPath& extrusion_path) {
     extrusion_path.height                 =    j[JSON_EXTRUSION_HEIGHT];
     extrusion_path.set_extrusion_role(j[JSON_EXTRUSION_ROLE]);
     extrusion_path.set_force_no_extrusion(j[JSON_EXTRUSION_NO_EXTRUSION]);
+    extrusion_path.shrinkage_compensation = j.value(JSON_EXTRUSION_SHRINKAGE_COMPENSATION, false);
 }
 
 static bool convert_extrusion_from_json(const json& entity_json, ExtrusionEntityCollection& entity_collection) {
@@ -7343,6 +7508,7 @@ static void convert_layer_region_from_json(const json& j, LayerRegion& layer_reg
         polygon = j[JSON_LAYER_REGION_FILL_NO_OVERLAP][fill_no_overlap_expolygons_index];
         layer_region.fill_no_overlap_expolygons.push_back(std::move(polygon));
     }
+    layer_region.hull_line_decks = j.value(JSON_LAYER_REGION_HULL_LINE_DECKS, ExPolygons{});
 
     //unsupported_bridge_edges
     int unsupported_bridge_edges_count = j[JSON_LAYER_REGION_UNSUPPORTED_BRIDGE_EDGES].size();

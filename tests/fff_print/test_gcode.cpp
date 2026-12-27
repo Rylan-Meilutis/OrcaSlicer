@@ -95,12 +95,47 @@ TEST_CASE("Curved script rejection identifies the first command without script p
     CHECK(rejected.empty());
 }
 
+TEST_CASE("Curved script tracing distinguishes explicit XY travel from caller-owned Z and feedrate", "[GCode][NonplanarShell]")
+{
+    GCode::NonplanarScriptInfo info;
+    const Vec3d start(10., 20., 11.);
+    const auto xy = GCode::nonplanar_script_moves("G1 F1200\nG1 X15 Y25\n", start, 0., true, nullptr, &info);
+    REQUIRE(xy);
+    REQUIRE(xy->size() == 1);
+    CHECK(xy->front().position.isApprox(Vec3d(15., 25., 11.)));
+    CHECK_FALSE(info.commands_z);
+    CHECK_FALSE(info.uses_inherited_feedrate);
+
+    REQUIRE(GCode::nonplanar_script_moves("G0 X15 Z11 F1200", start, 0., true, nullptr, &info));
+    CHECK(info.commands_z); // An explicit no-op Z still owns Z.
+    CHECK_FALSE(info.uses_inherited_feedrate);
+
+    REQUIRE(GCode::nonplanar_script_moves("G1 E-1\nG0 X15 F1200", start, 0., true, nullptr, &info));
+    CHECK_FALSE(info.commands_z);
+    CHECK(info.uses_inherited_feedrate);
+}
+
 TEST_CASE("Curved script final modal failures do not blame a valid command", "[GCode][NonplanarShell][Regression]")
 {
     const auto script = GENERATE("G91\nM83\nG1 X1", "G90", "M82");
     std::string rejected = "stale";
     CHECK_FALSE(GCode::nonplanar_script_moves(script, Vec3d::Zero(), 0., true, &rejected));
     CHECK(rejected.empty());
+}
+
+TEST_CASE("Curved scripts accept only the stock Klipper extruder activation contract", "[GCode][NonplanarShell]")
+{
+    const Vec3d start(10., 20., 11.);
+    const std::string script = "ACTIVATE_EXTRUDER EXTRUDER=extruder1\nG1 X12 F1200";
+    auto moves = GCode::nonplanar_script_moves(script, start, 0., true, nullptr, nullptr, true);
+    REQUIRE(moves);
+    REQUIRE(moves->size() == 1);
+    CHECK(moves->front().position.isApprox(Vec3d(12., 20., 11.)));
+    CHECK_FALSE(GCode::nonplanar_script_moves(script, start, 0., true));
+    CHECK_FALSE(GCode::nonplanar_script_moves(script, start, 0., false, nullptr, nullptr, true));
+    const auto untraced = GENERATE("ACTIVATE_EXTRUDER EXTRUDER=extruder1 Z=10", "G27 W3 Z0 P2",
+                                    "G12 S90", "T1", "P0 S1", "PARK_TOOLHEAD");
+    CHECK_FALSE(GCode::nonplanar_script_moves(untraced, start, 0., true, nullptr, nullptr, true));
 }
 
 TEST_CASE("Curved tool change extrusion tracing respects absolute E resets", "[GCode][NonplanarShell]")

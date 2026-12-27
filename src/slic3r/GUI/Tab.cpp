@@ -7,13 +7,17 @@
 #include "libslic3r/IMEXHelpers.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/HullLineTaper.hpp"
 #include "libslic3r/WarpMitigation.hpp"
+#include "libslic3r/BedSurface.hpp"
+#include "libslic3r/ThermalCurl.hpp"
 #include "libslic3r/CoolingAssistant.hpp"
 #include "libslic3r/BeltTransform.hpp"
 #include "libslic3r/FilamentMixer.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/SequentialGantryGeometry.hpp"
+#include "libslic3r/NonplanarTop.hpp"
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/nowide/fstream.hpp>
 #include "libslic3r/PublishSettings.hpp"
@@ -2589,9 +2593,14 @@ void Tab::on_value_change(const std::string& opt_key, const boost::any& value)
 
         // BBS set support style to default when support type changes
         // Orca: do this only in simple mode
-        if (opt_key == "support_type" && m_mode == comSimple) {
+        if (opt_key == "support_type" && (m_mode == comSimple ||
+            (m_type == Preset::TYPE_PRINT && m_config->opt_bool("support_stabilizing_fins")))) {
             DynamicPrintConfig new_conf = *m_config;
-            new_conf.set_key_value("support_style", new ConfigOptionEnum<SupportMaterialStyle>(smsDefault));
+            if (m_mode == comSimple)
+                new_conf.set_key_value("support_style", new ConfigOptionEnum<SupportMaterialStyle>(smsDefault));
+            // Preserve legacy additive fins on load, but an explicit type choice replaces them.
+            if (m_type == Preset::TYPE_PRINT)
+                new_conf.set_key_value("support_stabilizing_fins", new ConfigOptionBool(false));
             m_config_manipulation.apply(m_config, &new_conf);
         }
 
@@ -3710,6 +3719,14 @@ void TabPrint::build()
 
         optgroup = page->new_optgroup(L("Localized shrinkage mitigation"), L"param_shrinkage");
         optgroup->append_single_option_line("localized_shrinkage_strategy");
+        optgroup->append_single_option_line("strength_bridge_span");
+        optgroup->append_single_option_line("strength_bridge_speed");
+        optgroup->append_single_option_line("strength_solid_direction");
+        optgroup->append_single_option_line("strength_solid_zones");
+        optgroup->append_single_option_line("strength_wall_timing");
+        optgroup->append_single_option_line("strength_deck_density");
+        optgroup->append_single_option_line("strength_deck_cooling");
+        optgroup->append_single_option_line("hull_line_taper_overlap");
         optgroup->append_single_option_line("hull_line_extra_perimeters");
         optgroup->append_single_option_line("hull_line_perimeter_expansion");
         optgroup->append_single_option_line("localized_shrinkage_infill_wall_gap");
@@ -3984,6 +4001,7 @@ void TabPrint::build()
         optgroup = page->new_optgroup(L("Filament for Supports"), L"param_support_filament");
         optgroup->append_single_option_line("support_filament", "support_settings_filament#base");
         optgroup->append_single_option_line("support_interface_filament", "support_settings_filament#interface");
+        optgroup->append_single_option_line("support_fin_filament");
         optgroup->append_single_option_line("support_interface_not_for_body", "support_settings_filament#avoid-interface-filament-for-base");
 
         optgroup = page->new_optgroup(L("Dissimilar material contacts"), L"param_support_filament");
@@ -4040,6 +4058,19 @@ void TabPrint::build()
         optgroup->append_single_option_line("tree_support_brim_width", "support_settings_tree#tree-support-brim-width");
         optgroup->append_single_option_line("support_tree_arc_shelves");
         optgroup->append_single_option_line("support_tree_arc_shelf_max_span");
+
+        optgroup = page->new_optgroup(L("Breakaway stabilizing fins"), L"param_support");
+        optgroup->append_single_option_line("support_fin_thickness");
+        optgroup->append_single_option_line("support_fin_base_width");
+        optgroup->append_single_option_line("support_fin_length");
+        optgroup->append_single_option_line("support_fin_spacing");
+        optgroup->append_single_option_line("support_fin_gap");
+        optgroup->append_single_option_line("support_fin_bridge_gap");
+        optgroup->append_single_option_line("support_fin_bridge_length");
+        optgroup->append_single_option_line("support_fin_bridge_height");
+        optgroup->append_single_option_line("support_fin_tab_width");
+        optgroup->append_single_option_line("support_fin_tab_height");
+        optgroup->append_single_option_line("support_fin_tab_spacing");
 
     page = add_options_page(L("Multimaterial"), "custom-gcode_multi_material"); // ORCA: icon only visible on placeholders
         optgroup = page->new_optgroup(L("Multicolor"), L"param_mixed_color");
@@ -4127,6 +4158,18 @@ void TabPrint::build()
         if (m_type == Preset::TYPE_PRINT) {
             optgroup = page->new_optgroup(L("Warp and curl risk"), L"param_adhension");
             optgroup->append_single_option_line("automatic_warp_mitigation");
+            optgroup->append_single_option_line("warp_anchor_brim");
+            optgroup->append_single_option_line("warp_balance_solid_infill");
+            optgroup->append_single_option_line("warp_long_layer_fan_limit");
+            optgroup->append_single_option_line("warp_fan_feature_lead_time");
+            optgroup->append_single_option_line("warp_surface_reference");
+            optgroup->append_single_option_line("warp_ambient_temperature");
+            optgroup->append_single_option_line("warp_chamber_convection");
+            optgroup->append_single_option_line("warp_fan_convection");
+            optgroup->append_single_option_line("warp_part_fan_radius");
+            optgroup->append_single_option_line("warp_cooldown_minutes");
+            optgroup->append_single_option_line("warp_bed_half_time");
+            optgroup->append_single_option_line("warp_chamber_half_time");
             Line risk_line{"", ""};
             risk_line.full_width = 1;
             risk_line.widget = [this](wxWindow *parent) {
@@ -4143,7 +4186,14 @@ void TabPrint::build()
                             if (dialog.ShowModal() != wxID_OK || wxGetApp().is_closing()) return;
                             auto full = m_preset_bundle->full_config();
                             full.apply(*m_config);
-                            const auto risk = assess_warp_risk(full, wxGetApp().plater()->model());
+                            auto *plater = wxGetApp().plater();
+                            if (!plater) return;
+                            auto *plate = plater->get_partplate_list().get_curr_plate();
+                            if (!plate) return;
+                            full.apply(*plate->config());
+                            if (!resolve_bed_surface(full)) return;
+                            const auto objects = plate->get_objects_on_this_plate();
+                            const auto risk = assess_warp_risk(full, plater->model(), &objects);
                             DynamicPrintConfig recommended = *m_config;
                             apply_warp_mitigations(recommended, risk);
                             m_config_manipulation.apply(m_config, &recommended);
@@ -4278,12 +4328,60 @@ void TabPrint::reload_config()
     Tab::reload_config();
 }
 
+static wxString warp_surface_advice(const DynamicPrintConfig &cfg, const WarpRisk &risk)
+{
+    const auto *ref = cfg.option<ConfigOptionEnum<WarpSurface>>("warp_surface_reference");
+    const auto *plate = cfg.option<ConfigOptionEnum<BedType>>("curr_bed_type");
+    const auto *types = cfg.option<ConfigOptionStrings>("filament_type");
+    if (!ref || ref->value == WarpSurface::Unspecified || !plate || !types) return {};
+    const auto first = bed_temperatures(cfg, plate->value, true);
+    const auto later = bed_temperatures(cfg, plate->value, false);
+    if (first.values.empty() || later.values.empty()) return {};
+    wxString advice;
+    for (const auto &material : risk.materials) {
+        if (material != "ASA" && material != "ABS") continue;
+        const auto guide = ThermalCurl::surface_guide(ref->value, material == "ASA");
+        using Advice = ThermalCurl::SurfaceGuide::Advice;
+        const auto name = from_u8(material);
+        if (guide.advice == Advice::Unverified) {
+            advice += "\n" + format_wxstr(_L("No verified %1% recommendation was found for this sheet. Check compatibility before printing."), name);
+            continue;
+        }
+        if (guide.advice == Advice::StandardABSOrASA || guide.advice == Advice::StandardABS) {
+            advice += "\n" + format_wxstr(_L("Use the %1% filament maker’s bed temperatures. The CryoGrip low-temperature guidance for PLA and PETG does not apply."), name);
+            continue;
+        }
+        if (guide.advice == Advice::Range)
+            advice += "\n" + format_wxstr(_L("%1% reference bed range: %2%–%3% °C."), name, guide.a_c, guide.b_c);
+        else
+            advice += "\n" + format_wxstr(_L("%1% reference bed temperatures: %2% °C initially, then %3% °C."), name, guide.a_c, guide.b_c);
+        if (ref->value == WarpSurface::BambuSmooth)
+            advice += "\n" + format_wxstr(_L("Bambu specifies glue stick or liquid glue for %1% on its smooth PEI sheet."), name);
+        for (size_t i = 0; i < types->values.size(); ++i) {
+            if (types->values[i] != material) continue;
+            const int a = first.get_at(i), b = later.get_at(i);
+            const bool matches = guide.advice == Advice::Range ?
+                std::min(a, b) >= guide.a_c && std::max(a, b) <= guide.b_c : a == guide.a_c && b == guide.b_c;
+            if (!matches)
+                advice += "\n" + format_wxstr(_L("Filament %1% differs: %2% °C initially, then %3% °C. Review the filament and printer limits."), i + 1, a, b);
+        }
+    }
+    return advice;
+}
+
 wxString TabPrint::warp_risk_description() const
 {
     if (wxGetApp().plater()) {
         auto full = m_preset_bundle->full_config();
         full.apply(*m_config);
-        const auto risk = assess_warp_risk(full, wxGetApp().plater()->model());
+        auto *plate = wxGetApp().plater()->get_partplate_list().get_curr_plate();
+        if (!plate) return {};
+        full.apply(*plate->config());
+        const auto sheet = BedSurface::parse(bed_surface_snapshot(full));
+        if (!resolve_bed_surface(full))
+            return _L("The active surface or its temperature offsets are not valid for this printer. Check the active plate in Project Settings.");
+        const auto objects = plate->get_objects_on_this_plate();
+        const auto risk = assess_warp_risk(full, wxGetApp().plater()->model(), &objects);
         wxString text;
         if (risk.elevated()) {
             std::string materials;
@@ -4294,7 +4392,7 @@ wxString TabPrint::warp_risk_description() const
             text = format_wxstr(_L("Thermal bow potential exceeds one layer: %1%. Suggested outer brim: %2% mm. This is an adhesion precaution, not a calculated guarantee against detachment."),
                                 from_u8(materials), risk.brim_mm());
             text += "\n" + _L("Applying adds continuous outer brim coverage while retaining painted ears, or preserves automatic mouse-ear mode. Larger brim widths, your brim separation gap, rafts, belt-printer adhesion and object overrides are preserved. Use a stable enclosure, avoid drafts, and prepare the build surface. Keep bridge/arc cooling appropriate for unsupported paths. This screening cannot measure adhesion or guarantee a successful print.");
-            if (!risk.asa_cooling_slots.empty())
+            if (!risk.cooling_review_slots.empty())
                 text += "\n" + _L("Review the affected filament profiles under Filament → Cooling. Auto-configure cooling applies material and printer-specific recommendations to the profile. Review and save the changes. Automatic warp mitigation respects the filament profile.");
         } else {
             text = _L("No thermal bow above one layer was estimated for the assessed geometry. This does not establish that unassessed materials or unsupported edges are safe.");
@@ -4314,11 +4412,25 @@ wxString TabPrint::warp_risk_description() const
         }
         if (!risk.family_screened_materials.empty())
             text += "\n" + _L("Generic nylon uses the envelope of PA6, PA11 and PA12 reference properties, not a specific grade. Moisture swelling, aromatic nylons and proprietary blends are not characterized by that envelope.");
-        text += "\n" + _L("Bed detachment: unknown without plate-bond measurements. Unsupported-edge curl: assessed separately during toolpath generation; the base-bow model does not predict it.");
+        if (sheet) {
+            text += "\n" + format_wxstr(_L("Build surface: %1%"), sheet->name);
+            for (const auto &[type, energy] : risk.restrained_energy_by_material) {
+                const double measured = sheet->material(type).adhesion_j_m2;
+                if (measured > 0.) {
+                    // TRN %1% is the filament type; both energies are per unit of bed area.
+                    text += "\n" + format_wxstr(_L("%1%: restrained energy %2% J/m²; measured separation work %3% J/m²."),
+                                               type, double_to_string(energy, 2), wxString::FromDouble(measured));
+                } else {
+                    text += "\n" + format_wxstr(_L("%1%: no separation work recorded for this sheet."), type);
+                }
+            }
+        }
+        text += warp_surface_advice(full, risk);
+        text += "\n" + _L("Stored energy is not the energy released by peeling. These estimates cannot predict bed detachment. Unsupported-edge curl is assessed separately during toolpath generation.");
         if (!risk.unknown_materials.empty() || risk.geometry_unknown)
             text += "\n" + _L("Assessment incomplete: some materials, temperatures or contact geometry lack applicable model data. No automatic adhesion change is inferred from missing data.");
         if (risk.estimated_ambient)
-            text += "\n" + _L("No chamber target is set; the estimate assumes 20 C ambient. Actual chamber and bed temperatures may differ from their targets.");
+            text += "\n" + _L("No chamber target is set. The estimate uses the configured room temperature. Actual chamber and bed temperatures may differ from their targets.");
         return text;
     }
     return {};
@@ -4353,10 +4465,22 @@ void TabPrint::toggle_options()
 
     m_config_manipulation.toggle_print_fff_options(m_config, int(intptr_t(m_extruder_switch->GetClientData())), m_type < Preset::TYPE_COUNT);
 
+    if (auto* angle = dynamic_cast<AutoFloatCtrl*>(m_active_page->get_field("nonplanar_max_angle"))) {
+        PrintRegionConfig automatic;
+        automatic.nonplanar_max_angle.value = 0.;
+        const double candidate_angle = m_preset_bundle ? nonplanar_effective_max_angle(
+            automatic, m_preset_bundle->printers.get_edited_preset().config) : 0.;
+        angle->set_auto_available(candidate_angle,
+            _L("Auto requires a valid toolhead and gantry model including the nozzle tip. Configure the model in Printer settings, or enter a manual angle. Manual angles still require clearance checks before curved paths can be generated."));
+    }
+
     const LocalizedShrinkageStrategy shrinkage_strategy =
         m_config->opt_enum<LocalizedShrinkageStrategy>("localized_shrinkage_strategy");
     const bool custom_shrinkage = shrinkage_strategy == LocalizedShrinkageStrategy::Custom;
+    toggle_option("hull_line_taper_overlap", hull_line_taper_available(*m_config), -1,
+        _L("Use walls with positive infill overlap. Turn off buried top relief and select a strategy other than Disabled, Strength-preserving or one that creates gaps, sections or perforations."));
     toggle_option("hull_line_extra_perimeters", custom_shrinkage ||
+        shrinkage_strategy == LocalizedShrinkageStrategy::StrengthPreserving ||
         shrinkage_strategy == LocalizedShrinkageStrategy::ReinforcedWalls ||
         shrinkage_strategy == LocalizedShrinkageStrategy::Balanced);
     toggle_option("hull_line_perimeter_expansion", custom_shrinkage ||
@@ -4382,16 +4506,14 @@ void TabPrint::toggle_options()
     auto   support_type = m_config->opt_enum<SupportType>("support_type");
     if (auto choice = dynamic_cast<Choice*>(field)) {
         auto def = print_config_def.get("support_style");
-        std::vector<int> enum_set_normal = {smsDefault, smsGrid, smsSnug };
-        std::vector<int> enum_set_tree   = { smsDefault, smsTreeSlim, smsTreeStrong, smsTreeHybrid, smsTreeOrganic };
-        auto &           set             = is_tree(support_type) ? enum_set_tree : enum_set_normal;
         auto &           opt             = const_cast<ConfigOptionDef &>(field->m_opt);
         auto             cb              = dynamic_cast<ComboBox *>(choice->window);
         auto             n               = cb->GetValue();
         opt.enum_values.clear();
         opt.enum_labels.clear();
         cb->Clear();
-        for (auto i : set) {
+        for (auto i : {smsDefault, smsGrid, smsSnug, smsTreeSlim, smsTreeStrong, smsTreeHybrid, smsTreeOrganic}) {
+            if (!support_style_matches_type(support_type, i)) continue;
             opt.enum_values.push_back(def->enum_values[i]);
             opt.enum_labels.push_back(def->enum_labels[i]);
             cb->Append(_(def->enum_labels[i]));
@@ -4791,6 +4913,14 @@ void TabPrintModel::on_value_change(const std::string& opt_id, const boost::any&
         return;
     if (!m_object_configs.empty())
         wxGetApp().plater()->take_snapshot((boost::format("Change Option %s") % opt_id2).str());
+    if (opt_key == "support_type") {
+        for (const auto &entry : m_object_configs) {
+            if (m_back_to_sys)
+                entry.second->erase("support_stabilizing_fins");
+            else if (entry.second->has("support_stabilizing_fins") || m_config->opt_bool("support_stabilizing_fins"))
+                entry.second->set("support_stabilizing_fins", false);
+        }
+    }
     auto inull = std::find(m_null_keys.begin(), m_null_keys.end(), opt_id2);
     // always add object config
     bool set   = true; // *m_config->option(k) != *m_prints.get_selected_preset().config.option(k) || inull != m_null_keys.end();
@@ -4937,12 +5067,12 @@ void TabPrintPlate::reset_model_config()
     if (m_object_configs.empty()) return;
     wxGetApp().plater()->take_snapshot(std::string("Reset Options"));
     for (auto plate_item : m_object_configs) {
+        auto plate = dynamic_cast<PartPlate*>(plate_item.first);
+        plate->reset_bed_type();
         auto rmkeys = intersect(m_keys, plate_item.second->keys());
         for (auto& k : rmkeys) {
             plate_item.second->erase(k);
         }
-        auto plate = dynamic_cast<PartPlate*>(plate_item.first);
-        plate->reset_bed_type();
         plate->reset_skirt_start_angle();
         plate->set_print_seq(PrintSequence::ByDefault);
         plate->set_first_layer_print_sequence({});
@@ -4967,10 +5097,11 @@ void TabPrintPlate::on_value_change(const std::string& opt_key, const boost::any
     bool set = true;
     if (m_back_to_sys) {
         for (auto plate_item : m_object_configs) {
-            plate_item.second->erase(k);
             auto plate = dynamic_cast<PartPlate*>(plate_item.first);
             if (k == "curr_bed_type")
                 plate->reset_bed_type();
+            else
+                plate_item.second->erase(k);
             if (k == "skirt_start_angle")
                 plate->config()->erase("skirt_start_angle");
             if (k == "print_sequence")
@@ -4986,16 +5117,15 @@ void TabPrintPlate::on_value_change(const std::string& opt_key, const boost::any
     }
     else if (set) {
         for (auto plate_item : m_object_configs) {
-            plate_item.second->apply_only(*m_config, { k });
             auto plate = dynamic_cast<PartPlate*>(plate_item.first);
-            BedType bed_type;
+            // set_bed_type compares against the old configuration before invalidating the slice.
+            if (k == "curr_bed_type")
+                plate->set_bed_type(m_config->opt_enum<BedType>("curr_bed_type"));
+            else
+                plate_item.second->apply_only(*m_config, { k });
             PrintSequence print_seq;
             LayerSeq first_layer_seq_choice;
             LayerSeq other_layer_seq_choice;
-            if (k == "curr_bed_type") {
-                bed_type = m_config->opt_enum<BedType>("curr_bed_type");
-                plate->set_bed_type(BedType(bed_type));
-            }
             if (k == "skirt_start_angle") {
                 float angle = m_config->opt_float("skirt_start_angle");
                 plate->config()->set_key_value("skirt_start_angle", new ConfigOptionFloat(angle));
@@ -5722,6 +5852,13 @@ void TabFilament::build()
         line.append_option(optgroup->get_option("hot_plate_temp"));
         optgroup->append_line(line);
 
+        line = { L("Satin PEI Plate"),
+                 L("Bed temperature for Satin PEI. Set to -1 to use this filament's corresponding Smooth High Temp Plate temperature, or 0 if the filament does not support Satin PEI.") };
+        line.label_path = "material_temperatures#bed";
+        line.append_option(optgroup->get_option("satin_plate_temp_initial_layer"));
+        line.append_option(optgroup->get_option("satin_plate_temp"));
+        optgroup->append_line(line);
+
         line = { L("Textured PEI Plate"),
                  L("This is the bed temperature when the Textured PEI Plate is installed. A value of 0 means the filament does not support printing on the Textured PEI Plate.") };
         line.label_path = "material_temperatures#bed";
@@ -6175,7 +6312,8 @@ void TabFilament::toggle_options()
 
         const std::vector<std::string> bed_temp_keys = {"supertack_plate_temp_initial_layer", "cool_plate_temp_initial_layer",
                                                         "textured_cool_plate_temp_initial_layer", "eng_plate_temp_initial_layer",
-                                                        "textured_plate_temp_initial_layer", "hot_plate_temp_initial_layer"};
+                                                        "textured_plate_temp_initial_layer", "hot_plate_temp_initial_layer",
+                                                        "satin_plate_temp_initial_layer"};
 
         bool support_multi_bed_types = std::find(bed_temp_keys.begin(), bed_temp_keys.end(), bed_temp_1st_layer_key) ==
                                            bed_temp_keys.end() ||
@@ -6183,7 +6321,8 @@ void TabFilament::toggle_options()
 
         for (const auto& key : bed_temp_keys)
         {
-            toggle_line(key, support_multi_bed_types || bed_temp_1st_layer_key == key, -1,
+            const bool satin = key == "satin_plate_temp_initial_layer";
+            toggle_line(key, (support_multi_bed_types && !(is_BBL_printer && satin)) || bed_temp_1st_layer_key == key, -1,
                 _L("Select this bed type or enable support for multiple bed types in the printer profile to show its temperature settings."));
         }
 
@@ -6657,6 +6796,7 @@ void TabPrinter::build_fff()
         optgroup->append_single_option_line("extruder_clearance_height_to_rod", "printer_basic_information_extruder_clearance#height-to-rod");
         optgroup->append_single_option_line("extruder_clearance_height_to_lid", "printer_basic_information_extruder_clearance#height-to-lid");
         optgroup->append_single_option_line("nonplanar_toolhead_clearance_angle");
+        optgroup->append_single_option_line("nonplanar_service_z_drop");
         {
             Option model = optgroup->get_option("sequential_print_gantry_model");
             model.opt.gui_type = ConfigOptionDef::GUIType::select_open;
@@ -10250,8 +10390,19 @@ bool Tab::validate_filament_temperature_pairs()
         if (first_opt == nullptr || other_opt == nullptr || first_opt->values.empty() || other_opt->values.empty())
             continue;
 
-        const int first_temp = first_opt->get_at(0);
-        const int other_temp = other_opt->get_at(0);
+        int first_temp = first_opt->get_at(0);
+        int other_temp = other_opt->get_at(0);
+        if (rule.first_layer_key == get_bed_temp_1st_layer_key(btSatin) && (first_temp < 0 || other_temp < 0)) {
+            // With both values inherited this pair was already checked for smooth PEI.
+            if (first_temp < 0 && other_temp < 0)
+                continue;
+            const auto first = bed_temperatures(config, btSatin, true);
+            const auto other = bed_temperatures(config, btSatin, false);
+            if (first.values.empty() || other.values.empty())
+                continue;
+            first_temp = first.get_at(0);
+            other_temp = other.get_at(0);
+        }
 
         // Keep existing semantics: 0 means unsupported/off for these temperatures.
         if (first_temp <= 0 || other_temp <= 0)

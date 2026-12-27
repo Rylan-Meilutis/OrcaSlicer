@@ -2,7 +2,9 @@
 
 #include <cstddef>
 #include <algorithm>
+#include <cmath>
 #include <iterator>
+#include <limits>
 #include <libslic3r/Model.hpp>
 #include <libslic3r/Geometry/ConvexHull.hpp>
 #include <libslic3r/Print.hpp>
@@ -15,7 +17,11 @@
 #include "PrintConfig.hpp"
 #include "BoundingBox.hpp"
 #include "ExPolygon.hpp"
+#include "Geometry.hpp"
 #include "Polygon.hpp"
+#include "TriangleMesh.hpp"
+#include "libslic3r.h"
+#include <Eigen/Geometry>
 
 namespace Slic3r {
 
@@ -132,6 +138,71 @@ arrangement::ArrangePolygon get_arrange_poly(ModelInstance* inst, const Slic3r::
     return get_arrange_poly(PtrWrapper{ inst },config);
 }
 
+// Arrangement needs only a height window, not a second slice. Sample the
+// transformed upward faces; e.g. a level lid has no stairs to finish and a
+// short neighbour cannot get in the way of a high roof.
+static void estimate_curved_roofs(ArrangePolygon &item, const ModelInstance &instance, const DynamicPrintConfig &config)
+{
+    if (const auto *belt = config.option<ConfigOptionBool>("belt_printer"); belt && belt->value) return;
+    const auto *object = instance.get_object();
+    Points roof;
+    const auto setting = [&](const ModelVolume &volume, const char *key) {
+        if (const auto *value = volume.config.option(key)) return value;
+        if (const auto *value = object->config.option(key)) return value;
+        return config.option(key);
+    };
+    for (const ModelVolume *volume : object->volumes) {
+        if (!volume->is_model_part()) continue;
+        const auto *enabled = setting(*volume, "nonplanar_layers");
+        if (!enabled || !enabled->getBool()) continue;
+        const auto *depth = setting(*volume, "nonplanar_max_height");
+        if (!depth || !(depth->getFloat() > 0.)) continue;
+        double angle = 30.;
+        for (const char *key : {"nonplanar_max_angle", "nonplanar_virtual_max_angle"})
+            if (const auto *limit = setting(*volume, key); limit && limit->getFloat() > 0.)
+                angle = std::min(angle, limit->getFloat());
+        const double slope = std::tan(angle * PI / 180.);
+        const auto &mesh = volume->mesh().its;
+        // Match ModelInstance::get_arrange_polygon: the nester will supply
+        // the final XY translation and Z rotation, not the saved pose.
+        Geometry::Transformation local(instance.get_transformation());
+        Vec3d rotation = instance.get_rotation();
+        rotation.z() = 0.;
+        local.set_rotation(rotation);
+        local.set_offset(instance.get_offset().z() * Vec3d::UnitZ());
+        const Transform3d transform = local.get_matrix() * volume->get_matrix();
+        const bool mirrored = volume->is_left_handed() != instance.is_left_handed();
+        double low = std::numeric_limits<double>::infinity(), high = -low;
+        // Bound work during GUI preparation even for high-resolution imports.
+        const size_t stride = 1 + mesh.indices.size() / 32768;
+        const size_t begin = roof.size();
+        for (size_t i = 0; i < mesh.indices.size(); i += stride) {
+            const auto &f = mesh.indices[i];
+            const Vec3d a = transform * mesh.vertices[f[0]].cast<double>();
+            const Vec3d b = transform * mesh.vertices[f[1]].cast<double>();
+            const Vec3d c = transform * mesh.vertices[f[2]].cast<double>();
+            const Vec3d normal = (b - a).cross(c - a);
+            const double nz = mirrored ? -normal.z() : normal.z();
+            const double xy2 = normal.head<2>().squaredNorm();
+            if (nz <= 0. || xy2 <= 1e-12 * nz * nz || xy2 > slope * slope * nz * nz) continue;
+            low = std::min({low, a.z(), b.z(), c.z()});
+            high = std::max({high, a.z(), b.z(), c.z()});
+            for (const Vec3d *pt : {&a, &b, &c})
+                roof.push_back(Point::new_scale(pt->x(), pt->y()));
+        }
+        if (high <= 0. || high - low < EPSILON) {
+            roof.resize(begin);
+            continue;
+        }
+        const double descent = std::min(depth->getFloat(), high);
+        const double floor = std::max(0., low - descent);
+        item.curved_floor = item.curved_depth > 0. ? std::min(item.curved_floor, floor) : floor;
+        item.curved_depth = std::max(item.curved_depth, descent);
+    }
+    if (roof.size() >= 3)
+        item.curved_footprint = Geometry::convex_hull(std::move(roof));
+}
+
 ArrangePolygon get_instance_arrange_poly(ModelInstance* instance, const Slic3r::DynamicPrintConfig& config)
 {
     ArrangePolygon ap = get_arrange_poly(PtrWrapper{ instance }, config);
@@ -142,13 +213,12 @@ ArrangePolygon get_instance_arrange_poly(ModelInstance* instance, const Slic3r::
         ap.first_bed_temp = 0;
         BedType curr_bed_type = config.opt_enum<BedType>("curr_bed_type");
 
-        const ConfigOptionInts* bed_opt = config.option<ConfigOptionInts>(get_bed_temp_key(curr_bed_type));
-        if (bed_opt != nullptr)
-            ap.bed_temp = bed_opt->get_at(ap.extrude_ids.front()-1);
-
-        const ConfigOptionInts* bed_opt_1st_layer = config.option<ConfigOptionInts>(get_bed_temp_1st_layer_key(curr_bed_type));
-        if (bed_opt_1st_layer != nullptr)
-            ap.first_bed_temp = bed_opt_1st_layer->get_at(ap.extrude_ids.front()-1);
+        const auto bed = bed_temperatures(config, curr_bed_type, false);
+        const auto first = bed_temperatures(config, curr_bed_type, true);
+        if (!bed.values.empty())
+            ap.bed_temp = bed.get_at(ap.extrude_ids.front() - 1);
+        if (!first.values.empty())
+            ap.first_bed_temp = first.get_at(ap.extrude_ids.front() - 1);
     }
 
     if (config.has("nozzle_temperature")) //get the print temperature
@@ -197,6 +267,7 @@ ArrangePolygon get_instance_arrange_poly(ModelInstance* instance, const Slic3r::
     ap.z_min = bbox.min.z();
     ap.z_max = bbox.max.z();
     ap.has_z_range = bbox.defined;
+    estimate_curved_roofs(ap, *instance, config);
     ap.name = obj->name;
     return ap;
 }

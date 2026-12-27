@@ -7,34 +7,333 @@
 #include "test_helpers.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/BrimEarsPoint.hpp"
+#include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/CoolingAssistant.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintBase.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/ThermalCurl.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/WarpMitigation.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/Preset.hpp"
+#include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/Semver.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/Layer.hpp"
+#include "libslic3r/Line.hpp"
 #include "libslic3r/Point.hpp"
+#include "libslic3r/Polygon.hpp"
 #include "libslic3r/Polyline.hpp"
+#include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/libslic3r.h"
 #include "test_utils.hpp"
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
+#include <tbb/global_control.h>
 
 using namespace Slic3r;
 using Catch::Matchers::WithinAbs;
+
+namespace {
+DynamicPrintConfig balanced_fill_config()
+{
+    return Test::multifilament_config(1, {
+        {"filament_type", "ABS"}, {"chamber_temperature", "45"}, {"warp_ambient_temperature", "20"},
+        {"automatic_warp_mitigation", "1"}, {"warp_balance_solid_infill", "0"},
+        {"layer_height", "0.2"}, {"initial_layer_print_height", "0.2"}, {"wall_loops", "2"},
+        {"wall_generator", "classic"}, {"internal_solid_infill_pattern", "monotonic"},
+        {"internal_solid_infill_line_width", "0.45"}, {"solid_infill_direction", "45"},
+        {"solid_infill_rotate_template", ""}, {"gap_fill_target", "nowhere"},
+        {"top_shell_layers", "1"}, {"bottom_shell_layers", "3"},
+        {"top_shell_thickness", "0"}, {"bottom_shell_thickness", "0"}});
+}
+
+std::vector<Points> filled_paths(const Print &print)
+{
+    std::vector<Points> paths;
+    for (const Layer *layer : print.objects().front()->layers())
+        for (const LayerRegion *region : layer->regions())
+            for (const Polyline &line : region->fills.as_polylines())
+                paths.push_back(line.points);
+    return paths;
+}
+}
+
+TEST_CASE("Balanced buried rasters shorten the longest road while preserving skins and crossed solid coverage", "[WarpMitigation][BalancedFill]")
+{
+    const auto material = GENERATE("ABS", "ASA", "PETG", "PLA", "HIPS", "PC", "PA6", "TPU", "ABS-CF", "Other");
+    const auto pattern = GENERATE("monotonic", "rectilinear");
+    CAPTURE(material, pattern);
+    auto config = balanced_fill_config();
+    config.set_deserialize_strict({{"filament_type", material}, {"internal_solid_infill_pattern", pattern}});
+    // The default 45-degree family runs along the 100 mm side. The X/Y
+    // family's longest chord should be bounded by the 20 mm width * sqrt(2).
+    TriangleMesh beam = make_cube(100., 20., .8);
+    beam.rotate_z(float(PI / 4.));
+    Print baseline, balanced;
+    Test::init_and_process_print({beam}, baseline, config);
+    config.set_deserialize_strict("warp_balance_solid_infill", "1");
+    Test::init_and_process_print({beam}, balanced, config);
+    const auto &before = baseline.objects().front()->layers();
+    const auto &after = balanced.objects().front()->layers();
+    REQUIRE(before.size() == 4);
+    REQUIRE(after.size() == before.size());
+    double longest = 0., balanced_longest = 0.;
+    int horizontal = 0, vertical = 0;
+    for (size_t i = 0; i < before.size(); ++i) {
+        const LayerRegion &a = *before[i]->regions().front(), &b = *after[i]->regions().front();
+        CHECK(a.perimeters.as_polylines() == b.perimeters.as_polylines());
+        if (i == 0 || i + 1 == before.size()) {
+            CHECK(a.fills.as_polylines() == b.fills.as_polylines());
+            continue;
+        }
+        REQUIRE(a.fills.role() == erSolidInfill);
+        REQUIRE(b.fills.role() == erSolidInfill);
+        CHECK_THAT(b.fills.total_volume(), Catch::Matchers::WithinRel(a.fills.total_volume(), .01));
+        const ExPolygons core = offset_ex(a.fill_surfaces.surfaces, -scale_(1.));
+        REQUIRE_FALSE(core.empty());
+        CHECK(diff(core, b.fills.polygons_covered_by_width()).empty());
+        for (const Polyline &path : a.fills.as_polylines())
+            for (const Line &line : path.lines())
+                longest = std::max(longest, unscale<double>(line.length()));
+        for (const Polyline &path : b.fills.as_polylines())
+            for (const Line &line : path.lines()) {
+                const double length = unscale<double>(line.length());
+                balanced_longest = std::max(balanced_longest, length);
+                if (length > 20.) {
+                    if (std::abs(line.a.y() - line.b.y()) < scale_(.001)) ++horizontal;
+                    if (std::abs(line.a.x() - line.b.x()) < scale_(.001)) ++vertical;
+                }
+            }
+    }
+    CHECK(longest > 90.);
+    CHECK(balanced_longest < 20. * std::sqrt(2.));
+    CHECK(horizontal > 0);
+    CHECK(vertical > 0);
+}
+
+TEST_CASE("Raster balancing respects overrides and leaves unsuitable and already balanced islands alone", "[WarpMitigation][BalancedFill]")
+{
+    auto config = balanced_fill_config();
+    std::vector<std::vector<ConfigBase::SetDeserializeItem>> overrides;
+    TriangleMesh beam = make_cube(100., 20., .8);
+    bool rotate = true;
+    const auto check_unchanged = [&] {
+        if (rotate) beam.rotate_z(float(PI / 4.));
+        Print print;
+        Model model;
+        Test::init_print({beam}, print, model, config, overrides.empty() ? nullptr : &overrides);
+        print.process();
+        const auto original = filled_paths(print);
+        REQUIRE_FALSE(original.empty());
+        config.set_deserialize_strict("warp_balance_solid_infill", "1");
+        print.apply(model, config);
+        print.process();
+        CHECK(filled_paths(print) == original);
+    };
+    SECTION("Disabled by default") {
+        CHECK_FALSE(DynamicPrintConfig::full_print_config().opt_bool("warp_balance_solid_infill"));
+    }
+    SECTION("Automatic mitigation is off") {
+        config.set_deserialize_strict("automatic_warp_mitigation", "0");
+        check_unchanged();
+    }
+    SECTION("A short uncharacterized beam is not treated as a high-shrinkage resin") {
+        beam = make_cube(15., 8., .8);
+        config.set_deserialize_strict("filament_type", "Other");
+        check_unchanged();
+    }
+    SECTION("Custom direction") {
+        config.set_deserialize_strict("solid_infill_direction", "44");
+        check_unchanged();
+    }
+    SECTION("Explicit default angle on an object") {
+        overrides.push_back({{"solid_infill_direction", "45"}});
+        check_unchanged();
+    }
+    SECTION("Custom rotation template") {
+        config.set_deserialize_strict("solid_infill_rotate_template", "45,135");
+        check_unchanged();
+    }
+    SECTION("Custom pattern") {
+        config.set_deserialize_strict("internal_solid_infill_pattern", "concentric");
+        check_unchanged();
+    }
+    SECTION("Fixed raster") {
+        config.set_deserialize_strict({{"zaa_enabled", "1"}, {"zaa_dont_alternate_fill_direction", "1"}});
+        check_unchanged();
+    }
+    SECTION("Slender strip with low mean shortening") {
+        beam = make_cube(100., 5., .8);
+        check_unchanged();
+    }
+    SECTION("Negligible thermal drive") {
+        config.set_deserialize_strict("chamber_temperature", "94");
+        check_unchanged();
+    }
+    SECTION("Already balanced") {
+        rotate = false;
+        check_unchanged();
+    }
+}
+
+TEST_CASE("Changing thermal inputs or disabling automatic mitigation restores the original solid raster", "[WarpMitigation][BalancedFill]")
+{
+    const auto [key, value] = GENERATE(table<const char *, const char *>({
+        {"filament_type", "PMMA"}, {"chamber_temperature", "94"},
+        {"automatic_warp_mitigation", "0"}, {"warp_balance_solid_infill", "0"}}));
+    CAPTURE(key, value);
+    auto config = balanced_fill_config();
+    TriangleMesh beam = make_cube(100., 20., .8);
+    beam.rotate_z(float(PI / 4.));
+    Print print;
+    Model model;
+    Test::init_print({beam}, print, model, config);
+    print.process();
+    const auto original = filled_paths(print);
+    config.set_deserialize_strict("warp_balance_solid_infill", "1");
+    print.apply(model, config);
+    CHECK_FALSE(print.objects().front()->is_step_done(posInfill));
+    print.process();
+    REQUIRE(filled_paths(print) != original);
+    config.set_deserialize_strict(key, value);
+    print.apply(model, config);
+    CHECK_FALSE(print.objects().front()->is_step_done(posInfill));
+    print.process();
+    CHECK(filled_paths(print) == original);
+}
+
+TEST_CASE("Thermal comparison of balanced and original solid raster on ABS beams", "[WarpMitigation][.BalancedFillBeamThermal]")
+{
+    // Compare the exported toolpaths, not the planner's free shrinkage
+    // surrogate. A shorter road is not a guarantee of lower bed reactions.
+    tbb::global_control execution_limit(tbb::global_control::max_allowed_parallelism, 2);
+    ScopedSlic3rTemporaryDir temporary_dir("warp_beam");
+    const auto previous_resources = resources_dir();
+    set_resources_dir(std::string(TEST_DATA_DIR) + "/../../resources");
+    const ScopeGuard restore_resources([&] { set_resources_dir(previous_resources); });
+    auto config = balanced_fill_config();
+    config.set_deserialize_strict({
+        {"curr_bed_type", "Textured PEI Plate"}, {"textured_plate_temp", "100"}, {"textured_plate_temp_initial_layer", "100"},
+        {"nozzle_temperature", "250"}, {"nozzle_temperature_initial_layer", "250"},
+        {"bottom_shell_layers", "4"}, {"top_shell_layers", "4"}, {"sparse_infill_density", "15%"},
+        {"brim_type", "outer_only"}, {"brim_width", "10"}, {"brim_object_gap", "0.1"},
+        {"fan_min_speed", "0"}, {"fan_max_speed", "0"}});
+    std::ostringstream summary;
+    summary << "ABS beam: 100 x width x height (mm), rotation (deg), baseline then balanced: peak N, cooldown N, seconds";
+    for (int rotation : {45, 35})
+        for (double width : {15., 20., 32.})
+            for (double height : {3., 8.}) {
+                CAPTURE(rotation, width, height);
+                TriangleMesh beam = make_cube(100., width, height);
+                beam.rotate_z(float(PI * rotation / 180.));
+                summary << '\n' << width << " x " << height << ", " << rotation;
+                for (bool enabled : {false, true}) {
+                    CAPTURE(enabled);
+                    config.set_deserialize_strict("warp_balance_solid_infill", enabled ? "1" : "0");
+                    Print print;
+                    Model model;
+                    Test::init_print({beam}, print, model, config);
+                    GCodeProcessorResult result;
+                    REQUIRE_FALSE(Test::gcode(print, &result).empty());
+                    const auto heat = ThermalCurl::analyze(result, config);
+                    REQUIRE(heat.state == ThermalCurl::Result::State::Ready);
+                    REQUIRE_FALSE(heat.layers.empty());
+                    CHECK(std::isfinite(heat.peak.peak_pull_n));
+                    CHECK(std::isfinite(heat.cooldown.peak_pull_n));
+                    summary << " | " << heat.peak.peak_pull_n << ", " << heat.cooldown.peak_pull_n << ", " << heat.layers.back().time_s;
+                }
+            }
+    WARN(summary.str());
+}
+
+TEST_CASE("Balancing compares the deposited solid raster on a saved first plate", "[WarpMitigation][.BalancedFillProject]")
+{
+    const char *path = std::getenv("ORCA_WARP_BALANCE_3MF");
+    if (!path) SKIP("Set ORCA_WARP_BALANCE_3MF to an ABS or ASA project with hidden solid infill");
+    const char *threads = std::getenv("ORCA_WARP_BALANCE_THREADS");
+    tbb::global_control execution_limit(tbb::global_control::max_allowed_parallelism, threads ? std::clamp(std::atoi(threads), 1, 4) : 2);
+    ScopedSlic3rTemporaryDir temporary_dir("warp_rasters");
+    const auto previous_resources = resources_dir();
+    set_resources_dir(std::string(TEST_DATA_DIR) + "/../../resources");
+    const ScopeGuard restore_resources([&] { set_resources_dir(previous_resources); });
+    DynamicPrintConfig imported;
+    ConfigSubstitutionContext substitutions{ForwardCompatibilitySubstitutionRule::Enable};
+    PlateDataPtrs plates;
+    std::vector<Preset *> presets;
+    const ScopeGuard release_import([&] {
+        release_PlateData_list(plates);
+        for (Preset *preset : presets) delete preset;
+    });
+    bool is_bbl = false;
+    Semver version;
+    auto model = Model::read_from_file(path, &imported, &substitutions,
+        LoadStrategy::LoadModel | LoadStrategy::LoadConfig | LoadStrategy::AddDefaultInstances,
+        &plates, &presets, &is_bbl, &version, nullptr, nullptr, nullptr, 1);
+    REQUIRE_FALSE(model.objects.empty());
+    Preset::normalize(imported);
+    PresetBundle bundle;
+    bundle.load_config_model(path, imported, version);
+    auto config = bundle.full_config(false);
+    if (!plates.empty()) config.apply(plates.front()->config);
+    config.set_deserialize_strict("automatic_warp_mitigation", "1");
+    const char *output = std::getenv("ORCA_WARP_BALANCE_OUTPUT");
+    if (output) REQUIRE(std::filesystem::create_directory(output));
+
+    double original_volume = 0.;
+    for (const bool enabled : {false, true}) {
+        config.set_deserialize_strict("warp_balance_solid_infill", enabled ? "1" : "0");
+        Print print;
+        print.set_status_silent();
+        print.apply(model, config);
+        const auto start = std::chrono::steady_clock::now();
+        print.process();
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        // Measure the physical fill independently, after simplification. Count
+        // all solid segments, including short inter-line connectors.
+        double volume = 0., longest = 0., length = 0., length_cubed = 0.;
+        for (const PrintObject *object : print.objects())
+            for (const Layer *layer : object->layers())
+                for (const LayerRegion *region : layer->regions())
+                    for_each_extrusion_path(region->fills, [&](const ExtrusionPath &road) {
+                        if (road.role() != erSolidInfill) return;
+                        volume += road.total_volume();
+                        for (const Line &line : road.as_polyline().lines()) {
+                            const double mm = unscale<double>(line.length());
+                            longest = std::max(longest, mm);
+                            length += mm;
+                            length_cubed += mm * mm * mm;
+                        }
+                    });
+        if (!enabled && length <= 0.) SKIP("No internal solid fill on the supplied plate");
+        REQUIRE(length > 0.);
+        WARN("Balanced=" << enabled << ", process " << seconds << " s, solid fill " << volume << " mm^3, longest "
+             << longest << " mm, length-weighted RMS " << std::sqrt(length_cubed / length) << " mm");
+        if (enabled) CHECK_THAT(volume, Catch::Matchers::WithinRel(original_volume, .01));
+        else original_volume = volume;
+        if (output) {
+            const auto file = std::filesystem::path(output) / (enabled ? "balanced.gcode" : "original.gcode");
+            REQUIRE_FALSE(print.export_gcode(file.string(), nullptr).empty());
+            CHECK(std::filesystem::file_size(file) > 0);
+        }
+    }
+}
 
 TEST_CASE("Automatic ASA cooling preserves a supplied project's extrusion geometry", "[WarpMitigation][.CoolingProject]")
 {
@@ -58,7 +357,9 @@ TEST_CASE("Automatic ASA cooling preserves a supplied project's extrusion geomet
     auto config = DynamicPrintConfig::full_print_config();
     config.apply(imported);
     const auto risk = assess_warp_risk(config, model);
-    REQUIRE_FALSE(risk.asa_cooling_slots.empty());
+    REQUIRE_FALSE(risk.cooling_review_slots.empty());
+    if (std::getenv("ORCA_WARP_ANCHOR_BRIM"))
+        config.set_deserialize_strict("warp_anchor_brim", "1");
     // Hold the existing process mitigations constant while toggling Auto.
     apply_warp_mitigations(config, risk);
     config.set_deserialize_strict("automatic_warp_mitigation", "0");
@@ -90,7 +391,7 @@ TEST_CASE("Automatic ASA cooling preserves a supplied project's extrusion geomet
     REQUIRE_FALSE(before.second.empty());
     CHECK(before.second == after.second);
     CHECK_THAT(before.first, WithinAbs(after.first, 1e-9));
-    for (size_t slot : risk.asa_cooling_slots)
+    for (size_t slot : risk.cooling_review_slots)
         CHECK(original.config().reduce_fan_stop_start_freq.get_at(slot) == config.option<ConfigOptionBools>("reduce_fan_stop_start_freq")->get_at(slot));
     if (const char *output = std::getenv("ORCA_WARP_REGRESSION_GCODE")) {
         const std::string gcode = Test::gcode(original);
@@ -178,9 +479,9 @@ TEST_CASE("Automatic ASA mitigation retains bridge fan commands", "[WarpMitigati
     CHECK(gcode.find("M106 S255") != std::string::npos);
 }
 
-TEST_CASE("Automatic first layer adhesion slows screened ASA without changing later layers", "[WarpMitigation][FirstLayer]")
+TEST_CASE("Automatic first layer adhesion slows screened ABS or ASA without changing later layers", "[WarpMitigation][FirstLayer]")
 {
-    const std::string material = GENERATE(std::string("ASA"), std::string("TPU"));
+    const std::string material = GENERATE(std::string("ABS"), std::string("ASA"), std::string("TPU"));
     const bool automatic = GENERATE(false, true);
     const double span = GENERATE(2., 80.);
     auto config = Test::multifilament_config(1, {
@@ -203,7 +504,7 @@ TEST_CASE("Automatic first layer adhesion slows screened ASA without changing la
         const double speed = line.new_F(self) / 60.;
         if (line.new_Z(self) < .3) {
             ++first_moves;
-            CHECK_THAT(speed, WithinAbs(automatic && material == "ASA" && span == 80. ? 33.75 : 45., .01));
+            CHECK_THAT(speed, WithinAbs(automatic && material != "TPU" && span == 80. ? 33.75 : 45., .01));
         } else {
             ++later_moves;
             CHECK_THAT(speed, WithinAbs(60., .01));
@@ -211,6 +512,96 @@ TEST_CASE("Automatic first layer adhesion slows screened ASA without changing la
     });
     CHECK(first_moves > 0);
     CHECK(later_moves > 0);
+}
+
+TEST_CASE("Automatic warp brim stays on the elevated object and does not spill to PETG", "[WarpMitigation][Regression]")
+{
+    auto config = Test::multifilament_config(2, {
+        {"filament_type", "ASA;PETG"}, {"brim_type", "no_brim"},
+        {"brim_width", "0"}, {"automatic_warp_mitigation", "1"}});
+    Model model;
+    Print print;
+    Test::init_print({make_cube(80., 70., 1.), make_cube(4., 4., 4.), make_cube(80., 70., 1.)}, print, model, config);
+    REQUIRE(model.objects.size() == 3);
+    model.objects.back()->config.set_key_value("extruder", new ConfigOptionInt(2));
+    print.apply(model, config);
+    const auto risk = assess_warp_risk(config, model);
+    REQUIRE(risk.automatic_brim_widths.count(model.objects.front()->id()) == 1);
+    CHECK(risk.automatic_brim_widths.count(model.objects[1]->id()) == 0);
+    CHECK(risk.automatic_brim_widths.count(model.objects[2]->id()) == 0);
+    REQUIRE(print.objects().size() == 3);
+    for (const auto *object : print.objects()) {
+        const bool elevated = object->model_object()->id() == model.objects.front()->id();
+        CHECK(object->config().brim_type.value == (elevated ? btOuterOnly : btNoBrim));
+    }
+    config.set_deserialize_strict("automatic_warp_mitigation", "0");
+    print.apply(model, config);
+    for (const auto *object : print.objects())
+        CHECK(object->config().brim_type.value == btNoBrim);
+}
+
+TEST_CASE("Automatic ABS and ASA anchors close only compatible exterior gaps", "[WarpMitigation][WarpBrim]")
+{
+    auto config = Test::multifilament_config(2, {
+        {"filament_type", "ASA;ASA"}, {"brim_type", "outer_and_inner"}, {"brim_width", "5"},
+        {"brim_object_gap", "0.2"}, {"elefant_foot_compensation", "0"}, {"brim_use_efc_outline", "0"},
+        {"automatic_warp_mitigation", "1"}, {"warp_anchor_brim", "1"}, {"skirt_loops", "0"},
+        {"layer_height", "0.2"}, {"initial_layer_print_height", "0.2"}, {"initial_layer_line_width", "0.45"}});
+    Model model;
+    Print print;
+    Test::init_print({make_cube(80., 70., 1.)}, print, model, config, nullptr, false);
+    auto hole = make_cube(20., 20., 1.);
+    hole.translate(30., 20., 0.);
+    model.objects.front()->add_volume(std::move(hole), ModelVolumeType::NEGATIVE_VOLUME, false);
+    const auto footprint = [&] {
+        print.apply(model, config);
+        print.process();
+        Polygons paths;
+        for (const auto &group : print.skirt_brim_groups())
+            for (const auto &brim : group.brims)
+                append(paths, brim.brim.polygons_covered_by_width());
+        REQUIRE_FALSE(paths.empty());
+        return union_(paths);
+    };
+    SECTION("The exterior follows first-layer compensation even without the general brim outline option") {
+        const auto gap = GENERATE("0", "0.2");
+        config.set_deserialize_strict({{"elefant_foot_compensation", "0.25"},
+                                       {"elefant_foot_compensation_layers", "1"}, {"brim_object_gap", gap}});
+        const auto anchored = footprint();
+        // The outer wall has moved from y=0 to y=0.25.
+        CHECK(contains(anchored, Point::new_scale(40., .15), false));
+        CHECK_FALSE(contains(anchored, Point::new_scale(40., .35), false));
+        config.set_deserialize_strict("warp_anchor_brim", "0");
+        CHECK_FALSE(contains(footprint(), Point::new_scale(40., .15), false));
+    }
+    const auto check_brim = [&](bool anchor) {
+        const auto brim = footprint();
+        CHECK(contains(brim, Point::new_scale(40., -.1), false) == anchor);
+        CHECK(contains(brim, Point::new_scale(40., -.6), false));
+        CHECK_FALSE(contains(brim, Point::new_scale(40., .1), false));
+        CHECK_FALSE(contains(brim, Point::new_scale(40., 20.1), false));
+        CHECK(contains(brim, Point::new_scale(40., 20.6), false));
+        CHECK(print.objects().front()->config().brim_object_gap.value == .2);
+        config.set_deserialize_strict("warp_anchor_brim", "0");
+        CHECK_FALSE(contains(footprint(), Point::new_scale(40., -.1), false));
+    };
+    SECTION("The supplied gap is retained inside the hole") { check_brim(true); }
+    SECTION("ABS and a different colour of ABS") {
+        config.set_deserialize_strict({{"filament_type", "ABS;ABS"}, {"brim_filament", "2"}});
+        check_brim(true);
+    }
+    SECTION("Incompatible brim material") {
+        config.set_deserialize_strict({{"filament_type", "ASA;TPU"}, {"brim_filament", "2"}});
+        check_brim(false);
+    }
+    SECTION("Explicit gap on the object") {
+        model.objects.front()->config.set_key_value("brim_object_gap", new ConfigOptionFloat(.2));
+        check_brim(false);
+    }
+    SECTION("The option alone cannot override a manual brim") {
+        config.set_deserialize_strict("automatic_warp_mitigation", "0");
+        check_brim(false);
+    }
 }
 
 TEST_CASE("Automatic warp mitigation changes effective adhesion without changing the project", "[WarpMitigation]")

@@ -10,6 +10,7 @@
 #include "libslic3r/ThermoelasticToolpath.hpp"
 #include "libslic3r/ThermoelasticMesh.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/GCode/DepositionProvenance.hpp"
 #include "libslic3r/GCode/DepositionSection.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
@@ -244,9 +245,6 @@ TEST_CASE("Section histories reject collapsed envelopes unless their bounded omi
 
 TEST_CASE("G-code prefixes drive section heat history and mechanical recovery without rewriting the source", "[SectionGCodeHistory]")
 {
-    const bool was_bbl = GCodeProcessor::s_IsBBLPrinter;
-    const ScopeGuard restore([was_bbl] { GCodeProcessor::s_IsBBLPrinter = was_bbl; });
-    GCodeProcessor::s_IsBBLPrinter = false;
     ScopedTemporaryFile input(".gcode");
     {
         boost::nowide::ofstream stream(input.string());
@@ -255,6 +253,7 @@ TEST_CASE("G-code prefixes drive section heat history and mechanical recovery wi
         REQUIRE(stream.good());
     }
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     processor.process_file(input.string());
     const auto& source = processor.get_result();

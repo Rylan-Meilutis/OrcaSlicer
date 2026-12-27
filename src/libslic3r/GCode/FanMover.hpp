@@ -66,15 +66,24 @@ private:
 
     // The output of process_layer()
     std::string m_process_output;
+    const bool m_track_logical_tools;
 
 public:
+    // Applies to the very next generated fan command, in milliseconds.
+    static constexpr std::string_view feature_lead_marker = ";_ORCA_FEATURE_FAN_LEAD_MS:";
+    static constexpr std::string_view deck_restore_marker = ";_ORCA_DECK_FAN_RESTORE";
+
+    // Alternate logical selectors emitted by Orca. Keep the cooling filter
+    // and the fan look-ahead queue on the same side of a tool change.
+    static std::string_view logical_tool_id(std::string_view line);
+
     FanMover(const GCodeWriter& writer, const float nb_seconds_delay, const bool with_D_option, const bool relative_e,
-        const bool only_overhangs, const float kickstart)
+        const bool only_overhangs, const float kickstart, bool track_logical_tools = false)
         : regex_fan_speed("S[0-9]+"), 
         nb_seconds_delay(nb_seconds_delay>0 ? std::max(0.01f,nb_seconds_delay) : 0),
         with_D_option(with_D_option)
         , relative_e(relative_e), only_overhangs(only_overhangs), kickstart(kickstart)
-        , m_high_precision(writer.config.high_precision_gcode.value), m_writer(writer){
+        , m_high_precision(writer.config.high_precision_gcode.value), m_writer(writer), m_track_logical_tools(track_logical_tools){
         m_parser.apply_config(writer.config);
     }
 
@@ -92,11 +101,13 @@ private:
         return m_buffer.erase(data);
     }
     // Processes the given gcode line
-    void _process_gcode_line(GCodeReader& reader, const GCodeReader::GCodeLine& line);
+    void _process_gcode_line(GCodeReader& reader, const GCodeReader::GCodeLine& line, float feature_lead, bool deck_restore);
+    void _flush_before(float delay, bool force = false);
     void _process_T(const std::string_view command);
     // Whether a split G1 is written with high precision G-code. Supports keep the standard precision, see
     // GCode::extrude_support().
     bool high_precision(const BufferData &line) const { return m_high_precision && !is_support(line.role); }
+    void _split_G1(std::list<BufferData>::iterator item_to_split, float nb_sec);
     void _put_in_middle_G1(std::list<BufferData>::iterator item_to_split, float nb_sec, BufferData&& line_to_write);
     void _print_in_middle_G1(BufferData& line_to_split, float nb_sec, const std::string& line_to_write);
     void _remove_slow_fan(int16_t min_speed, float past_sec);

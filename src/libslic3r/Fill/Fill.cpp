@@ -6,6 +6,7 @@
 #include <regex>
 #include <cstdlib>
 #include <cmath>
+#include <cstddef>
 #include <iterator>
 #include <math.h>
 #include <set>
@@ -14,6 +15,7 @@
 #include <array>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <queue>
@@ -24,14 +26,19 @@
 
 #include "../ClipperUtils.hpp"
 #include "../Geometry.hpp"
+#include "../HullLineTaper.hpp"
 #include "../Layer.hpp"
+#include "../Model.hpp"
+#include "../ObjectID.hpp"
 #include "../Print.hpp"
 #include "../PrintConfig.hpp"
 #include "../Surface.hpp"
+#include "../WarpMitigation.hpp"
 
 #include <tbb/parallel_for.h>
 
 #include "AABBTreeLines.hpp"
+#include "DeckZones.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/BoundingBox.hpp"
@@ -271,7 +278,7 @@ double calculate_infill_rotation_angle(const PrintObject* object,
 
 struct SurfaceFillParams
 {
-	// Zero based extruder ID.
+    // One-based filament ID, as returned by PrintRegion::extruder.
     unsigned int 	extruder = 0;
 	// Infill pattern, adjusted for the density etc.
     InfillPattern  	pattern = InfillPattern(0);
@@ -358,6 +365,9 @@ struct SurfaceFillParams
 
     // Do not merge relief-bearing fill with another region's settings.
     size_t cosmetic_top_region = size_t(-1);
+    // The deck mask and the later speed/cooling decisions belong to one
+    // region even when adjacent modifiers otherwise share identical flow.
+    size_t strength_region = size_t(-1);
 
 	bool operator<(const SurfaceFillParams &rhs) const {
 #define RETURN_COMPARE_NON_EQUAL(KEY) if (this->KEY < rhs.KEY) return true; if (this->KEY > rhs.KEY) return false;
@@ -405,6 +415,7 @@ struct SurfaceFillParams
 		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, fill_order);
 		RETURN_COMPARE_NON_EQUAL(arc_one_sided_overhang);
         RETURN_COMPARE_NON_EQUAL(cosmetic_top_region);
+        RETURN_COMPARE_NON_EQUAL(strength_region);
         RETURN_COMPARE_NON_EQUAL(global_fill);
 
 		return false;
@@ -445,6 +456,7 @@ struct SurfaceFillParams
                 this->fill_order              == rhs.fill_order              &&
                 this->arc_one_sided_overhang  == rhs.arc_one_sided_overhang &&
                 this->cosmetic_top_region     == rhs.cosmetic_top_region     &&
+                this->strength_region         == rhs.strength_region         &&
                 this->global_fill             == rhs.global_fill;
 	}
 };
@@ -459,6 +471,7 @@ struct SurfaceFill {
     // BBS
     std::vector<size_t> region_id_group;
     ExPolygons          no_overlap_expolygons;
+    bool                has_buried_relief = false;
     ExPolygons          arc_anchor_regions;
     ExPolygons          arc_root_anchor_regions;
     Polylines           arc_obstacle_paths;
@@ -957,6 +970,171 @@ void split_solid_surface(size_t layer_id, const SurfaceFill &fill, ExPolygons &n
 #endif
 }
 
+// Layer::make_perimeters stores shared loops in the densest compatible
+// region. If more than one owner could match, do not guess. In particular,
+// a loop's first role says nothing about its other (possibly overhanging)
+// paths. Test each deposited bead and its actual wall filament.
+template <class Visit>
+static bool visit_deck_walls(const Layer &layer, const SurfaceFill &fill, Visit &&visit)
+{
+    const LayerRegion &local = *layer.regions()[fill.region_id];
+    if (local.slices.empty() || fill.params.extruder == 0)
+        return false;
+    const LayerRegion *owner = &local;
+    if (local.perimeters.empty()) {
+        owner = nullptr;
+        for (const LayerRegion *other : layer.regions()) {
+            if (other->perimeters.empty() ||
+                other->region().config().sparse_infill_density.value < local.region().config().sparse_infill_density.value ||
+                other->region().gradient_volume_id() != local.region().gradient_volume_id() ||
+                !Layer::is_perimeter_compatible(*layer.object()->print(), local.region(), other->region()))
+                continue;
+            if (owner)
+                return false;
+            owner = other;
+        }
+        if (!owner)
+            return false;
+    }
+    const BoundingBox bounds = get_extents(local.slices.surfaces);
+    size_t points = 0;
+    constexpr size_t max_points = 32768;
+    for_each_extrusion_path(owner->perimeters, [&](const ExtrusionPath &path) {
+        if (points > max_points || path.is_force_no_extrusion() || path.mm3_per_mm <= 0. ||
+            path.polyline.size() < 2 || (path.role() != erExternalPerimeter && path.role() != erPerimeter))
+            return;
+        const auto role = path.role() == erExternalPerimeter ? frExternalPerimeter : frPerimeter;
+        if (owner->region().extruder(role) != fill.params.extruder)
+            return;
+        if (owner != &local) {
+            BoundingBox box;
+            for (const Point3 &p : path.polyline.points)
+                box.merge(p.to_point());
+            if (!box.overlap(bounds))
+                return;
+        }
+        points += path.polyline.size();
+        if (points <= max_points)
+            visit(path);
+    });
+    return points <= max_points;
+}
+
+static ExPolygons solid_support_below(const Layer &layer, const SurfaceFill &fill, bool require_full_density = false)
+{
+    // Read classified fill and completed perimeters, never neighboring fills:
+    // layers generate infill concurrently. Require a continuous solid layer
+    // of the same region beneath the entire top; a nominal shell count alone
+    // does not protect thin roofs, slopes or sparse-supported single skins.
+    ExPolygons solid_below;
+    for (const LayerRegion *lower : layer.lower_layer->regions()) {
+        if (&lower->region() != &layer.regions()[fill.region_id]->region())
+            continue;
+        const PrintRegionConfig &config = lower->region().config();
+        const bool dense_bottom = !require_full_density ||
+            (config.bottom_surface_density.value == 100. && config.bottom_surface_filament_id.value == int(fill.params.extruder));
+        for (const Surface &surface : lower->fill_surfaces.surfaces)
+            if (surface.surface_type == stInternalSolid || (dense_bottom && surface.surface_type == stBottom))
+                solid_below.push_back(surface.expolygon);
+        Polygons wall_coverage;
+        if (require_full_density) {
+            if (!visit_deck_walls(*layer.lower_layer, fill, [&](const ExtrusionPath &path) {
+                    path.polygons_covered_by_width(wall_coverage, 0.f);
+                }))
+                wall_coverage.clear();
+        } else {
+            // Keep the existing cosmetic and automatic-warp masks unchanged.
+            const auto walls = lower->perimeters.flatten();
+            for (const ExtrusionEntity *wall : walls.entities)
+                if (wall->role() != erOverhangPerimeter)
+                    wall->polygons_covered_by_width(wall_coverage, 0.f);
+        }
+        append(solid_below, union_ex(wall_coverage));
+    }
+    return union_ex(solid_below);
+}
+
+// Only project actual skins through contiguous buried solids. Both overlap
+// tapering and raster planning must stop at a void, bridge or sparse course.
+static constexpr size_t deck_courses = 3;
+template <class Visit>
+static void visit_deck_projections(const Layer &layer, const SurfaceFill &fill, Visit &&visit)
+{
+    const LayerRegion &region = *layer.regions()[fill.region_id];
+    const PrintRegionConfig &config = region.region().config();
+    const Layer &first = *layer.object()->get_layer(0);
+    if (layer.id() < first.id() + size_t(config.bottom_shell_layers.value) ||
+        layer.bottom_z() - first.bottom_z() + EPSILON < config.bottom_shell_thickness.value)
+        return;
+
+    const Layer *upper = layer.upper_layer;
+    for (size_t depth = 1; upper && depth <= deck_courses; ++depth, upper = upper->upper_layer) {
+        if (fill.region_id >= upper->region_count()) break;
+        const LayerRegion &deck = *upper->regions()[fill.region_id];
+        if (&deck.region() != &region.region()) break;
+        if (deck.hull_line_decks.empty()) continue;
+        ExPolygons top;
+        for (const Surface &surface : deck.fill_surfaces.surfaces)
+            if (surface.is_top()) top.push_back(surface.expolygon);
+        top = intersection_ex(top, deck.hull_line_decks);
+        // Do not project a deck through air, a bridge or a sparse course.
+        for (const Layer *between = layer.upper_layer; between != upper && !top.empty(); between = between->upper_layer) {
+            ExPolygons solid;
+            for (const Surface &surface : between->regions()[fill.region_id]->fill_surfaces.surfaces)
+                if (surface.surface_type == stInternalSolid) solid.push_back(surface.expolygon);
+            top = intersection_ex(top, solid);
+        }
+        if (!top.empty())
+            visit(deck, top, depth);
+    }
+}
+
+// The perimeter generator has already supplied both the fill boundary and
+// its zero-overlap counterpart. Limit only the extra overlap on the hidden
+// courses below a broad deck, after skins and bridges have been classified.
+static void taper_deck_overlap(const Layer &layer, SurfaceFill &fill)
+{
+    if (fill.surface.surface_type != stInternalSolid || fill.params.extrusion_role != erSolidInfill ||
+        fill.params.bridge || fill.surface.bridge_angle >= 0. || fill.surface.thickness_layers != 1 ||
+        fill.params.pattern == ipConcentricInternal || fill.region_id_group.size() != 1 ||
+        fill.expolygons.empty() || fill.no_overlap_expolygons.empty() || layer.lower_layer == nullptr)
+        return;
+    const LayerRegion &region = *layer.regions()[fill.region_id];
+    const PrintRegionConfig &config = region.region().config();
+    if (!config.hull_line_taper_overlap.value || !hull_line_taper_available(config))
+        return;
+    std::vector<bool> handled;
+    visit_deck_projections(layer, fill, [&](const LayerRegion &deck, const ExPolygons &top, size_t depth) {
+        // Classic uses the mean wall/solid spacing and Arachne uses the
+        // wall spacing. Bound the trim by the smaller of both pitches.
+        const double wall = region.flow(config.wall_loops.value == 1 ? frExternalPerimeter : frPerimeter).spacing();
+        const double pitch = std::min<double>(wall, region.flow(frSolidInfill).spacing());
+        const double overlap = scale_(config.infill_wall_overlap.get_abs_value(pitch));
+        const double trim = overlap * double(deck_courses + 1 - depth) / (2. * deck_courses);
+        if (trim < SCALED_EPSILON) return;
+        const ExPolygons protected_core = offset_ex(fill.no_overlap_expolygons, float(overlap - trim));
+        // Adjacent terraces can project onto the same island. Apply only
+        // the strongest (nearest) taper; never compound their reductions.
+        if (handled.empty()) handled.resize(fill.expolygons.size());
+        for (size_t i = 0; i < fill.expolygons.size(); ++i) {
+            ExPolygon &island = fill.expolygons[i];
+            if (handled[i] || intersection_ex(island, top).empty() ||
+                !diff_ex(ExPolygons{island}, deck.hull_line_decks).empty() ||
+                intersection_ex(island, fill.no_overlap_expolygons).empty())
+                continue;
+            handled[i] = true;
+            // Preserve the no-overlap core plus the remaining positive bond.
+            // The second bound limits shortening even where the supplied
+            // overlap is larger than expected. Never split an island.
+            const ExPolygons inner = offset_ex(island, -float(trim));
+            ExPolygons tapered = intersection_ex(island, union_ex(protected_core, inner));
+            if (tapered.size() == 1 && tapered.front().holes.size() == island.holes.size() &&
+                tapered.front().area() < island.area())
+                island = std::move(tapered.front());
+        }
+    });
+}
+
 // Cosmetic-only relief: keep the load-bearing shell and all walls intact.
 // This is not thermal isolation: the sections remain bonded to the layer below.
 static void apply_cosmetic_top_relief(const Layer &layer, SurfaceFill &fill)
@@ -968,28 +1146,9 @@ static void apply_cosmetic_top_relief(const Layer &layer, SurfaceFill &fill)
     if (config.buried_top_relief.value || config.top_shell_layers.value < 2 || config.cosmetic_top_relief_gap.value <= 0. ||
         config.cosmetic_top_relief_spacing.value < 2.)
         return;
-
-    // Read classified fill and completed perimeters, never neighboring fills:
-    // layers generate infill concurrently. Require a continuous solid layer
-    // of the same region beneath the entire top; a nominal shell count alone
-    // does not protect thin roofs, slopes or sparse-supported single skins.
-    ExPolygons solid_below;
-    for (const LayerRegion *lower : layer.lower_layer->regions()) {
-        if (&lower->region() != &layer.regions()[fill.region_id]->region())
-            continue;
-        for (const Surface &surface : lower->fill_surfaces.surfaces)
-            if (surface.surface_type == stInternalSolid || surface.surface_type == stBottom)
-                solid_below.push_back(surface.expolygon);
-        const auto walls = lower->perimeters.flatten();
-        Polygons wall_coverage;
-        for (const ExtrusionEntity *wall : walls.entities)
-            if (wall->role() != erOverhangPerimeter)
-                wall->polygons_covered_by_width(wall_coverage, 0.f);
-        append(solid_below, union_ex(wall_coverage));
-    }
+    const ExPolygons solid_below = solid_support_below(layer, fill);
     if (solid_below.empty())
         return;
-    solid_below = union_ex(solid_below);
 
     const coord_t spacing = scale_(config.cosmetic_top_relief_spacing.value);
     // Rectilinear endpoints almost reach the boundary, whereas concentric
@@ -1116,6 +1275,7 @@ static void apply_buried_top_relief(const Layer &layer, SurfaceFill &fill)
     if (grooves.empty())
         return;
     const ExPolygons slots = intersection_ex(grooves, eligible);
+    fill.has_buried_relief = !slots.empty();
     fill.expolygons = diff_ex(fill.expolygons, slots);
     fill.no_overlap_expolygons = diff_ex(fill.no_overlap_expolygons, slots);
 }
@@ -1227,7 +1387,9 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 	        	has_internal_voids = true;
 	        else {
 		        const PrintRegionConfig &region_config = layerm.region().config();
-                params.cosmetic_top_region =
+                params.strength_region = region_config.localized_shrinkage_strategy.value ==
+                    LocalizedShrinkageStrategy::StrengthPreserving ? region_id : size_t(-1);
+                params.cosmetic_top_region = params.strength_region == size_t(-1) &&
                     ((surface.is_top() && region_config.cosmetic_top_relief.value && !region_config.buried_top_relief.value) ||
                      (surface.surface_type == stInternalSolid && region_config.buried_top_relief.value)) ? region_id : size_t(-1);
 		        FlowRole extrusion_role = surface.is_top() ? frTopSolidInfill : (surface.is_solid() ? frSolidInfill : frInfill);
@@ -2027,6 +2189,7 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 	}
 
     for (SurfaceFill &fill : surface_fills) {
+        taper_deck_overlap(layer, fill);
         apply_cosmetic_top_relief(layer, fill);
         apply_buried_top_relief(layer, fill);
     }
@@ -2081,6 +2244,258 @@ void export_group_fills_to_svg(const char *path, const std::vector<SurfaceFill> 
 }
 #endif
 
+namespace {
+
+// A shared island can span several regions. Never use its first region's
+// settings as a proxy for all the others.
+bool ordinary_solid_raster(const Layer &layer, const SurfaceFill &fill)
+{
+    const PrintObject &object = *layer.object();
+    const PrintConfig &cfg = object.print()->config();
+    const auto &p = fill.params;
+    if (p.extrusion_role != erSolidInfill || !fill.surface.is_solid_infill() || fill.surface.thickness_layers != 1 ||
+        p.bridge || fill.surface.bridge_angle >= 0. || p.fixed_angle || (p.pattern != ipMonotonic && p.pattern != ipRectilinear) ||
+        layer.lower_layer == nullptr || fill.region_id_group.size() != 1 || cfg.belt_printer.value ||
+        cfg.enable_mixed_color_sublayer.value || object.cut_segment() != nullptr)
+        return false;
+
+    const PrintRegionConfig &region = layer.regions()[fill.region_id]->region().config();
+    return region.solid_infill_direction.value == 45. && !(region.zaa_enabled && region.zaa_dont_alternate_fill_direction) &&
+           !fill.has_buried_relief;
+}
+
+// Minimum uninterrupted run worth balancing, in mm. For characterized
+// amorphous grades require at least a quarter bead of free shortening.
+// For unknown, filled or semicrystalline grades compare long paths by
+// geometry alone: do not borrow a different resin's shrinkage or Tg.
+double raster_run_threshold(const Layer &layer, const SurfaceFill &fill)
+{
+    const PrintObject &object = *layer.object();
+    const PrintConfig &cfg = object.print()->config();
+    const auto &p = fill.params;
+    if (!cfg.warp_balance_solid_infill.value || !cfg.automatic_warp_mitigation.value ||
+        !ordinary_solid_raster(layer, fill) || nonplanar_perimeters_enabled(layer.regions()[fill.region_id]->region().config()) ||
+        p.extruder == 0)
+        return 0.;
+    const ModelObject *model = object.model_object();
+    if (model == nullptr || model->config.has("solid_infill_direction") || !model->layer_config_ranges.empty() ||
+        std::any_of(model->volumes.begin(), model->volumes.end(), [](const ModelVolume *volume) {
+            return volume->is_region_modifier() || volume->config.has("solid_infill_direction");
+        }))
+        return 0.;
+    const double width = p.flow.width();
+    const auto resin = p.extruder <= cfg.filament_type.values.size() ?
+        warp_material(cfg.filament_type.get_at(p.extruder - 1)) : std::nullopt;
+    if (!resin || resin->resin_screening || resin->melting_max > 0. || cfg.chamber_temperature.values.empty())
+        return 48. * width;
+    const double air = std::max(cfg.warp_ambient_temperature.value, double(cfg.chamber_temperature.get_at(p.extruder - 1)));
+    const double strain = resin->cte_min * (resin->tg_min - air);
+    return strain > 0. ? .25 * width / strain : 0.;
+}
+
+struct DeckRaster {
+    ExPolygons projection;
+    AABBTreeLines::LinesDistancer<Linef> walls;
+    double reach = 0.;
+
+    // The first wall above the deck is already available, unlike infill
+    // generated in parallel. Measure the normal component at each road end.
+    double normal_fraction(const Point &end, const Vec2d &axis) const
+    {
+        const auto [distance, index, nearest] = walls.distance_from_lines_extra<false>(unscale(end));
+        if (distance > reach || index == size_t(-1))
+            return 0.;
+        const Vec2d tangent = walls.get_line(index).unit_vector();
+        return std::abs(tangent.x() * axis.y() - tangent.y() * axis.x());
+    }
+};
+
+DeckRaster deck_raster(const Layer &layer, const SurfaceFill &fill, const PrintRegionConfig &config)
+{
+    DeckRaster deck;
+    if (config.localized_shrinkage_strategy.value != LocalizedShrinkageStrategy::StrengthPreserving ||
+        !(config.strength_solid_direction.value || config.strength_solid_zones.value) ||
+        !ordinary_solid_raster(layer, fill) || config.top_surface_density.value <= 0. ||
+        fill.params.global_fill || fill.params.fill_order != SurfaceFillOrder::Default ||
+        config.nonplanar_layers.value || config.nonplanar_infill.value ||
+        layer.regions()[fill.region_id]->is_spiral_vase_active())
+        return deck;
+
+    const PrintObjectConfig &object = layer.object()->config();
+    if (object.elefant_foot_layers_density.value < 100. && layer.lower_layer->id() > 0 &&
+        layer.lower_layer->id() <= size_t(object.elefant_foot_compensation_layers.value))
+        return deck;
+
+    const ModelObject *model = layer.object()->model_object();
+    if (!model || model->config.has("solid_infill_direction") ||
+        std::any_of(model->volumes.begin(), model->volumes.end(), [](const ModelVolume *volume) {
+            return volume->config.has("solid_infill_direction");
+        }) || std::any_of(model->layer_config_ranges.begin(), model->layer_config_ranges.end(), [](const auto &range) {
+            return range.second.has("solid_infill_direction");
+        }))
+        return deck;
+
+    Linesf walls;
+    bool verified = config.strength_solid_direction.value;
+    deck.reach = (config.wall_loops.value + config.hull_line_extra_perimeters.value + 1) * fill.params.flow.width();
+    visit_deck_projections(layer, fill, [&](const LayerRegion &skin, const ExPolygons &top, size_t) {
+        expolygons_append(deck.projection, top);
+        if (!verified)
+            return;
+        const Layer *above = skin.layer()->upper_layer;
+        const BoundingBox bounds = get_extents(skin.hull_line_decks).inflated(scale_(deck.reach));
+        verified = above && fill.region_id < above->region_count() && visit_deck_walls(*above, fill, [&](const ExtrusionPath &path) {
+            const auto &points = path.polyline.points;
+            for (size_t i = 1; i < points.size(); ++i) {
+                const Point a = points[i - 1].to_point(), b = points[i].to_point();
+                if (a != b && bounds.overlap(BoundingBox(a.cwiseMin(b), a.cwiseMax(b))))
+                    walls.emplace_back(unscale(a), unscale(b));
+            }
+        });
+    });
+    if (!deck.projection.empty()) {
+        deck.projection = union_ex(deck.projection);
+        if (verified && !walls.empty())
+            deck.walls = AABBTreeLines::LinesDistancer<Linef>(walls);
+    }
+    return deck;
+}
+
+// Rank free shortening, not stress or adhesive strength. For a raster of
+// length L, free axial shortening is strain * L. Weighting its square by
+// deposited length gives sum(L^3)/sum(L), with common strain^2 cancelled.
+// Also guard peak turns: many short returns concentrate heat at the edge.
+struct RasterPair {
+    std::array<ExtrusionEntityCollection, 2> paths;
+    double longest = 0., length = 0., length_cubed = 0., normal_peak = 0.;
+    size_t total_passes = 0, most_passes = 0, most_starts = 0;
+
+    bool generate(const Fill &fill, const Surface &surface, const FillParams &params, float angle,
+                  const DeckRaster *deck = nullptr)
+    {
+        for (size_t i = 0; i < paths.size(); ++i) {
+            std::unique_ptr<Fill> trial(fill.clone());
+            trial->angle = angle;
+            trial->layer_id ^= i; // Same island, both parities. Never read another worker's fill.
+            trial->fill_surface_extrusion(&surface, params, paths[i].entities);
+            const double direction = angle + (trial->layer_id & 1) * (PI / 2.);
+            const double c = std::cos(direction), s = std::sin(direction);
+            size_t passes = 0, starts = 0;
+            for_each_extrusion_path(paths[i], [&](const ExtrusionPath &path) {
+                if (path.role() != erSolidInfill) return;
+                ++starts;
+                const auto &points = path.polyline.points;
+                size_t first = 0;
+                double run = 0.;
+                const auto end_run = [&](size_t last) {
+                    const double mm = std::abs(run);
+                    if (mm >= path.width) {
+                        ++passes;
+                        longest = std::max(longest, mm);
+                        length += mm;
+                        length_cubed += mm * mm * mm;
+                        if (deck && mm > normal_peak) {
+                            const Vec2d axis(c, s);
+                            const double normal = std::max(deck->normal_fraction(points[first].to_point(), axis),
+                                                           deck->normal_fraction(points[last].to_point(), axis));
+                            normal_peak = std::max(normal_peak, mm * normal);
+                        }
+                    }
+                    run = 0.;
+                };
+                for (size_t j = 1; j < points.size(); ++j) {
+                    const double dx = unscale<double>(points[j].x() - points[j - 1].x());
+                    const double dy = unscale<double>(points[j].y() - points[j - 1].y());
+                    const double forward = dx * c + dy * s;
+                    // Coalesce split straight passes, not the U-turns connecting them.
+                    if (std::abs(dx * s - dy * c) > .001) {
+                        end_run(j - 1);
+                    } else {
+                        if (run * forward < 0.) end_run(j - 1);
+                        if (run == 0.) first = j - 1;
+                        run += forward;
+                    }
+                }
+                end_run(points.size() - 1);
+            });
+            if (passes < 3) return false;
+            total_passes += passes;
+            most_passes = std::max(most_passes, passes);
+            most_starts = std::max(most_starts, starts);
+        }
+        return true;
+    }
+
+    // Reject internal openings even when the total deposited volume matches.
+    bool preserves_coverage(const RasterPair &original, const ExPolygon &island, double width) const
+    {
+        const ExPolygons interior = offset_ex(island, -float(scale_(width)));
+        for (size_t i = 0; i < paths.size(); ++i) {
+            const double volume = original.paths[i].total_volume();
+            if (interior.empty() || std::abs(paths[i].total_volume() - volume) > .01 * volume ||
+                !diff(interior, paths[i].polygons_covered_by_width(float(SCALED_EPSILON))).empty())
+                return false;
+        }
+        return true;
+    }
+};
+
+void fill_balanced_raster(const Fill &fill, const Surface &surface, const FillParams &params,
+                          double threshold, ExtrusionEntityCollection &out)
+{
+    RasterPair original, alternate;
+    const double width = params.flow.width();
+    // Respect alignment to the model: angle already includes its Z rotation.
+    const float alternate_angle = fill.angle - float(PI / 4.);
+    // A lone long road along a narrow rim isn't enough: the mean run
+    // must reach 40% of the threshold too. Leave fragile, heavily
+    // interrupted fill alone and don't add starts or turns to the worst layer.
+    const bool use_alternate =
+        original.generate(fill, surface, params, fill.angle) && original.longest >= threshold &&
+        original.length >= .4 * threshold * original.total_passes &&
+        alternate.generate(fill, surface, params, alternate_angle) && alternate.most_passes <= original.most_passes &&
+        alternate.most_starts <= original.most_starts &&
+        original.longest - alternate.longest >= .2 * threshold &&
+        alternate.length_cubed / alternate.length <= .9 * original.length_cubed / original.length &&
+        alternate.preserves_coverage(original, surface.expolygon, width);
+    out.append(std::move((use_alternate ? alternate : original).paths[0].entities));
+}
+
+// Rank pairs, not individual courses: two adjacent layers on the same
+// footprint must select the same family and keep their normal 90° crossing.
+// Every candidate uses the original density, overlap and spacing adjustment.
+void fill_deck_raster(const Fill &fill, const Surface &surface, const FillParams &params,
+                      const DeckRaster &deck, ExtrusionEntityCollection &out)
+{
+    RasterPair original;
+    const double width = params.flow.width();
+    if (original.generate(fill, surface, params, fill.angle, &deck) && original.normal_peak > EPSILON &&
+        original.longest >= 24. * width && original.length >= 8. * width * original.total_passes) {
+        // Peak road length, peak pull normal to a continuing wall and RMS
+        // shortening all have the same units after cancelling common strain.
+        const auto score = [](const RasterPair &pair) {
+            return pair.longest + pair.normal_peak + std::sqrt(pair.length_cubed / pair.length);
+        };
+        double best = .95 * score(original);
+        for (double delta : {-PI / 4., -PI / 8., PI / 8.}) {
+            RasterPair candidate;
+            if (!candidate.generate(fill, surface, params, float(fill.angle + delta), &deck) ||
+                candidate.longest > original.longest + .25 * width ||
+                candidate.normal_peak > original.normal_peak + .25 * width ||
+                candidate.most_passes > original.most_passes * 1.1 ||
+                candidate.most_starts > original.most_starts + 2 || score(candidate) + EPSILON >= best ||
+                !candidate.preserves_coverage(original, surface.expolygon, width))
+                continue;
+            best = score(candidate);
+            out.entities.swap(candidate.paths[0].entities);
+        }
+    }
+    if (out.empty())
+        out = std::move(original.paths[0]);
+}
+
+} // namespace
+
 // friend to Layer
 void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLightning::Generator* lightning_generator, const FillProgressCallback* progress)
 {
@@ -2097,6 +2512,7 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
         (*progress)(FillProgressStage::GroupSurfaces, 0, 1);
     std::vector<SurfaceFill>     surface_fills = group_fills(*this, lock_param);
     Polylines                    prior_arc_paths;
+    std::vector<BoundingBox>     prior_arc_bounds;
 	const Slic3r::BoundingBox bbox 			= this->object()->bounding_box();
 	const auto                resolution 	= this->object()->print()->config().resolution.value;
 
@@ -2158,6 +2574,8 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
 
         // apply half spacing using this flow's own spacing and generate infill
         FillParams params;
+        // Keep the filler's individual ring and path checks intact. One
+        // island can require thousands of trials before another begins.
         params.progress          = progress;
         params.density 		     = float(0.01 * surface_fill.params.density);
         params.multiline         = surface_fill.params.multiline;
@@ -2191,7 +2609,7 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
         params.arc_obstacle_paths   = &surface_fill.arc_obstacle_paths;
         params.arc_support_paths    = &surface_fill.arc_support_paths;
         params.arc_support_widths   = &surface_fill.arc_support_widths;
-        params.arc_prior_paths      = &prior_arc_paths;
+        params.arc_prior_paths      = nullptr;
         params.arc_obstacle_regions = &surface_fill.arc_obstacle_regions;
         params.pattern              = surface_fill.params.pattern;
         params.fill_order           = surface_fill.params.fill_order;
@@ -2226,6 +2644,9 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
         }
 		if (surface_fill.params.pattern == ipGrid || is_wave_pattern(surface_fill.params.pattern))
 			params.can_reverse = false;
+        const double run_threshold = raster_run_threshold(*this, surface_fill);
+        const DeckRaster deck = deck_raster(*this, surface_fill, region_config);
+        std::optional<ExPolygons> solid_below, deck_below, landings;
 		for (ExPolygon& expoly : surface_fill.expolygons) {
 
             // Orca: Reuse the body box and octree used for bridge anchoring, resetting them for each surface.
@@ -2275,10 +2696,75 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
                 if (f->layer_id > 0 && f->layer_id <= elefant_layers)
                     params.density = 1.0f - (1.0f - elefant_density) * (elefant_layers - (f->layer_id - 1)) / elefant_layers; // Reverse calculation - The higher layer number means the higher density. Counting starts from the second layer.
             }
-            // make fill
-			f->fill_surface_extrusion(&surface_fill.surface,
-				params,
-				m_regions[surface_fill.region_id]->fills.entities);
+            // Earlier islands only matter when they lie close enough to
+            // anchor or collide with this island. Keep their order, but avoid
+            // rebuilding the arc spatial index from every path on the layer.
+            Polylines nearby_arcs;
+            size_t existing_nearby = 0;
+            const bool arc = is_arc_fill(params.extrusion_role);
+            if (arc) {
+                BoundingBox neighborhood = get_extents(surface_fill.surface.expolygon);
+                // Covers the anchoring extension and neighboring bead contact.
+                neighborhood.offset(scale_(8. * params.flow.width()));
+                for (size_t i = 0; i < prior_arc_paths.size(); ++i)
+                    if (neighborhood.overlap(prior_arc_bounds[i]))
+                        nearby_arcs.push_back(prior_arc_paths[i]);
+                existing_nearby = nearby_arcs.size();
+                params.arc_prior_paths = &nearby_arcs;
+            }
+            // Avoid adapting small islands or long thin ribs that merely
+            // intersect a projection from a neighboring terrace.
+            const ExPolygon &island = surface_fill.surface.expolygon;
+            bool balance = false, on_deck = false;
+            const ExPolygons *restart_mask = nullptr;
+            if (params.density == 1.f && (run_threshold > 0. || !deck.projection.empty())) {
+                const double diagonal = unscale<double>(no_overlap_bbox.size().cast<double>().norm());
+                if (diagonal < 2048 * f->spacing && count_points(island) <= 8192) {
+                    balance = run_threshold > 0. && diagonal >= run_threshold;
+                    on_deck = !deck.projection.empty() && island.area() >= sqr(scale_(8.)) &&
+                              area(intersection_ex(island, deck.projection)) >= .25 * island.area() &&
+                              !offset_ex(island, -4.f * params.flow.scaled_width()).empty();
+                    if (balance || on_deck) {
+                        auto &support = on_deck ? deck_below : solid_below;
+                        if (!support)
+                            support = solid_support_below(*this, surface_fill, on_deck);
+                        const ExPolygons missing = diff_ex(island, *support);
+                        if (!missing.empty()) {
+                            // Rotating needs continuous support. Staggering leaves
+                            // each road intact, so a small unseated edge only
+                            // excludes nearby restart points, not the entire deck.
+                            balance = false;
+                            on_deck = on_deck && region_config.strength_solid_zones.value &&
+                                      area(missing) <= .1 * island.area();
+                            if (on_deck) {
+                                if (!landings)
+                                    landings = offset_ex(*support, -.25f * params.flow.scaled_width());
+                                restart_mask = &*landings;
+                            }
+                        }
+                    }
+                }
+            }
+            ExtrusionEntityCollection local;
+            auto &output = on_deck ? local : layerm->fills;
+            if (on_deck && !restart_mask && !deck.walls.get_lines().empty())
+                fill_deck_raster(*f, surface_fill.surface, params, deck, output);
+            else if (balance)
+                fill_balanced_raster(*f, surface_fill.surface, params, run_threshold, output);
+            else
+                f->fill_surface_extrusion(&surface_fill.surface, params, output.entities);
+            if (on_deck) {
+                if (region_config.strength_solid_zones.value)
+                    stagger_solid_deck_zones(local, params.pattern == ipMonotonic, restart_mask);
+                layerm->fills.append(std::move(local.entities));
+            }
+            if (arc) {
+                for (size_t i = existing_nearby; i < nearby_arcs.size(); ++i) {
+                    prior_arc_bounds.push_back(get_extents(nearby_arcs[i]));
+                    prior_arc_paths.push_back(std::move(nearby_arcs[i]));
+                }
+                params.arc_prior_paths = nullptr;
+            }
 		}
     }
 
@@ -2539,7 +3025,8 @@ void Layer::make_ironing()
 			IroningParams ironing_params;
 			const PrintRegionConfig &config = layerm->region().config();
             // Ironing would bridge the intentionally open cosmetic grooves.
-            if (config.cosmetic_top_relief.value && !config.buried_top_relief.value)
+            if (config.localized_shrinkage_strategy.value != LocalizedShrinkageStrategy::StrengthPreserving &&
+                config.cosmetic_top_relief.value && !config.buried_top_relief.value)
                 continue;
 			ironing_params.extruder = Layer::choose_ironing_extruder(
 				config,

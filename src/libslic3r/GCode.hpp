@@ -9,6 +9,7 @@
 #include "libslic3r.h"
 #include "GCodeWriter.hpp"
 #include "GCode/BeltKinematics.hpp"
+#include "GCode/BridgeSupport.hpp"
 #include "Layer.hpp"
 #include "Point.hpp"
 #include "PlaceholderParser.hpp"
@@ -22,6 +23,7 @@
 #include "GCode/ToolOrdering.hpp"
 #include "GCode/WipeTower.hpp"
 #include "GCode/SeamPlacer.hpp"
+#include "GCode/WallTiming.hpp"
 #include "GCode/GCodeProcessor.hpp"
 #include "GCode/ThumbnailData.hpp"
 #include "GCode/ToolMapping.hpp"
@@ -30,6 +32,7 @@
 #include "libslic3r/ObjectID.hpp"
 #include "GCode/ExtrusionProcessor.hpp"
 #include "SequentialGantryGeometry.hpp"
+#include "NonplanarSelfClearance.hpp"
 
 #include "GCode/PressureEqualizer.hpp"
 #include "GCode/SmallAreaInfillFlowCompensator.hpp"
@@ -290,13 +293,18 @@ public:
     // never motion, opaque macros or XYZ state changes.
     static bool nonplanar_script_is_motionless(const std::string &script);
     struct NonplanarScriptMove { Vec3d position; bool depositing; };
+    struct NonplanarScriptInfo {
+        bool commands_z = false;
+        bool uses_inherited_feedrate = false;
+    };
     // Nullopt means that explicit motion cannot be reconstructed safely.
     // Opaque tool selection is rejected even when it returns to the same pose.
     // Optional diagnostic contains only the rejected command token, never its
     // parameters. Empty on success or when initial/final modal state is invalid.
     static std::optional<std::vector<NonplanarScriptMove>> nonplanar_script_moves(
         const std::string &script, const Vec3d &start, double initial_e, bool relative_e,
-        std::string *rejected_command = nullptr);
+        std::string *rejected_command = nullptr, NonplanarScriptInfo *info = nullptr,
+        bool klipper_builtin_activation = false);
     // throws std::runtime_exception on error,
     // throws CanceledException through print->throw_if_canceled().
     void            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
@@ -656,10 +664,11 @@ protected:
     // Following structures sort extrusions by the extruder ID, by an order of objects and object islands.
     struct ObjectByExtruder
     {
-        ObjectByExtruder() : support(nullptr), support_extrusion_role(erNone) {}
-        const ExtrusionEntityCollection  *support;
-        // erSupportMaterial / erSupportMaterialInterface / erSupportTransition or erMixed.
-        ExtrusionRole                     support_extrusion_role;
+        const ExtrusionEntityCollection  *support = nullptr;
+        // Ordinary support and a separately bound fin may share a tool.
+        ExtrusionRole                     support_extrusion_role = erNone;
+        bool                              separate_fins = false;
+        bool                              print_fins = false;
 
         struct Island
         {
@@ -715,13 +724,23 @@ protected:
 		// For sequential print, the instance of the object to be printing has to be defined.
 		const size_t                     				 single_object_instance_idx);
 
-    std::string     extrude_perimeters(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool is_first_layer, bool is_infill_first, bool unsupported_loops_only = false, const ExPolygons *arc_anchor_mask = nullptr);
+    struct NativeBrickOrder {
+        std::map<const ExtrusionEntity *, std::vector<const ExtrusionEntity *>> fills_before;
+        std::vector<const ExtrusionEntity *> walls;
+    };
+    NativeBrickOrder plan_native_brick_order(const ObjectByExtruder::Island::Region &region, bool include_fills);
+    double          wall_timing_speed(const ExtrusionPath &path) const;
+    double          sparse_path_speed(const ExtrusionPath &path, double flow) const;
+    std::string     extrude_timed_fill(const Print &print, std::vector<ObjectByExtruder::Island::Region> &regions,
+                                      size_t instance_id);
+    std::string     extrude_perimeters(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool is_first_layer, bool is_infill_first, bool unsupported_loops_only = false, const ExPolygons *arc_anchor_mask = nullptr, std::set<const ExtrusionEntity *> *early_fills = nullptr);
     std::string     extrude_infill(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool ironing,
                                    ExtrusionRole role_filter = erMixed, bool exclude_bridge_or_arc_fill = false,
                                    bool enabled_bridge_order_regions_only = false, bool waves = false);
     std::string     extrude_nonplanar_surface(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region,
                                               bool before_current_layer,
                                               std::optional<size_t> feature_course = std::nullopt);
+    std::string     nonplanar_preview_layer_tag();
     size_t          maximum_nonplanar_feature_course(const std::vector<ObjectByExtruder::Island::Region>& by_region,
                                                      bool before_current_layer) const;
     bool            is_nonplanar_leveling_course(const std::vector<ObjectByExtruder::Island::Region>& by_region,
@@ -731,7 +750,8 @@ protected:
                                                       std::optional<bool> before_current_layer = std::nullopt,
                                                       std::optional<bool> feature_transition = std::nullopt,
                                                       std::optional<size_t> feature_course = std::nullopt);
-    std::string     extrude_support(const ExtrusionEntityCollection& support_fills, const ExtrusionRole support_extrusion_role);
+    std::string     extrude_support(const ObjectByExtruder &plan, bool print_ordinary, bool print_fins);
+    std::string     extrude_support(const ExtrusionEntityCollection &support_fills, ExtrusionRole support_extrusion_role, bool filter_fins = false);
 
     // Farthest-point timelapse: find the extrusion point farthest from camera (0,0)
     void compute_farthest_point(const std::vector<LayerToPrint> &layers, int most_used_extruder,
@@ -769,11 +789,11 @@ protected:
     // walls. The external seam may consume one as its pressure-prime path;
     // regenerating the tail from an unplaced source loop can select a
     // different seam and over-extrude an already printed inner-wall segment.
-    std::vector<ExtrusionPaths>         m_inner_seam_prime_gaps;
+    std::map<const ExtrusionLoop *, ExtrusionPaths> m_inner_seam_prime_gaps;
     // Prime paths emitted before their inner wall (outer-first ordering). The
     // later inner wall adopts and clips this exact path as its seam gap. Only
     // one pending prime may target a given loop.
-    std::vector<ExtrusionPaths>         m_pending_inner_seam_primes;
+    std::map<const ExtrusionLoop *, ExtrusionPaths> m_pending_inner_seam_primes;
     // Adjacent inner loops already emitted in the current perimeter
     // collection. Once their saved gap has been consumed, another external
     // contour must not reconstruct a second prime from the same loop.
@@ -828,6 +848,7 @@ protected:
         std::vector<InstanceVisit>           visits;
     };
     std::map<unsigned int, IslandOrderCacheEntry> m_ordering_cache;
+    std::optional<WallTiming> m_wall_timing;
 
     ExtrusionQualityEstimator m_extrusion_quality_estimator;
 
@@ -927,11 +948,13 @@ protected:
     // ORCA: Add support for role based fan speed control
     std::array<bool, ExtrusionRole::erCount> m_is_role_based_fan_on;
     std::array<int, ExtrusionRole::erCount>  m_role_based_fan_marker_layer;
+    bool m_supported_bridge_fan = false;
     // Markers for the Pressure Equalizer to recognize the extrusion type.
     // The Pressure Equalizer removes the markers from the final G-code.
     bool                                m_enable_extrusion_role_markers;
     // Keeps track of the last extrusion role passed to the processor
     ExtrusionRole                       m_last_processor_extrusion_role;
+    bool                                m_last_processor_scarf_seam = false;
     // Orca: the last extruded wall is an outer wall with retract_after_outer_wall on,
     // so the next travel ignores the retraction threshold
     bool                                m_retract_after_last_path { false };
@@ -945,6 +968,7 @@ protected:
     // Current layer processed. In sequential printing mode, only a single copy will be printed.
     // In non-sequential mode, all its copies will be printed.
     const Layer*                        m_layer;
+    BridgeSupport                       m_bridge_support;
     bool m_deposition_provenance_enabled = false;
     std::shared_ptr<DepositionProvenance> m_deposition_provenance;
     std::shared_ptr<DepositionSections> m_deposition_sections;
@@ -985,7 +1009,10 @@ protected:
     // top support interface made from a different material type.
     std::map<std::pair<const PrintObject*, unsigned int>, int>
                                         m_dissimilar_support_interface_start;
-    // Actual selected slots, including automatic support-tool assignments.
+    // The two support groups can have distinct materials and top contacts at the same Z.
+    bool m_printing_bound_fin = false;
+    bool m_support_top_contact = false;
+    // Actual ordinary support slots, including automatic support-tool assignments.
     std::map<std::pair<const SupportLayer*, ExtrusionRole>, unsigned int> m_support_contact_filaments;
     std::map<std::pair<const SupportLayer*, unsigned int>, Polygons> m_dissimilar_support_footprints;
     const Layer* m_dissimilar_model_contact_layer = nullptr;
@@ -1017,14 +1044,19 @@ protected:
         Vec2d emitted_xy{Vec2d::Zero()};
         double emitted_z{0.};
         double emitted_e{0.};
+        unsigned tool{0};
     };
 
     // Capture and restore the actual command-space position around a physical
     // nozzle change. Model-space m_last_pos is tied to the active nozzle offset,
     // while the machine position itself does not change when Tx is emitted.
     std::optional<ToolchangePositionState> capture_toolchange_position();
+    Vec3d clearance_position(const Vec3d &point) const;
+    std::vector<Vec3d> machine_points(const ExtrusionPath &path, bool planar, std::vector<double> *heights = nullptr) const;
+    ToolheadCollision toolpath_collision(const ExtrusionPath &path, bool planar, bool force_strict = false, bool fail_on_hit = false);
+    void validate_pending_nonplanar_departure(const Vec3d &current_position);
     void synchronize_toolchange_position(const ToolchangePositionState &before,
-                                         const std::string             &emitted_gcode,
+                                         std::string                   &emitted_gcode,
                                          bool                           tower_deposition = false);
 
     std::unique_ptr<CoolingBuffer>      m_cooling_buffer;
@@ -1070,6 +1102,8 @@ protected:
     // contouring keeps the preceding layer; non-planar jobs retain history
     // because an earlier course can rise above subsequent nominal layers.
     SequentialGantryGeometry               m_toolhead_clearance_geometry;
+    std::optional<NonplanarSelfClearance>   m_toolhead_self_clearance;
+    NonplanarObstacleHistory               m_toolhead_history;
     ToolheadClearanceFallback              m_toolhead_clearance_fallback;
     std::vector<PrintedToolpathObstacle>    m_toolhead_clearance_previous_obstacles;
     std::vector<PrintedToolpathObstacle>    m_toolhead_clearance_obstacles;
@@ -1083,8 +1117,15 @@ protected:
     uint32_t                                m_toolhead_clearance_candidate_generation{0};
     bool                                    m_toolhead_clearance_enabled{false};
     bool                                    m_nonplanar_transition_planning{false};
+    bool                                    m_nonplanar_shell_on_current_layer{false};
     bool                                    m_toolhead_clearance_record_this_layer{false};
     bool                                    m_nonplanar_clearance_active_this_layer{false};
+    // A positive value is the minimum height of a fully checked ordinary
+    // layer after an isolated roof. Zero keeps clearance latched to the end.
+    double                                  m_nonplanar_handoff_z{0.};
+    std::set<unsigned>                       m_nonplanar_service_tools;
+    bool                                    m_group_nonplanar_preview_layers{false};
+    bool                                    m_nonplanar_preview_group_started{false};
     std::optional<std::pair<Vec3d, double>>   m_nonplanar_validated_endpoint;
     struct PendingNonplanarDeparture {
         std::array<Vec3d, 2> segment;
@@ -1171,6 +1212,7 @@ protected:
     std::string _extrude(const ExtrusionPath &path, const std::string &path_description = "", double speed = -1,
                          bool validate_nonplanar_clearance = true);
     void        record_toolhead_clearance_obstacle(PrintedToolpathObstacle obstacle);
+    static void index_toolhead_clearance_obstacle(const PrintedToolpathObstacle &obstacle, size_t index, ToolheadClearanceGrid &grid);
     std::vector<const PrintedToolpathObstacle *> toolhead_clearance_candidates(
         const std::vector<Vec3d> &points,
         const std::vector<PrintedToolpathObstacle> &obstacles,

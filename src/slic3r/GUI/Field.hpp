@@ -362,6 +362,29 @@ public:
     wxTextCtrl *    text_ctrl();
 };
 
+class AutoFloatInput;
+
+// One serialized float and one undo/search/override row, with zero represented by Auto.
+class AutoFloatCtrl : public Field {
+public:
+    using Field::Field;
+    void BUILD() override;
+    void set_value(const boost::any& value, bool change_event = false) override;
+    boost::any& get_value() override { return m_value; }
+    void propagate_value() override;
+    void enable() override;
+    void disable() override;
+    void msw_rescale() override;
+    void sys_color_changed() override;
+    wxWindow* getWindow() override;
+    void set_auto_available(double candidate_angle, const wxString& reason);
+private:
+    AutoFloatInput* m_input { nullptr };
+    bool m_enabled { true };
+    bool m_auto_available { true };
+    void update_enabled();
+};
+
 class CheckBox : public Field {
 	using Field::Field;
     bool            m_is_na_val {false};

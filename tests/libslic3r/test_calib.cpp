@@ -35,7 +35,10 @@ TEST_CASE("Seam calibration creates closed repeatable coupons and isolated setti
     params.kind = kind;
     params.count = 2;
     if (kind == SeamCalibrationKind::Flow) { params.start = 0.8; params.step = 0.1; }
-    const auto preset = DynamicPrintConfig::full_print_config();
+    auto preset = DynamicPrintConfig::full_print_config();
+    preset.set_deserialize_strict({{"nonplanar_layers", true}, {"nonplanar_top_surface", true},
+        {"zaa_enabled", true}, {"top_surface_z_mode", "nonplanar_top_surface"}});
+    const auto original_preset = preset;
     Model model;
     make_seam_calibration(model, preset, params);
     const bool inner = kind == SeamCalibrationKind::InnerEntry;
@@ -58,6 +61,10 @@ TEST_CASE("Seam calibration creates closed repeatable coupons and isolated setti
             CHECK(edge.second == 0);
         }
         CHECK_FALSE(object.config.get().opt_bool("arc_overhang_enabled"));
+        CHECK_FALSE(object.config.get().opt_bool("nonplanar_layers"));
+        CHECK_FALSE(object.config.get().opt_bool("nonplanar_top_surface"));
+        CHECK_FALSE(object.config.get().opt_bool("zaa_enabled"));
+        CHECK(object.config.get().opt_serialize("top_surface_z_mode") == "disabled");
         CHECK(object.config.get().opt_bool("seam_start_on_inner_wall") == (inner && i >= 4));
         CHECK(object.layer_config_ranges.size() == (inner ? 0 : 3));
         if (!inner) {
@@ -66,7 +73,7 @@ TEST_CASE("Seam calibration creates closed repeatable coupons and isolated setti
                 CHECK(range->second.size() == 2); // swept value plus required layer height
         }
     }
-    CHECK(preset == DynamicPrintConfig::full_print_config());
+    CHECK(preset == original_preset);
 }
 
 TEST_CASE("Seam calibration rejects unsafe or unbounded sweep values", "[Calib][SeamCalibration]")

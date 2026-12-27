@@ -2,6 +2,7 @@
 #define slic3r_GUI_PlateSettingsDialog_hpp_
 
 #include "Plater.hpp"
+#include "BedSurfaceDialog.hpp"
 #include "PartPlate.hpp"
 #include "Widgets/Button.hpp"
 #include "Widgets/RadioBox.hpp"
@@ -114,12 +115,11 @@ public:
     );
 
     ~PlateSettingsDialog();
-    void sync_bed_type(BedType type);
+    void sync_bed_type(PartPlate &plate);
     void sync_print_seq(int print_seq = 0);
     void sync_first_layer_print_seq(int selection, const std::vector<int>& seq = std::vector<int>());
     void sync_other_layers_print_seq(int selection, const std::vector<LayerPrintSequence>& seq);
     void sync_spiral_mode(bool spiral_mode, bool as_global);
-    wxString to_bed_type_name(BedType bed_type);
     wxString to_print_sequence_name(PrintSequence print_seq);
     void on_dpi_changed(const wxRect& suggested_rect) override;
 
@@ -130,7 +130,7 @@ public:
         return choice;
     }
 
-    BedType get_bed_type_choice();
+    const BedSurfaceChoice &get_bed_type_choice() const;
 
     wxString get_plate_name() const;
     void set_plate_name(const wxString& name);
@@ -178,7 +178,7 @@ protected:
 
 protected:
     ComboBox* m_bed_type_choice { nullptr };
-    std::vector<BedType> m_cur_combox_bed_types;
+    std::vector<BedSurfaceChoice> m_bed_surfaces;
     ComboBox* m_print_seq_choice { nullptr };
     ComboBox* m_first_layer_print_seq_choice { nullptr };
     ComboBox* m_spiral_mode_choice { nullptr };

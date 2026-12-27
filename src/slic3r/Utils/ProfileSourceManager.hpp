@@ -20,7 +20,12 @@ struct ProfileSource
     long long   last_check {0};
     long long   last_sync {0};
     bool        enabled {false};
-    std::string revision;
+    std::string revision;       // Last successfully installed revision.
+    std::string seen_revision;  // Baseline or last offer, including declined updates.
+    std::string seen_commit;    // Cache key for seen_revision: Git commit or tagged HTTP ETag.
+
+    bool same_source(const ProfileSource &other) const;
+    bool matches_request(const ProfileSource &request) const;
 };
 
 struct ProfileSourceSyncResult
@@ -37,9 +42,12 @@ struct ProfileSourceSyncResult
 
 struct ProfileSourceUpdateResult
 {
-    bool        update_available {false};
     std::string revision;
+    std::string commit;
     std::string error;
+    std::string migrated_revision; // Content fingerprint of a legacy installed Git commit.
+
+    void set_legacy_revision(std::string fingerprint, unsigned http_status);
 };
 
 // Stores source definitions in AppConfig and installs each source into its own
@@ -59,14 +67,19 @@ public:
     void                       set_sources(const std::vector<ProfileSource> &sources);
     void                       add(const ProfileSource &source);
     bool                       remove(const std::string &id, std::string &error);
-    ProfileSourceUpdateResult  check_for_update(const ProfileSource &source, const CancelFn &cancel = {}) const;
-    ProfileSourceSyncResult    sync(const ProfileSource &source, bool record_sync = true, const CancelFn &cancel = {});
+    static ProfileSourceUpdateResult check_for_update(const ProfileSource &source, const CancelFn &cancel = {});
+    ProfileSourceSyncResult    sync(const ProfileSource &source, bool save_result = true, const CancelFn &cancel = {});
     std::vector<ProfileSource> stale_enabled_sources(long long max_age_seconds = 24 * 60 * 60) const;
 
     static std::vector<ProfileSource> prusa_sources();
     static std::vector<ProfileSource> default_sources();
     static std::string                make_id(const std::string &name, const std::string &url);
     static bool                       has_update(const ProfileSource &source, const std::string &remote_revision);
+    static std::string                github_profile_revision(ProfileSource::Format format, const std::string &tree_json);
+    static std::string                direct_profile_revision(const ProfileSource &source, const std::string &body,
+                                                               const CancelFn &cancel = {});
+    static bool                       record_check(ProfileSource &source, const ProfileSourceUpdateResult &result, long long now);
+    static void                       record_sync(ProfileSource &source, const std::string &revision, long long now);
     // Converts an extracted PrusaSlicer/SuperSlicer profile tree. Public so
     // conversion can be regression-tested without network access.
     static ProfileSourceSyncResult    convert_prusa_profiles(const std::string &input_root,
@@ -81,6 +94,7 @@ public:
 
 private:
     AppConfig &m_config;
+    std::string m_user;
 };
 
 } // namespace Slic3r

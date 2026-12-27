@@ -1,5 +1,6 @@
 #include "UpdateChannel.hpp"
 
+#include "AppUpdate.hpp"
 #include "Semver.hpp"
 #include "UpdateHandoff.hpp"
 
@@ -7,6 +8,7 @@
 #include <exception>
 #include <locale>
 #include <string>
+#include <string_view>
 
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/predicate.hpp>
@@ -53,13 +55,23 @@ std::string strip_version_prefix(const std::string& tag)
     return tag;
 }
 
-bool parse_tag_version(const std::string& tag, Semver& out)
+bool parse_tag_version(std::string tag, Semver& out)
 {
-    auto parsed = Semver::parse(strip_version_prefix(tag));
+    if (!tag.empty() && tag.front() == 'V')
+        tag.front() = 'v';
+    auto parsed = parse_app_release_version(tag);
     if (!parsed)
         return false;
     out = *parsed;
     return true;
+}
+
+// RME's published revisions are named X.Y.Z-rme.N. Only this exact suffix is
+// a stable build number, not an alpha/beta/RC or a GitHub prerelease.
+bool is_rme_revision(std::string_view suffix)
+{
+    return suffix.size() > 4 && suffix.substr(0, 4) == "rme." &&
+           suffix.find_first_not_of("0123456789", 4) == std::string_view::npos;
 }
 
 bool asset_is_excluded(const std::string& name)
@@ -307,9 +319,11 @@ UpdateCandidate resolve_update(const std::string& releases_json,
     const json* release = nullptr;
     // Stable never offers a prerelease. Pre-Release offers the newest release of
     // either kind. The nightly release is not semver, so neither channel picks it up.
+    const bool rme_build = running_version.find("-rme.") != std::string::npos;
     Semver best;
     for (const auto& entry : releases) {
-        if (!entry.is_object())
+        if (!entry.is_object() || bool_field(entry, "draft") ||
+            !boost::algorithm::starts_with(string_field(entry, "html_url"), "https://"))
             continue;
         Semver parsed;
         if (!parse_tag_version(string_field(entry, "tag_name"), parsed))
@@ -317,7 +331,9 @@ UpdateCandidate resolve_update(const std::string& releases_json,
         // Stable never offers a prerelease, whichever way the entry says so. The flag is one
         // checkbox on the release page and is often missed, while the version suffix is what
         // channel_of_version() reads everywhere else.
-        if (channel == UpdateChannel::Stable && (bool_field(entry, "prerelease") || parsed.prerelease() != nullptr))
+        if (channel == UpdateChannel::Stable &&
+            (bool_field(entry, "prerelease") ||
+             (parsed.prerelease() && !(rme_build && is_rme_revision(parsed.prerelease())))))
             continue;
         if (release == nullptr || parsed > best) {
             best    = parsed;

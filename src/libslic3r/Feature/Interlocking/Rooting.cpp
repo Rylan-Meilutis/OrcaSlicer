@@ -562,6 +562,7 @@ size_t Rooting::apply_xy(PrintObject &object, const std::function<void()> &cance
     for (size_t donor = 0; donor < object.num_printing_regions(); ++donor) {
         if (!coherent_material(object.printing_region(donor), print_config)) continue;
         const auto donor_tool = object.printing_region(donor).extruder(frExternalPerimeter);
+        const float neck_inset = scaled<float>(0.5 * print_config.nozzle_diameter.get_at(donor_tool - 1));
         for (size_t host = 0; host < object.num_printing_regions(); ++host) {
             cancel();
             if (progress) progress(true, donor * object.num_printing_regions() + host,
@@ -672,9 +673,10 @@ size_t Rooting::apply_xy(PrintObject &object, const std::function<void()> &cance
                                             branch_tangent = direction.normalized();
                                         }
                                     }
-                                Vec2d inward(-branch_tangent.y(), branch_tangent.x());
-                                if (inward.dot(normal) < 0.) inward = -inward;
-                                normal = inward;
+                                // Both outer contours and holes have donor material
+                                // on their left. A tooth's side may face back into
+                                // the donor; follow the native edge's right normal.
+                                normal = Vec2d(branch_tangent.y(), -branch_tangent.x());
                             }
                             std::vector<ExPolygons> from, to;
                             std::vector<std::vector<size_t>> core_counts;
@@ -698,7 +700,8 @@ size_t Rooting::apply_xy(PrintObject &object, const std::function<void()> &cance
                                     // will be transferred, including rounding at
                                     // overlapping branch/beam intersections.
                                     const auto roots = transferable(union_(sections[i]), i);
-                                    if (diff_ex(from[i], roots).size() > from[i].size()) return false;
+                                    // A point contact can split when the layer is unioned.
+                                    if (union_ex(diff_ex(from[i], roots)).size() > from[i].size()) return false;
                                     for (size_t h = 0; h < from[i].size(); ++h) {
                                         const auto &part = from[i][h];
                                         if (intersection_ex(ExPolygons{part}, roots).empty()) continue;
@@ -778,13 +781,26 @@ size_t Rooting::apply_xy(PrintObject &object, const std::function<void()> &cance
                                 const bool left = grow(trunk, radius, -1., 0);
                                 const bool right = grow(trunk, radius, 1., 0);
                                 if (!left && !right) continue;
-                                std::vector<ExPolygons> additions(tree.size());
+                                std::vector<ExPolygons> additions(tree.size()), joined(tree.size());
                                 std::vector<std::vector<bool>> connected(tree.size());
                                 size_t pieces = 0;
                                 for (size_t i = 0; i < tree.size(); ++i) {
                                     additions[i] = transferable(union_(tree[i]), i);
+                                    if (additions[i].empty()) continue;
+                                    // Independently rounded, rotated contacts can have a
+                                    // slit one grid unit wide. Join only at the root mouth
+                                    // inside the sweep. Cutting this repair from the host
+                                    // would shift a long native edge or a beam tooth.
+                                    const auto mouth = intersection_ex(offset_ex(to[i], 2.), offset_ex(additions[i], 2.));
+                                    joined[i] = union_ex(union_ex(to[i], additions[i]), intersection_ex(mouth, tree[i]));
+                                    // Proximity to a tooth is not a printable attachment.
+                                    // A nozzle-wide neck must join the new branch
+                                    // to an existing part of the donor.
+                                    const auto network = offset_ex(joined[i], -neck_inset);
                                     for (const auto &part : additions[i])
-                                        connected[i].push_back(!intersection_ex(offset_ex(ExPolygons{part}, scale_(0.01)), to[i]).empty());
+                                        connected[i].push_back(std::any_of(network.begin(), network.end(), [&](const ExPolygon &core) {
+                                            return !intersection_ex(core, part).empty() && !intersection_ex(core, to[i]).empty();
+                                        }));
                                     pieces += additions[i].size();
                                 }
                                 if (pieces == 0) continue;
@@ -815,25 +831,10 @@ size_t Rooting::apply_xy(PrintObject &object, const std::function<void()> &cance
                                     return std::find(course.begin(), course.end(), false) != course.end();
                                 })) continue;
                                 for (size_t i = 0; i < additions.size(); ++i) {
-                                    // Clipping against independently rounded rotated
-                                    // material boundaries can leave a one-grid-unit
-                                    // slit at the attachment. Join only at the integer
-                                    // polygon grid (2 nm), before printable-core
-                                    // connectivity is checked. Retain the original
-                                    // donor outline; do not relax that connectivity test.
-                                    const auto merged = union_ex(to[i], additions[i]);
-                                    // Existing beam teeth already define their
-                                    // attachment and must not be rounded again.
-                                    ExPolygons repair;
-                                    if (beam_band.empty()) {
-                                        repair = intersection_ex(diff_ex(closing_ex(merged, 2.), merged),
-                                            intersection_ex(offset_ex(to[i], 2.), offset_ex(additions[i], 2.)));
-                                        repair = intersection_ex(repair, union_ex(from[i], to[i]));
+                                    if (!additions[i].empty()) {
+                                        layers[bottom + i]->get_region(host)->slices.set(diff_ex(from[i], additions[i]), stInternal);
+                                        layers[bottom + i]->get_region(donor)->slices.set(std::move(joined[i]), stInternal);
                                     }
-                                    const auto transferred = union_ex(additions[i], repair);
-                                    const auto joined = union_ex(to[i], transferred);
-                                    layers[bottom + i]->get_region(host)->slices.set(diff_ex(from[i], transferred), stInternal);
-                                    layers[bottom + i]->get_region(donor)->slices.set(joined, stInternal);
                                     // Reserve the attachment as well as the roots so
                                     // later trees cannot cut off an earlier network.
                                     occupied[bottom + i] = union_ex(occupied[bottom + i],

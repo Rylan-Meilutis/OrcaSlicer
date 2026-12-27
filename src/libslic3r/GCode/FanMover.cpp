@@ -7,6 +7,10 @@
 #include "GCodeReader.hpp"
 
 #include <cstddef>
+#include <charconv>
+#include <string_view>
+#include <system_error>
+#include <utility>
 #include <cerrno>
 #include <cstdlib>
 #include <algorithm>
@@ -39,6 +43,28 @@
 
 namespace Slic3r {
 
+std::string_view FanMover::logical_tool_id(std::string_view line)
+{
+    // Require the generated H<nozzle> suffix, not arbitrary comments,
+    // macros or printer-specific M1020 commands without a tool mapping.
+    if (line.substr(0, 3) == ";VT")
+        line.remove_prefix(3);
+    else if (line.substr(0, 7) == "M1020 S")
+        line.remove_prefix(7);
+    else
+        return {};
+    const auto end = line.data() + line.size();
+    unsigned id = 0;
+    const auto tool = std::from_chars(line.data(), end, id);
+    if (tool.ec != std::errc{} || id > 255 || end - tool.ptr < 3 || tool.ptr[0] != ' ' || tool.ptr[1] != 'H')
+        return {};
+    int nozzle = 0;
+    const auto h = std::from_chars(tool.ptr + 2, end, nozzle);
+    if (h.ec != std::errc{} || (h.ptr != end && *h.ptr != ' ' && *h.ptr != ';' && *h.ptr != '\r'))
+        return {};
+    return line.substr(0, tool.ptr - line.data());
+}
+
 const std::string& FanMover::process_gcode(const std::string& gcode, bool flush)
 {
     m_process_output = "";
@@ -47,9 +73,26 @@ const std::string& FanMover::process_gcode(const std::string& gcode, bool flush)
     m_buffer_time_size = 0;
     for (auto& data : m_buffer) m_buffer_time_size += data.time;
 
-    if(!gcode.empty())
-        m_parser.parse_buffer(gcode,
-            [this](GCodeReader& reader, const GCodeReader::GCodeLine& line) { /*m_process_output += line.raw() + "\n";*/ this->_process_gcode_line(reader, line); });
+    if (!gcode.empty()) {
+        // A hint never survives a tool command, custom script, or layer boundary.
+        float lead = -1.f;
+        bool deck_restore = false;
+        m_parser.parse_buffer(gcode, [&](GCodeReader& reader, const GCodeReader::GCodeLine& line) {
+            const std::string_view raw = line.raw();
+            if (raw == deck_restore_marker) {
+                deck_restore = true;
+                return;
+            }
+            if (raw.substr(0, feature_lead_marker.size()) == feature_lead_marker) {
+                int ms = 0;
+                const char *end = raw.data() + raw.size();
+                const auto value = std::from_chars(raw.data() + feature_lead_marker.size(), end, ms);
+                lead = value.ec == std::errc{} && value.ptr == end && ms >= 0 ? ms / 1000.f : -1.f;
+                return;
+            }
+            this->_process_gcode_line(reader, line, std::exchange(lead, -1.f), std::exchange(deck_restore, false));
+        });
+    }
 
     if (flush) {
         while (!m_buffer.empty()) {
@@ -137,11 +180,16 @@ void FanMover::_put_in_middle_G1(std::list<BufferData>::iterator item_to_split, 
     if (nb_sec_since_itemtosplit_start > item_to_split->time * 0.9) {
         // doesn't really need to be split, print it after
         m_buffer.insert(next(item_to_split), line_to_write);
-    } else if (nb_sec_since_itemtosplit_start < item_to_split->time * 0.1) {
-        // doesn't really need to be split, print it before
-        //will also print before if line_to_split.time == 0
+    } else {
+        if (nb_sec_since_itemtosplit_start >= item_to_split->time * 0.1)
+            _split_G1(item_to_split, nb_sec_since_itemtosplit_start);
         m_buffer.insert(item_to_split, line_to_write);
-    } else if (item_to_split->raw.size() > 2 && ! item_to_split->relative_xyz
+    }
+}
+
+void FanMover::_split_G1(std::list<BufferData>::iterator item_to_split, float nb_sec_since_itemtosplit_start)
+{
+    if (item_to_split->raw.size() > 2 && ! item_to_split->relative_xyz
         && item_to_split->raw[0] == 'G' && item_to_split->raw[1] == '1' && item_to_split->raw[2] == ' ') {
         float percent = nb_sec_since_itemtosplit_start / item_to_split->time;
         const int xyz_digits = GCodeFormatter::xyz_digits(high_precision(*item_to_split));
@@ -180,13 +228,7 @@ void FanMover::_put_in_middle_G1(std::list<BufferData>::iterator item_to_split, 
                 change_axis_value(before.raw, 'E', before.e + before.de, e_digits);
             }
         }
-        //add before then line_to_write, then there is the modified data.
         m_buffer.insert(item_to_split, before);
-        m_buffer.insert(item_to_split, line_to_write);
-
-    } else {
-        //not a G1, print it before
-        m_buffer.insert(item_to_split, line_to_write);
     }
 }
 
@@ -299,11 +341,15 @@ void FanMover::_process_T(const std::string_view command)
     }
 }
 
-void FanMover::_process_gcode_line(GCodeReader& reader, const GCodeReader::GCodeLine& line)
+void FanMover::_process_gcode_line(GCodeReader& reader, const GCodeReader::GCodeLine& line, float feature_lead, bool deck_restore)
 {
     // processes 'normal' gcode lines
     bool need_flush = false;
     std::string cmd(line.cmd());
+    if (m_track_logical_tools) {
+        if (const auto id = logical_tool_id(line.raw()); !id.empty())
+            cmd = "T" + std::string(id); // The output retains the original command.
+    }
     double time = 0;
     int16_t fan_speed = -1;
     if (cmd.length() > 1) {
@@ -355,7 +401,30 @@ void FanMover::_process_gcode_line(GCodeReader& reader, const GCodeReader::GCode
                 if (!m_is_custom_gcode) {
                     // if slow down => put in the queue. if not =>
                     if (m_back_buffer_fan_speed < fan_speed) {
-                        if (nb_seconds_delay > 0 && (!only_overhangs || current_role == ExtrusionRole::erOverhangPerimeter)) {
+                        // A return to ordinary cooling belongs after the deck wall. Keep
+                        // the wall buffered: a nearby bridge still needs its full lead.
+                        const bool advance = !deck_restore && (!only_overhangs || current_role == ExtrusionRole::erOverhangPerimeter);
+                        const float delay = feature_lead < 0 ? nb_seconds_delay :
+                            std::min(nb_seconds_delay, std::max(kickstart, feature_lead));
+                        const bool shorter = delay < nb_seconds_delay;
+                        // A future feature normally erases lower fan requests throughout
+                        // the look-ahead queue. Keep earlier ordinary walls at their
+                        // own speed, reserving the selected spin-up interval.
+                        if (advance && shorter) {
+                            _flush_before(delay);
+                            // Split even near the end of a long wall: snapping
+                            // to its end loses the entire spin-up interval. Keep
+                            // the suffix queued so kick-start timing counts it.
+                            if (delay > 0 && !m_buffer.empty() && m_buffer_time_size > delay + EPSILON) {
+                                const auto suffix = m_buffer.begin();
+                                _split_G1(suffix, float(m_buffer_time_size - delay));
+                                if (m_buffer.begin() != suffix) {
+                                    m_process_output += m_buffer.front().raw + "\n";
+                                    remove_from_buffer(m_buffer.begin());
+                                }
+                            }
+                        }
+                        if (delay > 0 && advance) {
                             //don't put this command in the queue
                             time = -1;
                             // this M106 need to go in the past
@@ -372,8 +441,8 @@ void FanMover::_process_gcode_line(GCodeReader& reader, const GCodeReader::GCode
                                 // then erase everything lower that kickstart
                                 _remove_slow_fan(fan_baseline, kickstart);
                                 // print me
-                                if (!m_buffer.empty() && (m_buffer_time_size - m_buffer.front().time * 0.1) > nb_seconds_delay) {
-                                    _print_in_middle_G1(m_buffer.front(), m_buffer_time_size - nb_seconds_delay, _set_fan(100));//m_writer.set_fan(100, true)); //FIXME extruder id (or use the gcode writer, but then you have to disable the multi-thread thing
+                                if (!m_buffer.empty() && (m_buffer_time_size - m_buffer.front().time * 0.1) > delay) {
+                                    _print_in_middle_G1(m_buffer.front(), m_buffer_time_size - delay, _set_fan(100));
                                     remove_from_buffer(m_buffer.begin());
                                 } else {
                                     m_process_output += _set_fan(100);//m_writer.set_fan(100, true)); //FIXME extruder id (or use the gcode writer, but then you have to disable the multi-thread thing
@@ -384,7 +453,7 @@ void FanMover::_process_gcode_line(GCodeReader& reader, const GCodeReader::GCode
                                 auto it = m_buffer.begin();
                                 while (it != m_buffer.end() && time_count > 0) {
                                     time_count -= it->time;
-                                    if (time_count< 0) {
+                                    if (time_count < 0 || (shorter && time_count == 0)) {
                                         //found something that is lower than us
                                         _put_in_middle_G1(it, it->time + time_count, BufferData(std::string(line.raw()), 0, fan_speed, true));
                                         //found, stop
@@ -403,8 +472,8 @@ void FanMover::_process_gcode_line(GCodeReader& reader, const GCodeReader::GCode
                                 // first erase everything lower that that value
                                 _remove_slow_fan(fan_speed, m_buffer_time_size + 1);
                                 // then write the fan command
-                                if (!m_buffer.empty() && (m_buffer_time_size - m_buffer.front().time * 0.1) > nb_seconds_delay) {
-                                    _print_in_middle_G1(m_buffer.front(), m_buffer_time_size - nb_seconds_delay, line.raw());
+                                if (!m_buffer.empty() && (m_buffer_time_size - m_buffer.front().time * 0.1) > delay) {
+                                    _print_in_middle_G1(m_buffer.front(), m_buffer_time_size - delay, line.raw());
                                     remove_from_buffer(m_buffer.begin());
                                 } else {
                                     m_process_output += line.raw() + "\n";
@@ -539,30 +608,25 @@ void FanMover::_process_gcode_line(GCodeReader& reader, const GCodeReader::GCode
     }*/
     // puts the line back into the gcode
     //if buffer too big, flush it.
-    if (time >= 0) {
-        while (!m_buffer.empty() && (need_flush || m_buffer_time_size - m_buffer.front().time > nb_seconds_delay - EPSILON) ){
-            BufferData& frontdata = m_buffer.front();
-            if (frontdata.fan_speed < 0 || frontdata.fan_speed != m_front_buffer_fan_speed || frontdata.is_kickstart) {
-                if (frontdata.is_kickstart && frontdata.fan_speed < m_front_buffer_fan_speed) {
-                    //you have to slow down! not kickstart! rewrite the fan speed.
-                    m_process_output += _set_fan(frontdata.fan_speed);//m_writer.set_fan(frontdata.fan_speed,true); //FIXME extruder id (or use the gcode writer, but then you have to disable the multi-thread thing
-                        
-                    m_front_buffer_fan_speed = frontdata.fan_speed;
-                } else {
-                    m_process_output += frontdata.raw + "\n";
-                    if (frontdata.fan_speed >= 0) {
-                        //note that this is the only place where the fan_speed is set and we print from the buffer, as if the fan_speed >= 0 => time == 0
-                        //and as this flush all time == 0 lines from the back of the queue...
-                        m_front_buffer_fan_speed = frontdata.fan_speed;
-                    }
-                }
-            }
-            remove_from_buffer(m_buffer.begin());
-        }
-    }
+    if (time >= 0) _flush_before(nb_seconds_delay, need_flush);
     double sum = 0;
     for (auto& data : m_buffer) sum += data.time;
     assert( std::abs(m_buffer_time_size - sum) < 0.01);
+}
+
+void FanMover::_flush_before(float delay, bool force)
+{
+    while (!m_buffer.empty() && (force || m_buffer_time_size - m_buffer.front().time > delay - EPSILON)) {
+        const BufferData &front = m_buffer.front();
+        if (front.fan_speed < 0 || front.fan_speed != m_front_buffer_fan_speed || front.is_kickstart) {
+            if (front.is_kickstart && front.fan_speed < m_front_buffer_fan_speed)
+                m_process_output += _set_fan(front.fan_speed);
+            else
+                m_process_output += front.raw + "\n";
+            if (front.fan_speed >= 0) m_front_buffer_fan_speed = front.fan_speed;
+        }
+        remove_from_buffer(m_buffer.begin());
+    }
 }
 
 } // namespace Slic3r

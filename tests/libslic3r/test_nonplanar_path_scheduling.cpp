@@ -111,6 +111,101 @@ TEST_CASE("Band scheduling declines unsafe or overbudget courses without mutatio
     CHECK_FALSE(schedule_nonplanar_course_bands({&ironing}, 0., head(), 0.001, 1000));
 }
 
+TEST_CASE("Height bands visit nearby fragments without reversing paths or crossing role boundaries",
+          "[NonplanarPathScheduling][Regression]")
+{
+    // The source alternates between opposite ends of a broad roof. Each
+    // stroke crosses one band boundary and has a distinct metered flow.
+    std::vector<ExtrusionPath> sources;
+    for (double x : {0., 100., 2., 102., 4., 104., 6., 106., 8.}) {
+        sources.push_back(path({{x, 0., 0.}, {x, 1., .035}}));
+        sources.back().np_flow = {.8f + .05f * float(sources.size())};
+    }
+    sources.back().set_extrusion_role(erPerimeter);
+    std::vector<const ExtrusionPath *> paths;
+    for (const auto &source : sources) paths.push_back(&source);
+    const auto schedule = schedule_nonplanar_course_bands(paths, 0., head(), .001, 1000);
+    REQUIRE(schedule);
+    REQUIRE(schedule->paths.size() == 2 * sources.size());
+    CHECK(schedule->paths.front().source_index == 0);
+    std::vector<double> volumes(sources.size(), 0.);
+    double travel = 0.;
+    for (size_t i = 0; i < schedule->paths.size(); ++i) {
+        const auto &fragment = schedule->paths[i];
+        REQUIRE(fragment.source_index < sources.size());
+        const auto &pts = fragment.path.polyline.points;
+        REQUIRE(pts.size() == 2);
+        CHECK(pts.front().y() < pts.back().y());
+        CHECK(pts.front().x() == sources[fragment.source_index].polyline.points.front().x());
+        CHECK(fragment.path.role() == sources[i % sources.size()].role());
+        const double start_z = i < sources.size() ? 0. : schedule->band_height;
+        CHECK_THAT(unscale<double>(pts.front().z()), Catch::Matchers::WithinAbs(start_z, SCALING_FACTOR));
+        volumes[fragment.source_index] += volume(fragment.path);
+        if (i > 0) {
+            const Point3 &previous = schedule->paths[i - 1].path.polyline.points.back();
+            travel += unscale_((pts.front() - previous).head<2>().cast<double>().norm());
+        }
+    }
+    for (size_t i = 0; i < sources.size(); ++i)
+        CHECK_THAT(volumes[i], Catch::Matchers::WithinRel(volume(sources[i]), 2e-7));
+    // Source order would make eight roughly 100 mm jumps per band.
+    CHECK(travel < 2. * 4. * 100.);
+}
+
+TEST_CASE("A long height band does not return to the other wing tip at each search boundary",
+          "[NonplanarPathScheduling][Regression]")
+{
+    std::vector<ExtrusionPath> sources;
+    for (size_t i = 0; i < 100; ++i)
+        for (double x : {0., 150.})
+            sources.push_back(path({{x, double(i), 0.}, {x, double(i) + .5, .035}}));
+    std::vector<const ExtrusionPath *> paths;
+    for (const auto &source : sources) paths.push_back(&source);
+    const auto schedule = schedule_nonplanar_course_bands(paths, 0., head(), .001, 1000);
+    REQUIRE(schedule);
+    REQUIRE(schedule->paths.size() == 2 * sources.size());
+    CHECK(schedule->paths.front().source_index == 0);
+    CHECK(schedule->paths.back().source_index == sources.size() - 1);
+    size_t crossings = 0;
+    for (size_t i = 1; i < schedule->paths.size(); ++i)
+        crossings += schedule->paths[i - 1].source_index % 2 != schedule->paths[i].source_index % 2;
+    CHECK(crossings <= 3);
+}
+
+TEST_CASE("Independent ends of a crest avoid a full traverse per band only outside toolhead reach",
+          "[NonplanarPathScheduling][Regression]")
+{
+    const bool within_reach = GENERATE(false, true);
+    auto geometry = head();
+    // This crossbar only matters if it can reach the highest bead while
+    // the nozzle is depositing the lowest one at the opposite end.
+    geometry.slices.push_back({within_reach ? .07 : .15, true,
+        {Polygon::new_scale({{-101., -1.}, {101., -1.}, {101., 1.}, {-101., 1.}})}});
+    const auto a = path({{0., 0., 0.}, {0., 1., .1}});
+    const auto b = path({{100., 0., 0.}, {100., 1., .1}});
+    const auto schedule = schedule_nonplanar_course_bands({&a, &b}, 0., geometry, .001, 100);
+    REQUIRE(schedule);
+    REQUIRE(schedule->paths.size() > 4);
+    size_t crossings = 0, previous = 0;
+    std::vector<Point3> last{a.polyline.points.front(), b.polyline.points.front()};
+    double total = 0.;
+    for (const auto &piece : schedule->paths) {
+        REQUIRE(piece.source_index < last.size());
+        CHECK(piece.path.polyline.points.front() == last[piece.source_index]);
+        last[piece.source_index] = piece.path.polyline.points.back();
+        total += volume(piece.path);
+        crossings += piece.source_index != previous;
+        previous = piece.source_index;
+    }
+    CHECK(last[0] == a.polyline.points.back());
+    CHECK(last[1] == b.polyline.points.back());
+    CHECK_THAT(total, Catch::Matchers::WithinAbs(volume(a) + volume(b), 1e-6));
+    if (within_reach)
+        CHECK(crossings > 1);
+    else
+        CHECK(crossings == 1);
+}
+
 TEST_CASE("Band scheduling chooses a smaller positive band at an exact margin boundary", "[NonplanarPathScheduling]")
 {
     auto geometry = head();

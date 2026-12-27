@@ -171,6 +171,10 @@ void Layer::backup_untyped_slices()
 
 void Layer::restore_untyped_slices()
 {
+    // Perimeter generation redetects the decks. A fill-only rerun uses
+    // restore_untyped_slices_no_extra_perimeters() and keeps these masks.
+    for (LayerRegion *layerm : m_regions)
+        layerm->hull_line_decks.clear();
     if (layer_needs_raw_backup(this)) {
         for (LayerRegion *layerm : m_regions)
             layerm->slices.set(layerm->raw_slices, stInternal);
@@ -282,6 +286,10 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
 		&& config.detect_thin_wall                  == other_config.detect_thin_wall
 		&& config.infill_wall_overlap              == other_config.infill_wall_overlap
         && config.top_bottom_infill_wall_overlap              == other_config.top_bottom_infill_wall_overlap
+        // Shared walls use the densest region's overlap and relief on the entire
+        // group. Never let a neighbouring region cut a strength-preserving deck.
+        && (config.localized_shrinkage_strategy.value == LocalizedShrinkageStrategy::StrengthPreserving) ==
+           (other_config.localized_shrinkage_strategy.value == LocalizedShrinkageStrategy::StrengthPreserving)
         // Orca: these flags directly change the effective wall count produced by the perimeter
         // generator. If two regions disagree on any of them, merging their slices into one shared make_perimeters
         // call would silently use the first region's flag for both.

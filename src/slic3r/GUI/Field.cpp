@@ -82,6 +82,7 @@
 // BBS
 #include "Notebook.hpp"
 #include "Widgets/CheckBox.hpp"
+#include "Widgets/LabeledCheckBox.hpp"
 #include "Widgets/TextInput.hpp"
 #include "Widgets/SpinInput.hpp"
 #include "Widgets/ComboBox.hpp"
@@ -940,6 +941,173 @@ void free_window(wxWindow *win)
 #else
     delete win;
 #endif
+}
+
+// The pooled composite owns its forwarding handlers. Only the binding on the
+// composite captures a Field, so free_window() removes it before pool reuse.
+class AutoFloatInput : public wxPanel {
+public:
+    LabeledCheckBox* automatic;
+    ::TextInput* number;
+    bool auto_available { true };
+    double auto_angle { 0. };
+
+    explicit AutoFloatInput(wxWindow* parent) : wxPanel(parent, wxID_ANY)
+    {
+        SetBackgroundColour(parent->GetBackgroundColour());
+        automatic = new LabeledCheckBox(this, _L("Auto"));
+        number = new ::TextInput(this, "", "", "", wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
+        auto* row = new wxBoxSizer(wxHORIZONTAL);
+        row->Add(automatic, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
+        row->Add(number, 1, wxALIGN_CENTER_VERTICAL);
+        SetSizer(row);
+        automatic->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent& event) {
+            event.Skip();
+            commit();
+        });
+        number->Bind(wxEVT_TEXT_ENTER, [this](wxCommandEvent& event) {
+            event.Skip();
+            commit_number();
+        });
+        number->Bind(wxEVT_KILL_FOCUS, [this](wxFocusEvent& event) {
+            event.Skip();
+            commit_number();
+        });
+    }
+
+    void rescale(int width)
+    {
+        automatic->Rescale();
+        number->Rescale();
+        number->SetMinSize(wxSize(width, -1));
+        GetSizer()->GetItem(automatic)->SetBorder(FromDIP(4));
+        GetSizer()->SetSizeHints(this);
+        SetSize(GetBestSize());
+        Layout();
+    }
+
+private:
+    void commit_number()
+    {
+        if (!number->IsEnabled()) return;
+        // A saved Auto value remains visible when its model is missing, but
+        // editing the number must still let the user select a manual limit.
+        if (!auto_available) {
+            if (automatic->GetValue() && number->GetTextCtrl()->GetValue().empty()) return;
+            automatic->SetValue(false);
+        }
+        commit();
+    }
+    void commit()
+    {
+        wxCommandEvent event(wxEVT_TEXT_ENTER, GetId());
+        event.SetEventObject(this);
+        ProcessWindowEvent(event);
+    }
+};
+
+void AutoFloatCtrl::BUILD()
+{
+    static Builder<AutoFloatInput> builder;
+    m_input = builder.build(m_parent);
+    m_input->SetBackgroundColour(m_parent->GetBackgroundColour());
+    m_input->automatic->SetBackgroundColour(m_parent->GetBackgroundColour());
+    m_input->automatic->SetLabel(_L("Auto"));
+    m_input->automatic->SetFont(wxGetApp().normal_font());
+    m_input->number->SetLabel(_L(m_opt.sidetext));
+    m_input->number->SetFont(wxGetApp().normal_font());
+    m_input->number->GetTextCtrl()->ChangeValue(double_to_string(m_opt.max));
+    m_input->number->SetToolTip(get_tooltip_text(wxEmptyString));
+    m_input->automatic->SetToolTip(get_tooltip_text(wxEmptyString));
+    m_input->auto_available = true;
+    m_input->auto_angle = m_opt.max;
+    m_combine_side_text = true;
+    m_input->Bind(wxEVT_TEXT_ENTER, [this](wxCommandEvent&) { propagate_value(); }, m_input->GetId());
+    set_value(double_to_string(m_opt.default_value->getFloat()), false);
+    msw_rescale();
+    sys_color_changed();
+}
+
+void AutoFloatCtrl::set_value(const boost::any& value, bool /*change_event*/)
+{
+    const auto* text = boost::any_cast<wxString>(&value);
+    double number = 0.;
+    if (!text || !text->ToDouble(&number) || !std::isfinite(number)) {
+        m_value.clear();
+        m_input->automatic->SetValue(false);
+        m_input->number->GetTextCtrl()->ChangeValue(wxEmptyString);
+    } else {
+        m_value = number;
+        m_input->automatic->SetValue(number == 0.);
+        m_input->number->GetTextCtrl()->ChangeValue(number != 0. ? double_to_string(number) :
+            m_input->auto_angle > 0. ? double_to_string(m_input->auto_angle) : wxString{});
+    }
+    update_enabled();
+}
+
+void AutoFloatCtrl::propagate_value()
+{
+    if (m_disable_change_event || !m_enabled) return;
+    // Model tabs use an empty value for differing object overrides. Merely
+    // visiting that empty field must not validate or replace those overrides.
+    if (m_value.empty() && !m_input->automatic->GetValue() &&
+        m_input->number->GetTextCtrl()->GetValue().empty()) return;
+    double value = 0.;
+    if (!m_input->automatic->GetValue() &&
+        (!m_input->number->GetTextCtrl()->GetValue().ToDouble(&value) || !std::isfinite(value) ||
+         value <= 0. || !m_opt.is_value_valid(value))) {
+        show_error(m_parent, _L("Enter a positive number within the allowed range, or select Auto."));
+        if (const auto* previous = boost::any_cast<double>(&m_value))
+            set_value(double_to_string(*previous), false);
+        return;
+    }
+    const auto* previous = boost::any_cast<double>(&m_value);
+    if (previous && *previous == value) return;
+    m_value = value;
+    if (value == 0.)
+        m_input->number->GetTextCtrl()->ChangeValue(double_to_string(m_input->auto_angle));
+    update_enabled();
+    on_change_field();
+}
+
+void AutoFloatCtrl::update_enabled()
+{
+    const bool was_disabled = m_disable_change_event;
+    m_disable_change_event = true;
+    m_input->automatic->Enable(m_enabled && m_auto_available);
+    m_input->number->Enable(m_enabled && (!m_input->automatic->GetValue() || !m_auto_available));
+    m_disable_change_event = was_disabled;
+}
+
+void AutoFloatCtrl::set_auto_available(double candidate_angle, const wxString& reason)
+{
+    const bool available = std::isfinite(candidate_angle) && candidate_angle > 0.;
+    m_auto_available = available;
+    m_input->auto_available = available;
+    m_input->auto_angle = available ? candidate_angle : 0.;
+    if (m_input->automatic->GetValue())
+        m_input->number->GetTextCtrl()->ChangeValue(available ? double_to_string(candidate_angle) : wxString{});
+    m_input->automatic->SetToolTip(available ? get_tooltip_text(wxEmptyString) : reason);
+    update_enabled();
+}
+
+void AutoFloatCtrl::enable() { m_enabled = true; update_enabled(); }
+void AutoFloatCtrl::disable() { m_enabled = false; update_enabled(); }
+wxWindow* AutoFloatCtrl::getWindow() { return m_input; }
+
+void AutoFloatCtrl::msw_rescale()
+{
+    Field::msw_rescale();
+    m_input->rescale(6 * m_em_unit);
+}
+
+void AutoFloatCtrl::sys_color_changed()
+{
+    m_input->SetBackgroundColour(m_parent->GetBackgroundColour());
+    m_input->automatic->SetBackgroundColour(m_parent->GetBackgroundColour());
+    wxGetApp().UpdateDarkUI(m_input);
+    wxGetApp().UpdateDarkUI(m_input->number);
+    m_input->automatic->Rescale();
 }
 
 template<class T>

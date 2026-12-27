@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/BoundingBox.hpp"
@@ -26,38 +27,43 @@
 
 namespace Slic3r {
 
-std::optional<TreeSupportArcShelf> plan_tree_support_arc_shelf(
+std::vector<TreeSupportArcShelf> plan_tree_support_arc_shelf_candidates(
     const ExPolygon &landing, const ExPolygons &grounded_support,
     const ExPolygons &model_keepout, double maximum_reach, double line_width)
 {
     if (landing.empty() || !landing.holes.empty() || grounded_support.empty() ||
         !std::isfinite(maximum_reach) || !std::isfinite(line_width) ||
         maximum_reach <= 0. || line_width <= 0.)
-        return std::nullopt;
+        return {};
 
     // Reject an obstructed target rather than clipping it and silently losing
     // the contact it was supposed to carry.
     if (!intersection_ex(ExPolygons{landing}, model_keepout).empty())
-        return std::nullopt;
+        return {};
+    // No lateral shelf is needed if the landing is already supported.
+    if (diff_ex(ExPolygons{landing}, grounded_support).empty())
+        return {};
 
     const double reach = scale_(maximum_reach);
     const double minimum_anchor_width = scale_(0.5 * line_width);
-    std::optional<TreeSupportArcShelf> best;
-    double best_area = std::numeric_limits<double>::max();
+    const ExPolygons anchor_region = offset_ex(landing, reach);
+    const ExPolygons landing_margin = offset_ex(landing, scale_(line_width));
+    std::vector<TreeSupportArcShelf> candidates;
+    constexpr size_t maximum_candidates = 32;
     // Separate islands cannot jointly certify an anchor: choose one grounded
     // component with a real printable runway, not point/tangent contact.
     for (const ExPolygon &ground : union_ex(grounded_support)) {
         const ExPolygons reachable = offset_ex(ground, reach);
         if (!diff_ex(ExPolygons{landing}, reachable).empty())
             continue;
-        ExPolygons anchors = intersection_ex(ExPolygons{ground}, offset_ex(landing, reach));
+        ExPolygons anchors = intersection_ex(ExPolygons{ground}, anchor_region);
         // A hollow tree wall is a legitimate one-bead anchor. Do not require
         // a filled disk; the arc generator separately validates the supported
         // longitudinal lead-in before accepting any path.
         anchors = opening_ex(anchors, 0.5 * minimum_anchor_width);
         for (const ExPolygon &anchor : anchors) {
             // Rounded courses need a bead of margin beyond the branch landing.
-            ExPolygons platform = offset_ex(landing, scale_(line_width));
+            ExPolygons platform = landing_margin;
             platform.push_back(anchor);
             ExPolygon footprint(Geometry::convex_hull(platform));
             // A hull may span a model obstacle or overshoot a concave anchor's
@@ -65,18 +71,28 @@ std::optional<TreeSupportArcShelf> plan_tree_support_arc_shelf(
             if (!intersection_ex(ExPolygons{footprint}, model_keepout).empty() ||
                 !diff_ex(ExPolygons{footprint}, reachable).empty())
                 continue;
-            // No lateral shelf is needed if the landing is already supported.
-            if (diff_ex(ExPolygons{landing}, grounded_support).empty())
-                continue;
             const double area = footprint.area();
-            if (area < best_area) {
-                best_area = area;
+            const auto position = std::upper_bound(candidates.begin(), candidates.end(), area,
+                [](double value, const TreeSupportArcShelf &candidate) { return value < candidate.footprint.area(); });
+            if (position != candidates.end() || candidates.size() < maximum_candidates) {
                 ExPolygons foundations = intersection_ex(grounded_support, ExPolygons{footprint});
-                best = TreeSupportArcShelf{std::move(footprint), std::move(foundations)};
+                candidates.insert(position, TreeSupportArcShelf{std::move(footprint), std::move(foundations)});
+                if (candidates.size() > maximum_candidates)
+                    candidates.pop_back();
             }
         }
     }
-    return best;
+    return candidates;
+}
+
+std::optional<TreeSupportArcShelf> plan_tree_support_arc_shelf(
+    const ExPolygon &landing, const ExPolygons &grounded_support,
+    const ExPolygons &model_keepout, double maximum_reach, double line_width)
+{
+    auto candidates = plan_tree_support_arc_shelf_candidates(
+        landing, grounded_support, model_keepout, maximum_reach, line_width);
+    if (candidates.empty()) return std::nullopt;
+    return std::move(candidates.front());
 }
 
 Polylines generate_tree_support_arc_shelf_paths(const TreeSupportArcShelf &shelf,

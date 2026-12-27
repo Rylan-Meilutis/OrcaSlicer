@@ -3,6 +3,9 @@
 
 #include "GLGizmoPainterBase.hpp"
 #include "libslic3r/TriangleSelector.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/Point.hpp"
+#include "libslic3r/Color.hpp"
 //BBS
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -19,6 +22,7 @@
 #include <vector>
 #include <mutex>
 #include <map>
+#include <memory>
 #include <utility>
 
 namespace Slic3r::GUI {
@@ -38,6 +42,8 @@ public:
     };
 
     bool on_tool_shortcut(Shortcut shortcut) override;
+    bool gizmo_event(SLAGizmoEventType action, const Vec2d &mouse_position,
+                     bool shift_down, bool alt_down, bool control_down) override;
 
 protected:
     void on_render_input_window(float x, float y, float bottom_limit) override;
@@ -63,10 +69,16 @@ private:
     //BBS: add logic to distinguish the first_time_update and later_update
     void update_from_model_object(bool first_update) override;
     void tool_changed(wchar_t old_tool, wchar_t new_tool);
-    bool typed_support_paint_available() const;
     DynamicPrintConfig selected_support_config() const;
     void enable_support_for_object();
     EnforcerBlockerType m_support_paint_type = EnforcerBlockerType::ENFORCER;
+    SupportType m_palette_type = stNormalAuto;
+    std::vector<ColorRGBA> m_paint_palette;
+    enum class FinStroke { Brush, Line, Curve, DottedLine };
+    FinStroke m_fin_stroke = FinStroke::Brush;
+    std::vector<Vec2d> m_fin_stroke_points;
+    Transform3d m_fin_stroke_view = Transform3d::Identity();
+    double m_fin_stroke_zoom = 0.;
 
     void on_opening() override;
     void on_shutdown() override;
@@ -99,6 +111,14 @@ private:
     std::atomic_bool m_auto_paint_ready{false};
     std::atomic_bool m_auto_paint_failed{false};
     std::vector<TriangleSelector::TriangleSplittingData> m_auto_paint_result;
+    struct AutoPaintInput {
+        ObjectID volume_id;
+        ObjectBase::Timestamp paint_timestamp;
+        std::shared_ptr<const TriangleMesh> mesh;
+        Transform3d transform;
+        TriangleSelector::TriangleSplittingData paint;
+    };
+    std::vector<AutoPaintInput> m_auto_paint_inputs;
     ObjectID m_auto_paint_object_id;
     size_t m_object_id;
     std::vector<ObjectBase::Timestamp> m_volume_timestamps;

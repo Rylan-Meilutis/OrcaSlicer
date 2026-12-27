@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <vector>
 
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/Flow.hpp"
@@ -20,6 +21,14 @@ struct TreeSupportArcShelf {
 // All distances are in mm. model_keepout must include the configured model
 // separation and the entire vertical band occupied by this shelf.
 std::optional<TreeSupportArcShelf> plan_tree_support_arc_shelf(
+    const ExPolygon &landing, const ExPolygons &grounded_support,
+    const ExPolygons &model_keepout, double maximum_reach, double line_width);
+
+// Smallest proposals first, with a bounded number of alternatives. A geometric
+// proposal may still fail the ordered-deposition check (for example on a narrow
+// hollow branch), so callers should try the next grounded anchor before falling
+// back to an ordinary model-resting support.
+std::vector<TreeSupportArcShelf> plan_tree_support_arc_shelf_candidates(
     const ExPolygon &landing, const ExPolygons &grounded_support,
     const ExPolygons &model_keepout, double maximum_reach, double line_width);
 

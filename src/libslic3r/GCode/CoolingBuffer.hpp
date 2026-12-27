@@ -29,7 +29,8 @@ struct PerExtruderAdjustments;
 //
 class CoolingBuffer {
 public:
-    CoolingBuffer(GCode &gcodegen);
+    CoolingBuffer(GCode &gcodegen, bool track_logical_tools = false);
+    bool tracks_logical_tools() const { return m_track_logical_tools; }
     void        reset(const Vec3d &position);
     void        set_current_extruder(unsigned int extruder_id, unsigned int nozzle_id) { m_current_extruder = extruder_id; m_current_nozzle = nozzle_id; }
     std::string process_layer(std::string &&gcode, size_t layer_id, bool flush);
@@ -70,6 +71,7 @@ private:
     // Highest of m_extruder_ids plus 1.
     unsigned int                m_num_extruders { 0 };
     const std::string           m_toolchange_prefix;
+    const bool                  m_track_logical_tools;
     // References GCode::m_config. Arc-overhang cooling is a region setting, so
     // the cooling filter needs the complete configuration rather than only its
     // PrintConfig slice.

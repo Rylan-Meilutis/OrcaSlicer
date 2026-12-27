@@ -19,6 +19,7 @@ add_executable(${_TEST_NAME}_tests
 	test_dock_fan.cpp
     test_thermal_airflow.cpp
     test_thermal_airflow_timing.cpp
+    test_thermal_curl.cpp
     test_thermomechanical_gcode.cpp
     test_thermomechanical_layer_preview.cpp
     test_thermoelastic_toolpath.cpp
@@ -53,12 +54,18 @@ add_executable(${_TEST_NAME}_tests
 	# Seam geometry and pipeline regressions share the existing Print fixtures.
 	test_precise_seam.cpp
     test_print.cpp
+    test_slicing_workload.cpp
     test_cut_plane_print.cpp
 	test_printobject.cpp
 	test_mixed_filament.cpp
 	test_seam_placer.cpp
 	test_skirt_brim.cpp
 	test_warp_mitigation.cpp
+	test_bridge_support.cpp
+	test_deck_density.cpp
+	test_deck_raster.cpp
+	test_deck_zones.cpp
+	test_wall_timing.cpp
 	test_thermoelastic_gcode.cpp
     test_thermoelastic_ownership.cpp
 	test_deposition_mesh.cpp
@@ -70,6 +77,7 @@ add_executable(${_TEST_NAME}_tests
 	test_support_material.cpp
     test_tree_support_arc_shelf.cpp
     test_support_paint.cpp
+    test_support_fin.cpp
 	test_texture_displacement.cpp
 	test_tree_support.cpp
 	test_trianglemesh.cpp

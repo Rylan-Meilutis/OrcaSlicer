@@ -68,6 +68,10 @@ enum ExtrusionRole : uint8_t {
     erNonplanarInterlockingWall,
     // Preview-only role for localized shrinkage-mitigation geometry.
     erShrinkageCompensation,
+    // Preview-only role for the deposited inner-entry seam connectors.
+    erLSeam,
+    erScarfSeam, // Preview-only; the processor still tracks the underlying wall role.
+    erZContouredTop, // Preview-only projection of a native top, distinct from a curved course.
     erCount
 };
 

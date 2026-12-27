@@ -28,6 +28,7 @@ static bool is_infill(const PathVertex& v)
            (v.role == EGCodeExtrusionRole::InternalInfill ||
             v.role == EGCodeExtrusionRole::SolidInfill ||
             v.role == EGCodeExtrusionRole::TopSolidInfill ||
+            v.role == EGCodeExtrusionRole::ZContouredTop ||
             v.role == EGCodeExtrusionRole::Ironing ||
             v.role == EGCodeExtrusionRole::BridgeInfill ||
             v.role == EGCodeExtrusionRole::BottomSurface ||

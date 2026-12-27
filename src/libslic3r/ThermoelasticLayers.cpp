@@ -310,6 +310,20 @@ void validate_bead(const DepositedSegment &segment, coord_t bed, const LayerGeom
     if (limits.arc_tolerance_m < segment.width_m * 1e-6)
         throw ResourceLimit("Layered deposition cap resolution exceeds the bounded geometry budget.");
 }
+
+Polygons capsule_offset(const Polylines &paths, float radius, double tolerance)
+{
+    // Clipper rounds a semicircle's chord count but keeps the original
+    // angular step. A short last chord breaks mirror symmetry: two identical
+    // beads can then meet off their bisector and leave a gap when clipped to
+    // their ownership masks. Refit the sagitta to a whole number of equal
+    // chords, rounding the count up so we never relax the requested tolerance.
+    const double half_pi = .5 * std::acos(-1.);
+    const double half_step = std::acos(1. - std::min(tolerance / radius, .25));
+    const double chords = std::ceil(half_pi / half_step);
+    const double sagitta = radius * (1. - std::cos(half_pi / chords));
+    return offset(paths, radius, jtRound, std::min(sagitta, tolerance), etOpenRound);
+}
 } // namespace
 
 
@@ -359,8 +373,7 @@ DepositedLayers layered_deposition(const std::vector<DepositedSegment> &segments
         const auto flush = [&] {
             if (batch.empty()) return;
             if (checkpoint) checkpoint();
-            auto polygons = offset(batch, float(group.width / 2.), jtRound,
-                limits.arc_tolerance_m * 1e9, etOpenRound);
+            auto polygons = capsule_offset(batch, float(group.width / 2.), limits.arc_tolerance_m * 1e9);
             group.footprint = union_ex(group.footprint, polygons);
             if (points(group.footprint) + boundary_points > limits.max_boundary_points)
                 throw ResourceLimit("Layered deposition exceeds the boundary-point budget.");
@@ -556,8 +569,7 @@ DepositedSection section_deposition(const std::vector<DepositedSegment> &input_s
                 bead.section, cut_limits, checkpoint) :
             bead.section == BeadSection::RoundedRectangle && z0 != z1 ?
             rounded_sloped_section(start, end, z0, z1, height, coordinate(bead.width_m), z, cut_limits, checkpoint) :
-            union_ex(offset(Polylines{Polyline(start, end)}, float(radius), jtRound,
-                limits.arc_tolerance_m * 1e9, etOpenRound));
+            union_ex(capsule_offset(Polylines{Polyline(start, end)}, float(radius), limits.arc_tolerance_m * 1e9));
         if (height == end_height && z0 != z1 && bead.section == BeadSection::RectangularEnvelope) {
             // Within the central strip, bottom <= z < top selects an interval
             // of the path parameter. Endpoint caps retain endpoint height;

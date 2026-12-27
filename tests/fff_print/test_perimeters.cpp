@@ -16,7 +16,9 @@
 #include "libslic3r/SurfaceCollection.hpp"
 #include "libslic3r/Surface.hpp"
 #include "libslic3r/Flow.hpp"
+#include "libslic3r/HullLineTaper.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/PrintBase.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/TriangleMesh.hpp"
@@ -484,6 +486,72 @@ TEST_CASE("Non-planar interlocking walls remain buried and preserve outer walls"
         }));
 }
 
+TEST_CASE("Wall, infill region and infill layer progress never regress across objects", "[Perimeters][LayerGenerationProgress]")
+{
+    DynamicPrintConfig config = base_config("classic");
+    config.set_deserialize_strict({
+        {"perimeter_layering", "standard"}, {"top_surface_z_mode", "disabled"},
+        {"internal_solid_infill_pattern", "rectilinear"}, {"gcode_comments", true},
+    });
+    Model model;
+    Print print;
+    init_print({make_cube(14., 11., 2.), make_cube(8., 10., 3.)}, print, model, config);
+    model.objects[0]->name = "Main";
+    model.objects[1]->name = "Canard";
+    print.clear();
+    print.apply(model, config);
+    REQUIRE(print.objects().size() == 2);
+
+    // Other steps (notably slicing itself) can also report 15%. Only measure
+    // the three stages here, in actual callback order, independent of TBB scheduling.
+    std::vector<int> percentages;
+    std::vector<std::string> messages;
+    print.set_status_callback([&](const PrintBase::SlicingStatus &s) {
+        if (s.text.find("Generating walls") == 0 || s.text.find("Generating infill") == 0) {
+            percentages.push_back(s.percent);
+            messages.push_back(s.text);
+        }
+    });
+    print.process();
+    REQUIRE_FALSE(percentages.empty());
+    CHECK(std::is_sorted(percentages.begin(), percentages.end()));
+    CHECK(percentages.front() == 15);
+    CHECK(std::find(percentages.begin(), percentages.end(), 24) != percentages.end());
+    CHECK(std::find(percentages.begin(), percentages.end(), 25) != percentages.end());
+    CHECK(percentages.back() == 39);
+    for (const auto &message : messages) {
+        CAPTURE(message);
+        CHECK((message.find("Main") != std::string::npos || message.find("Canard") != std::string::npos));
+    }
+    // The last worker in each pass must report its actual object-local count,
+    // even on a small print that finishes within the progress throttle interval.
+    for (const std::string stage : {"Generating walls: layers completed ", "Generating infill: layers completed "}) {
+        CAPTURE(stage);
+        CHECK(std::any_of(print.objects().begin(), print.objects().end(), [&](const PrintObject *object) {
+            const std::string n = std::to_string(object->layer_count());
+            const std::string completed = stage + n + "/" + n + " (" + object->model_object()->name + ")";
+            return std::find(messages.begin(), messages.end(), completed) != messages.end();
+        }));
+    }
+
+    // An infill-only re-slice must not count cached walls or region preparation as pending.
+    percentages.clear();
+    messages.clear();
+    config.set_deserialize_strict("internal_solid_infill_pattern", "monotonic");
+    print.apply(model, config);
+    for (const PrintObject *object : print.objects()) {
+        REQUIRE(object->is_step_done(posPerimeters));
+        REQUIRE(object->is_step_done(posPrepareInfill));
+        REQUIRE_FALSE(object->is_step_done(posInfill));
+    }
+    print.process();
+    print.set_status_silent();
+    REQUIRE_FALSE(percentages.empty());
+    CHECK(std::is_sorted(percentages.begin(), percentages.end()));
+    CHECK(percentages.front() == 35);
+    CHECK(percentages.back() == 39);
+}
+
 TEST_CASE("Hull-line reinforcement detects a broad storage-box floor transition", "[Perimeters][HullLine]")
 {
     const char *wall_generator = GENERATE("classic", "arachne");
@@ -507,6 +575,170 @@ TEST_CASE("Hull-line reinforcement detects a broad storage-box floor transition"
     REQUIRE(disabled > 0.);
     CHECK(reinforced > disabled + scale_(10.));
     CHECK(std::abs(expanded - disabled) > scale_(0.5));
+}
+
+TEST_CASE("Buried deck courses taper only positive overlap while preserving walls and skins",
+          "[Perimeters][HullLine][HullLineTaper]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    CAPTURE(generator);
+    DynamicPrintConfig config = base_config(generator);
+    CHECK_FALSE(config.opt_bool("hull_line_taper_overlap"));
+    config.set_deserialize_strict({
+        {"localized_shrinkage_strategy", "custom"},
+        {"hull_line_extra_perimeters", 0}, {"hull_line_perimeter_expansion", 0.},
+        {"localized_shrinkage_infill_wall_gap", 0.}, {"buried_top_relief", false},
+        {"sparse_infill_density", "100%"}, {"top_shell_layers", 6}, {"bottom_shell_thickness", 0.},
+        {"inner_wall_line_width", 0.45}, {"internal_solid_infill_line_width", 0.45},
+        {"internal_solid_infill_pattern", "rectilinear"}, {"solid_infill_direction", 0.},
+        {"detect_narrow_internal_solid_infill", false}, {"infill_wall_overlap", "25%"},
+    });
+    REQUIRE(hull_line_taper_available(config));
+    Print original, tapered, zero, zero_off;
+    Model model;
+    init_and_process_print({storage_box_transition()}, original, config);
+    config.set_deserialize_strict("hull_line_taper_overlap", "1");
+    init_print({storage_box_transition()}, tapered, model, config);
+    tapered.process();
+    config.set_deserialize_strict("infill_wall_overlap", "0%");
+    init_and_process_print({storage_box_transition()}, zero, config);
+    config.set_deserialize_strict("hull_line_taper_overlap", "0");
+    init_and_process_print({storage_box_transition()}, zero_off, config);
+    const auto &before = original.objects().front()->layers();
+    const auto &after  = tapered.objects().front()->layers();
+    const auto &limit  = zero.objects().front()->layers();
+    const auto &none   = zero_off.objects().front()->layers();
+    REQUIRE(after.size() == before.size());
+    REQUIRE(limit.size() == before.size());
+    REQUIRE(none.size() == before.size());
+    // Rectilinear's open ends reach 0.45 pitches farther than its U-turns.
+    // One row more or less can put the two ends on the same or opposite
+    // sides, so a whole-fill bounding box is not a measure of overlap.
+    // Compare both the shortest and longest full passes across this box.
+    const auto spans = [](const LayerRegion &r) {
+        std::array<coord_t, 2> lengths{std::numeric_limits<coord_t>::max(), 0};
+        for (const auto &polyline : r.fills.as_polylines())
+            for (size_t j = 1; j < polyline.points.size(); ++j) {
+                const coord_t length = (polyline.points[j] - polyline.points[j - 1]).cwiseAbs().maxCoeff();
+                if (length <= scaled(30.)) continue;
+                lengths[0] = std::min(lengths[0], length);
+                lengths[1] = std::max(lengths[1], length);
+            }
+        REQUIRE(lengths[1] > 0);
+        return lengths;
+    };
+    size_t tapered_count = 0;
+    for (size_t i = 0; i < before.size(); ++i) {
+        const auto &a = *before[i]->get_region(0);
+        const auto &b = *after[i]->get_region(0);
+        const auto &c = *limit[i]->get_region(0);
+        const long depth = std::lround((ledge_z - before[i]->print_z) / 0.2);
+        CAPTURE(i, depth);
+        CHECK(a.perimeters.as_polylines() == b.perimeters.as_polylines());
+        CHECK(c.fills.as_polylines() == none[i]->get_region(0)->fills.as_polylines());
+        CHECK(c.perimeters.as_polylines() == none[i]->get_region(0)->perimeters.as_polylines());
+        CHECK(c.hull_line_decks.empty());
+        CHECK(a.hull_line_decks.empty());
+        if (depth < 1 || depth > 3) {
+            CHECK(a.fills.as_polylines() == b.fills.as_polylines());
+            continue;
+        }
+        REQUIRE(b.fills.role() == erSolidInfill);
+        const auto full = spans(a), reduced = spans(b), baseline = spans(c);
+        const double overlap = 0.25 * a.flow(frSolidInfill).scaled_spacing();
+        for (size_t j = 0; j < full.size(); ++j) {
+            CAPTURE(j, full[j], reduced[j], baseline[j]);
+            CHECK(reduced[j] > baseline[j]);
+            CHECK_THAT(double(full[j] - baseline[j]), Catch::Matchers::WithinAbs(2. * overlap, scaled(0.002)));
+            CHECK_THAT(double(full[j] - reduced[j]), Catch::Matchers::WithinAbs(overlap * (4. - depth) / 3., scaled(0.002)));
+        }
+        ++tapered_count;
+    }
+    CHECK(tapered_count == 3);
+
+    // Turning it off must drop the cached transition masks on this same object.
+    config.set_deserialize_strict({{"infill_wall_overlap", "25%"}, {"hull_line_taper_overlap", false}});
+    tapered.apply(model, config);
+    CHECK_FALSE(tapered.objects().front()->is_step_done(posPerimeters));
+    tapered.process();
+    const auto &restored = tapered.objects().front()->layers();
+    REQUIRE(restored.size() == before.size());
+    for (size_t i = 0; i < before.size(); ++i) {
+        const auto &r = *restored[i]->get_region(0);
+        CHECK(r.hull_line_decks.empty());
+        CHECK(r.fills.as_polylines() == before[i]->get_region(0)->fills.as_polylines());
+    }
+}
+
+TEST_CASE("Deck overlap taper respects existing relief and disabled strategies", "[Perimeters][HullLineTaper]")
+{
+    auto config = base_config("classic");
+    config.set_deserialize_strict({{"localized_shrinkage_strategy", "custom"}, {"infill_wall_overlap", "15%"},
+                                   {"localized_shrinkage_infill_wall_gap", 0.}, {"buried_top_relief", false}});
+    REQUIRE(hull_line_taper_available(config));
+    const auto check_unavailable = [&](const char *key, const char *value) {
+        CAPTURE(key, value);
+        config.set_deserialize_strict(key, value);
+        CHECK_FALSE(hull_line_taper_available(config));
+    };
+    SECTION("No walls") { check_unavailable("wall_loops", "0"); }
+    SECTION("No overlap") { check_unavailable("infill_wall_overlap", "0%"); }
+    SECTION("Buried slots") { check_unavailable("buried_top_relief", "1"); }
+    SECTION("Manual gap") { check_unavailable("localized_shrinkage_infill_wall_gap", "0.05"); }
+    SECTION("Presets with gaps, sections or perforations, or mitigation off") {
+        check_unavailable("localized_shrinkage_strategy", GENERATE("disabled", "balanced", "strength_preserving",
+            "reduced_wall_coupling", "full_wall_decoupling", "sectioned_solid_infill", "perforated_wall_relief"));
+    }
+}
+
+TEST_CASE("Strength-preserving decks retain the uncut reference geometry despite saved relief settings",
+          "[Perimeters][HullLine][LocalizedShrinkage]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    CAPTURE(generator);
+    auto config = base_config(generator);
+    config.set_deserialize_strict({
+        {"localized_shrinkage_strategy", "disabled"}, {"top_shell_layers", 6},
+        {"infill_wall_overlap", "25%"}, {"hull_line_extra_perimeters", 0},
+        {"hull_line_taper_overlap", false}, {"buried_top_relief", false}, {"cosmetic_top_relief", false}
+    });
+    Print reference, structural;
+    init_and_process_print({storage_box_transition()}, reference, config);
+    config.set_deserialize_strict({
+        {"localized_shrinkage_strategy", "strength_preserving"}, {"strength_deck_density", false},
+        {"strength_solid_direction", false}, {"strength_solid_zones", false},
+        {"hull_line_perimeter_expansion", 0.2}, {"localized_shrinkage_infill_wall_gap", 0.3},
+        {"localized_shrinkage_section_width", 0.25}, {"localized_shrinkage_perforation_diameter", 0.3},
+        {"hull_line_taper_overlap", true}, {"buried_top_relief", GENERATE(true, false)}, {"cosmetic_top_relief", true}
+    });
+    init_and_process_print({storage_box_transition()}, structural, config);
+    const auto &original = reference.objects().front()->layers();
+    const auto &current = structural.objects().front()->layers();
+    REQUIRE(original.size() == current.size());
+    for (size_t i = 0; i < original.size(); ++i) {
+        CAPTURE(i);
+        const auto &a = *original[i]->get_region(0);
+        const auto &b = *current[i]->get_region(0);
+        CHECK(a.perimeters.as_polylines() == b.perimeters.as_polylines());
+        CHECK(a.fills.as_polylines() == b.fills.as_polylines());
+    }
+}
+
+TEST_CASE("Structural deck reinforcement ramps up without removing any nominal walls",
+          "[Perimeters][HullLine][LocalizedShrinkage]")
+{
+    auto config = base_config(GENERATE("classic", "arachne"));
+    config.set_deserialize_strict({{"localized_shrinkage_strategy", "strength_preserving"},
+                                   {"strength_deck_density", false}, {"hull_line_extra_perimeters", 3}});
+    Print print;
+    init_and_process_print({storage_box_transition()}, print, config);
+    double previous = perimeter_length_at(print, ledge_z - 0.6);
+    REQUIRE(previous > 0.);
+    for (int index = 2; index >= 0; --index) {
+        const double length = perimeter_length_at(print, ledge_z - index * 0.2);
+        CHECK(length > previous + scale_(100.));
+        previous = length;
+    }
 }
 
 TEST_CASE("Localized shrinkage strategies expose their intended strength tradeoffs",
@@ -1079,6 +1311,46 @@ static int wall_groups(const Layer &layer)
     for (const LayerRegion *region : layer.regions())
         groups += ! region->perimeters.empty();
     return groups;
+}
+
+TEST_CASE("A strength-preserving modifier keeps its wall overlap beside a denser region with relief",
+          "[Perimeters][LocalizedShrinkage][Regression]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    CAPTURE(generator);
+    auto config = base_config(generator);
+    config.set_deserialize_strict({
+        {"localized_shrinkage_strategy", "full_wall_decoupling"}, {"hull_line_extra_perimeters", 0},
+        {"localized_shrinkage_infill_wall_gap", 0.35}, {"sparse_infill_density", "25%"},
+        {"infill_wall_overlap", "20%"}, {"top_bottom_infill_wall_overlap", "20%"}
+    });
+    Print print;
+    Model model;
+    init_print({storage_box_transition()}, print, model, config, nullptr, false);
+    // Split the 40 mm floor down the middle. Both halves narrow into walls
+    // at the same Z; a shared wall group would use the denser half's gap.
+    TriangleMesh modifier = make_cube(25., 50., 20.);
+    modifier.translate(20., -5., -2.);
+    DynamicPrintConfig settings;
+    settings.set_deserialize_strict({
+        {"localized_shrinkage_strategy", "strength_preserving"}, {"sparse_infill_density", "15%"}
+    });
+    model.objects.front()->add_volume(std::move(modifier), ModelVolumeType::PARAMETER_MODIFIER, false)
+        ->config.apply(settings);
+    print.apply(model, config);
+    print.process();
+
+    const Layer *deck = print.objects().front()->get_layer_at_printz(ledge_z, EPSILON);
+    REQUIRE(deck != nullptr);
+    REQUIRE(deck->regions().size() == 2);
+    CHECK(wall_groups(*deck) == 2);
+    for (const LayerRegion *region : deck->regions()) {
+        const double overlap = area(region->fill_expolygons) - area(region->fill_no_overlap_expolygons);
+        if (region->region().config().localized_shrinkage_strategy.value == LocalizedShrinkageStrategy::StrengthPreserving)
+            CHECK(overlap > 0.);
+        else
+            CHECK(overlap < 0.);
+    }
 }
 
 // Sets the given overhang speed-up setting to the default or, if `other`, to another value at the inner wall's nozzle.

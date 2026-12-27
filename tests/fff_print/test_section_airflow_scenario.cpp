@@ -6,6 +6,7 @@
 #include "libslic3r/SectionThermalAssembly.hpp"
 #include "libslic3r/SectionIntegration.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/ThermalDeposition.hpp"
@@ -142,9 +143,6 @@ TEST_CASE("Airflow scenario attachment bounds schedules and propagates cancellat
 TEST_CASE("Parsed fan changes drive explicit section cooling without changing deposited geometry", "[SectionAirflowScenario]")
 {
     using namespace Slic3r;
-    const bool was_bbl = GCodeProcessor::s_IsBBLPrinter;
-    const ScopeGuard restore([was_bbl] { GCodeProcessor::s_IsBBLPrinter = was_bbl; });
-    GCodeProcessor::s_IsBBLPrinter = false;
     const std::vector<std::string> lines{
         "M106 S0", "G90", "M83", ";TYPE:Outer wall", ";WIDTH:2", ";HEIGHT:1",
         "G1 X1 Y1 Z1 F600", "G1 X3 Y1 E1.2 F600", "G1 X3 Y2 F600",
@@ -161,6 +159,7 @@ TEST_CASE("Parsed fan changes drive explicit section cooling without changing de
         REQUIRE(stream.good());
     }
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     processor.process_file(input.string());
     const auto& source = processor.get_result();

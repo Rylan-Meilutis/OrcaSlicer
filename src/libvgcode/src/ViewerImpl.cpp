@@ -344,6 +344,9 @@ static const std::array<Color, size_t(EGCodeExtrusionRole::COUNT)> DEFAULT_EXTRU
     {  40, 175, 225 }, // SmoothOuterWall
     {  55, 205, 125 }, // NonplanarInterlockingWall
     { 235, 135,  45 }, // ShrinkageCompensation
+    { 255,  70, 180 }, // LSeam
+    { 195, 230,  70 }, // ScarfSeam
+    { 255, 184,  42 }, // ZContouredTop
 } };
 
 static const std::array<Color, size_t(EOptionType::COUNT)> DEFAULT_OPTIONS_COLORS{ {
@@ -1626,14 +1629,7 @@ void ViewerImpl::set_tone(float exposure, float saturation)
 
 void ViewerImpl::set_view_type(EViewType type)
 {
-    if (type != m_settings.view_type && m_settings.hidden_filaments.any()) {
-        // Filament eye controls are only available in the filament legend.
-        // Do not leave other views filtered with no way to restore the paths.
-        m_settings.hidden_filaments.reset();
-        m_settings.update_enabled_entities = true;
-    }
-    m_settings.view_type = type;
-    m_settings.update_colors = true;
+    m_settings.set_view_type(type);
 }
 
 void ViewerImpl::set_time_mode(ETimeMode mode)

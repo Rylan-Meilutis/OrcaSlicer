@@ -35,6 +35,40 @@ combine Organic branches with normal columns. Mixed normal/tree jobs share a lay
 and collision planner; a Normal default retains normal columns and its material/pattern
 settings, but does not promise identical classic Grid/Snug support geometry.
 
+## Automatic painting
+
+Automatic painting samples downward-facing facets at the selected angle and skips
+contacts already supported by nearby material or the build plate. It assigns Tree
+to laterally enclosed cavity contacts and Normal to exposed contacts, independently
+of the manual brush selection. Eight horizontal ray probes just below each contact
+test the selected object's transformed model parts, including their translations,
+rotations, scaling and mirroring. At least six blocked directions and two opposing
+pairs identify an interior contact; open-bottom cavities and tunnels can qualify.
+This bounded occlusion test is not a proof of enclosure or support reachability.
+The support planner still checks branch routes and collisions.
+Sample spacing is bounded by the brush radius in world coordinates, including
+nonuniform scaling. Overlapping brush footprints cover eligible facets rather than
+leaving sparse, untyped gaps that would fall back to the configured support type.
+
+With **Fin (auto)** selected, Automatic painting marks only fin attachment
+regions. It looks for slender vertical exterior walls with a clear sampled route
+toward the bed. Legacy projects with additive automatic fins retain the combined
+pass, where Normal and Tree contacts take precedence. The fin generator checks
+entire tabs, obstacles and the printable bed before emitting any paths.
+
+Existing painted source facets retain their complete subdivision trees, including
+blockers and unpainted portions. Automatic brushes do not overwrite those facets.
+Previous automatic paint is also preserved: paint annotations do not encode how
+they were created. Erase existing paint first to reclassify those source facets.
+Analysis runs on a copied mesh in the cancellable painter worker; canceled results
+are not applied. Before applying results, the painter compares volume identities,
+mesh identities, transforms, annotation timestamps and current selector paint with
+the input snapshot. Edits made during analysis discard the result instead of being
+overwritten. Sampling streams one point at a time with cancellation checks,
+without allocating a quadratic array for large triangles. Organic styles cannot mix these support types, so Automatic painting
+explains the required project/object type or style change without modifying paint
+or presets.
+
 ## Project compatibility
 
 The support facet annotation retains its existing subdivision encoding and adds two
@@ -44,3 +78,19 @@ both typed states mapped to generic Enforce. Older readers therefore retain supp
 demand rather than misinterpreting a typed leaf. Unknown or malformed extended data
 falls back to the legacy annotation. No typed annotation means the existing support
 generation path is unchanged.
+
+The separate Fin brush requests stabilizing fins even when automatic fin placement
+is off. On an outside wall, each attachment tab must fit inside the painted
+region. Connected underside paint instead defines a bed-anchored fin whose upper
+edge follows the model, with separate body and contact gaps. A mark that cannot
+produce a grounded fin warns rather than placing one elsewhere. Fin marks are
+not normal/tree enforcers and do not change support presets. Removing the last
+mark restores the configured automatic placement behavior. See
+[Breakaway stabilizing fins](stabilizing-support-fins.md) for the clearance and
+contact rules. Normal paint is blue, Tree paint amber, and Fin paint purple. The
+swatches beside the paint choices use the same palette. Overhang highlighting
+affects only unpainted facets so it cannot obscure these assignments. Fin paint
+participates in the painter's existing undo, erase and subdivision paths.
+Its extended facet state is preserved by both 3MF formats. Legacy support annotations
+map Fin to unpainted, not Enforce, so older readers do not manufacture ordinary support
+columns in place of unsupported stabilizing fins.

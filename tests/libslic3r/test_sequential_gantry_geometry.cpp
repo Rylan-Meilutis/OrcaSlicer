@@ -6,6 +6,7 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <array>
 #include <algorithm>
+#include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
 #include <cmath>
 #include <cstddef>
@@ -25,6 +26,8 @@
 
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/SequentialGantryGeometry.hpp"
+#include "libslic3r/NonplanarCollision.hpp"
+#include "libslic3r/NonplanarSelfClearance.hpp"
 #include "libslic3r/Format/STL.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/Utils.hpp"
@@ -55,6 +58,30 @@ SequentialGantryGeometry square_toolhead(double height, double radius)
 }
 
 } // namespace
+
+TEST_CASE("Rejected moves retain their tested head band and obstacle for inspection", "[SequentialGantryGeometry][NonplanarCollision]")
+{
+    auto gantry = square_toolhead(0., .2);
+    gantry.slices.push_back({1., false, {rectangle(-2., -2., 2., 2.)}});
+    const Vec3d a(10., 5., 5.), b(10., 9., 5.);
+    std::vector<PrintedToolpathObstacle> material{obstacle(6.5, 11., 6., 11.5, 7.)};
+    const auto hit = check_nonplanar_deposition_clearance(a, b, gantry, material, .2);
+    REQUIRE(hit);
+    REQUIRE(hit.slice_index == 1);
+    const NonplanarCollision retained(a, b, gantry, hit.slice_index, material.at(hit.obstacle_index));
+    material.clear();
+    gantry.slices.clear();
+    CHECK(retained.from.isApprox(a));
+    CHECK(retained.to.isApprox(b));
+    CHECK_THAT(retained.band_height, Catch::Matchers::WithinAbs(1., 1e-8));
+    const BoundingBox head_bounds = get_extents(retained.head_band);
+    CHECK(head_bounds.min == Point::new_scale(-2., -2.));
+    CHECK(head_bounds.max == Point::new_scale(2., 2.));
+    CHECK_THAT(retained.obstacle_top, Catch::Matchers::WithinAbs(6.5, 1e-8));
+    const BoundingBox obstacle_bounds = get_extents(retained.obstacle);
+    CHECK(obstacle_bounds.min == Point::new_scale(11., 6.));
+    CHECK(obstacle_bounds.max == Point::new_scale(11.5, 7.));
+}
 
 TEST_CASE("Swept toolhead bands preserve anisotropic clearance extents", "[SequentialGantryGeometry]")
 {
@@ -107,6 +134,30 @@ TEST_CASE("Toolhead mesh hole contours remain open only while the whole sweep cl
     CHECK(check_toolhead_clearance(Vec3d(0., 0., 0.), Vec3d(6., 0., 0.), gantry, in_hole));
     CHECK(check_toolhead_clearance(Vec3d(0., 0., 0.), Vec3d(0., 0., 0.), gantry,
         std::vector<PrintedToolpathObstacle>{material(2.5)}));
+}
+
+TEST_CASE("Concave sweep reuse distinguishes each height-clipped travel interval", "[SequentialGantryGeometry][Regression]")
+{
+    SequentialGantryGeometry gantry;
+    Polygon hole = rectangle(-2., -2., 2., 2.);
+    hole.reverse();
+    gantry.slices.push_back({1., false, {rectangle(-3., -3., 3., 3.), hole}});
+    const bool descending = GENERATE(false, true);
+    const Vec3d a(0., 0., 0.), b(4., 0., 4.);
+    const auto &from = descending ? b : a;
+    const auto &to = descending ? a : b;
+    const auto bead = [](double z) {
+        return make_printed_toolpath_obstacle({Vec3d(0., -.1, z), Vec3d(0., .1, z)}, .2);
+    };
+    // The first two obstacles see the same short sweep; both stay inside
+    // the bore. The taller third bead reaches the arm of the same band.
+    std::vector<PrintedToolpathObstacle> obstacles{bead(1.5), obstacle(1.5, -.1, -.1, .1, .1)};
+    CHECK_FALSE(check_toolhead_clearance(from, to, gantry, obstacles, {}, 1e-4, .1));
+    obstacles.push_back(bead(3.3));
+    const auto collision = check_toolhead_clearance(from, to, gantry, obstacles, {}, 1e-4, .1);
+    REQUIRE(collision);
+    CHECK(collision.obstacle_index == 2);
+    CHECK(collision.slice_index == 0);
 }
 
 TEST_CASE("Reachable band prefixes preserve exact collision ordering and fallback semantics", "[SequentialGantryGeometry]")
@@ -229,6 +280,32 @@ TEST_CASE("Cached obstacle filtering preserves deposition and travel collision r
     for (int i = 0; i < 8; ++i) obstacles.push_back(obstacle(0., 100., 100., 101., 101.));
     filter.select(Vec3d(0., 0., 100.), Vec3d(1., 0., 100.), obstacles, candidates, indices);
     CHECK(indices.size() == obstacles.size());
+}
+
+TEST_CASE("A high obstacle does not widen the clearance search for low beads", "[SequentialGantryGeometry][Regression]")
+{
+    SequentialGantryGeometry gantry = square_toolhead(0., 0.54);
+    gantry.slices.push_back({2., false, {rectangle(-18., -18., 18., 18.)}});
+    // Near-equal heights may arrive in the opposite order; this must not
+    // break the auxiliary Z index or change the reported slice identity.
+    gantry.slices.push_back({2. - 0.5 * EPSILON, false, {rectangle(-22., -22., 22., 22.)}});
+    ToolheadObstacleBroadphase filter(gantry);
+    const std::vector<PrintedToolpathObstacle> obstacles{
+        obstacle(1.5, 10., 0., 11., 1.), obstacle(4., 20., 0., 21., 1.),
+        obstacle(1.5, 0., 0., 1., 1.), obstacle(1.6, -12., 0., -11., 1.)};
+    std::vector<const PrintedToolpathObstacle *> candidates;
+    std::vector<size_t> indices;
+    const Vec3d start(0., 0., 1.5), end(1., 0., 1.);
+    filter.select(start, end, obstacles, candidates, indices);
+    REQUIRE(indices.size() == 2);
+    CHECK(indices[0] == 1);
+    CHECK(indices[1] == 2);
+    const auto exhaustive = check_nonplanar_deposition_clearance(start, end, gantry, obstacles, 0.2);
+    const auto pruned = check_nonplanar_deposition_clearance(start, end, gantry, candidates, 0.2);
+    REQUIRE(exhaustive);
+    REQUIRE(pruned);
+    CHECK(indices.at(pruned.obstacle_index) == exhaustive.obstacle_index);
+    CHECK(pruned.slice_index == exhaustive.slice_index);
 }
 
 TEST_CASE("Height indexed obstacle queries preserve source order across descending paths", "[SequentialGantryGeometry][Regression]")
@@ -553,6 +630,41 @@ TEST_CASE("Every bundled gantry model supplies analyzed non-planar geometry",
     }
 }
 
+TEST_CASE("Voron reference geometry requires explicit selection and centers the assembled nozzle",
+          "[SequentialGantryGeometry][VoronReference][Regression]")
+{
+    struct ResourcesDirGuard {
+        std::string original = resources_dir();
+        ~ResourcesDirGuard() { set_resources_dir(original); }
+    } resources_dir_guard;
+    const boost::filesystem::path source_root =
+        boost::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+    set_resources_dir((source_root / "resources").string());
+    FullPrintConfig config;
+    for (const char *notes : {"", "Voron 2.4", "Stealthburner CW2.5 Revo Voron"}) {
+        config.printer_notes.value = notes;
+        CHECK(load_sequential_gantry_geometry(config).empty());
+    }
+    config.sequential_print_gantry_model.value =
+        "builtin:voron_stealthburner_CW2.5_RevoVoron_MGN12_330mm_conservative_reference.stl";
+    const auto geometry = load_sequential_gantry_geometry(config);
+    REQUIRE_FALSE(geometry.empty());
+    CHECK(geometry.validation_error().empty());
+    REQUIRE(boost::filesystem::file_size(geometry.model_path) < 500000);
+    REQUIRE_FALSE(geometry.slices.front().polygons.empty());
+    const auto tip = get_extents(geometry.slices.front().polygons);
+    CHECK_THAT(geometry.slices.front().height, Catch::Matchers::WithinAbs(0., EPSILON));
+    CHECK_THAT(unscale<double>(tip.min.x() + tip.max.x()), Catch::Matchers::WithinAbs(0., 0.002));
+    CHECK_THAT(unscale<double>(tip.min.y() + tip.max.y()), Catch::Matchers::WithinAbs(0., 0.002));
+    // Fine tip sections must not become a whole-head rectangular exclusion.
+    CHECK(unscale<double>(tip.size().x()) < 1.2);
+    CHECK(unscale<double>(tip.size().y()) < 1.2);
+    // Fixed-X rail reach covers the entire reference span in either direction.
+    CHECK(geometry.maximum_xy_reach() >= 330.);
+    CHECK(geometry.clearance_reach().x() < 100.);
+    CHECK(geometry.clearance_reach().y() > 70.);
+}
+
 TEST_CASE("A user gantry STL is converted into conservative collision bands",
           "[SequentialGantryGeometry][Regression]")
 {
@@ -582,6 +694,25 @@ TEST_CASE("A user gantry STL is converted into conservative collision bands",
     CHECK_THAT(gantry.maximum_xy_reach(0.001),
                Catch::Matchers::WithinAbs(0.2, 0.01));
     CHECK(gantry.maximum_xy_reach(0.2) > 10.);
+}
+
+TEST_CASE("Dimensioned rectangles share head and gantry clearance without widening low paths",
+          "[SequentialGantryGeometry]")
+{
+    FullPrintConfig config;
+    config.sequential_print_gantry_geometry.value = R"({"slices":[
+        {"height":0,"polygons":["-1,-1;1,-1;1,1;-1,1"]},
+        {"height":4,"polygons":["-12,-8;16,-8;16,10;-12,10"]},
+        {"height":25,"type":"box","polygons":["-200,-5;200,-5;200,5;-200,5"]}
+    ]})";
+    const auto geometry = load_sequential_gantry_geometry(config);
+    REQUIRE(geometry.slices.size() == 3);
+    CHECK_THAT(geometry.clearance_reach().x(), Catch::Matchers::WithinAbs(16., EPSILON));
+    CHECK_THAT(geometry.first_box_height(), Catch::Matchers::WithinAbs(25., EPSILON));
+    const Vec3d start(0., 0., 1.), end(1., 0., 1.);
+    CHECK_FALSE(check_toolhead_clearance(start, end, geometry, {obstacle(3., 6., -1., 7., 1.)}));
+    CHECK(check_toolhead_clearance(start, end, geometry, {obstacle(6., 6., -1., 7., 1.)}));
+    CHECK(check_toolhead_clearance(start, end, geometry, {obstacle(30., 60., -1., 61., 1.)}));
 }
 
 TEST_CASE("An unrecognized printer profile automatically analyzes its gantry STL",
@@ -764,6 +895,7 @@ TEST_CASE("Self prefix broadphase preserves exact near contact decisions and ide
     // query to include the entire long, distant prefix.
     gantry.slices.push_back(square_toolhead(20., 500.).slices.front());
     const double width = 0.4, layer_height = 0.2;
+    const NonplanarSelfClearance prepared(gantry);
     for (double end_x : {-1., 0., 2., 1001.})
         for (double end_y : {0., 0.739998, 0.74, 0.740002, 1.24})
             for (double end_z : {0.7999, 0.959999, 0.96, 0.960001, 1.0001, 1.2}) {
@@ -781,12 +913,18 @@ TEST_CASE("Self prefix broadphase preserves exact near contact decisions and ide
                 }
                 size_t actual_segment = 0;
                 const auto actual = check_toolpath_self_clearance(points, width, gantry, layer_height, &actual_segment);
+                size_t reused_segment = 99;
+                const auto reused = prepared.check(points, width, layer_height, &reused_segment);
                 CAPTURE(end_x, end_y, end_z);
                 CHECK(bool(actual) == bool(expected));
                 CHECK(actual_segment == expected_segment);
+                CHECK(bool(reused) == bool(expected));
+                CHECK(reused_segment == expected_segment);
                 if (expected) {
                     CHECK(actual.obstacle_index == expected.obstacle_index);
                     CHECK(actual.slice_index == expected.slice_index);
+                    CHECK(reused.obstacle_index == expected.obstacle_index);
+                    CHECK(reused.slice_index == expected.slice_index);
                 }
             }
 }
@@ -810,6 +948,82 @@ TEST_CASE("Nonplanar deposition contact never relaxes upper gantry clearance", "
     const PrintedToolpathObstacle excessive_tip_contact = obstacle(1.05, 4.5, -0.1, 5.5, 0.1);
     CHECK(check_nonplanar_deposition_clearance(start, end, gantry,
         std::vector<PrintedToolpathObstacle>{excessive_tip_contact}, 0.2));
+}
+
+TEST_CASE("Sloped bead Z pruning retains deposition and negative-clearance boundaries",
+          "[SequentialGantryGeometry][Regression]")
+{
+    const auto gantry = square_toolhead(0., 0.25);
+    for (double contact : {-0.02, 0., 0.01, 0.04})
+        for (double delta : {-0.005, -0.00001, 0.00001, 0.005})
+            for (bool reverse : {false, true}) {
+                CAPTURE(contact, delta, reverse);
+                const double z = 1. + contact + delta;
+                auto bead = make_printed_toolpath_obstacle({Vec3d(-1., 0., z), Vec3d(1., 0., z)}, .4);
+                bead.centerline_z = {z, z};
+                auto flat = bead;
+                flat.centerline_z.clear();
+                Vec3d start(0., 0., 1.), end(0., 0., 1.3);
+                if (reverse) std::swap(start, end);
+                const auto collides = [&](const PrintedToolpathObstacle &obstacle) {
+                    const std::vector<PrintedToolpathObstacle> obstacles{obstacle};
+                    return contact > 0. ? bool(check_nonplanar_deposition_clearance(start, end, gantry, obstacles, contact)) :
+                        bool(check_toolhead_clearance(start, end, gantry, obstacles, {}, contact));
+                };
+                CHECK(collides(bead) == collides(flat));
+                CHECK(collides(bead) == (delta > 0.));
+            }
+}
+
+TEST_CASE("Affine bead clearance agrees with the constant height capsule reference",
+          "[SequentialGantryGeometry][Regression]")
+{
+    // Clearing centerline_z selects the independent constant-height capsule
+    // predicate. Vary tool Z so the affine test still clips its parameter square.
+    Polygons shapes{rectangle(-2., -2., 2., 2.)};
+    Polygon hole = rectangle(-1., -1., 1., 1.);
+    hole.reverse();
+    const Polygons concave{Polygon::new_scale({{-2., -2.}, {2., -2.},
+        {2., -1.}, {-1., -1.}, {-1., 2.}, {-2., 2.}})};
+    const std::vector<Polygons> bands{shapes, {shapes.front(), hole}, concave};
+    std::mt19937 random(2183);
+    std::uniform_real_distribution<double> xy(-5., 5.);
+    for (const Polygons &band : bands) {
+        auto gantry = square_toolhead(0., 2.);
+        gantry.slices.front().polygons = band;
+        for (int sample = 0; sample < 100; ++sample) {
+            const Vec3d start(xy(random), xy(random), sample % 2 ? 0.8 : 1.2);
+            const Vec3d end(xy(random), xy(random), sample % 3 ? 0.9 : 1.3);
+            const Vec3d a(xy(random), xy(random), 1.);
+            const Vec3d b(xy(random), xy(random), 1.);
+            auto affine = make_printed_toolpath_obstacle({a, b}, 0.4);
+            affine.centerline_z = {a.z(), b.z()};
+            auto constant = affine;
+            constant.centerline_z.clear();
+            // The affine conversion explicitly pads two integer units. These
+            // continuous random cases avoid that tiny boundary ambiguity.
+            const auto expected = check_toolhead_clearance(start, end, gantry,
+                std::vector<PrintedToolpathObstacle>{constant});
+            const auto actual = check_toolhead_clearance(start, end, gantry,
+                std::vector<PrintedToolpathObstacle>{affine});
+            CAPTURE(sample, start, end);
+            CHECK(bool(actual) == bool(expected));
+        }
+    }
+    // Physical round-bead contact must survive integer-coordinate rounding.
+    const auto gantry = square_toolhead(0., 1.);
+    auto touching = make_printed_toolpath_obstacle(
+        {Vec3d(-0.5, 1.2, 1.), Vec3d(0.5, 1.2, 1.)}, 0.4);
+    touching.centerline_z = {1., 1.};
+    CHECK(check_toolhead_clearance(Vec3d(0., 0., 0.8), Vec3d(0., 0., 0.8),
+        gantry, std::vector<PrintedToolpathObstacle>{touching}));
+    // Public callers may request negative clearance. Preserve the original
+    // squared-reach semantics rather than using a negative rejection bound.
+    auto negative_reach = make_printed_toolpath_obstacle(
+        {Vec3d(-0.5, 1.1, 1.), Vec3d(0.5, 1.1, 1.)}, 0.4);
+    negative_reach.centerline_z = {1., 1.};
+    CHECK(check_toolhead_clearance(Vec3d(0., 0., 0.8), Vec3d(0., 0., 0.8),
+        gantry, std::vector<PrintedToolpathObstacle>{negative_reach}, {}, 1e-4, -0.4));
 }
 
 TEST_CASE("Only upward departures from validated extrusion endpoints can separate from fresh tip contact", "[SequentialGantryGeometry]")
@@ -880,6 +1094,53 @@ TEST_CASE("Sloped bead bounds preserve exact clearance decisions", "[SequentialG
     CHECK(saw_clearance);
 }
 
+TEST_CASE("Cached sloped sweep bounds retain the first obstructing bead and head band",
+          "[SequentialGantryGeometry][Regression]")
+{
+    auto gantry = square_toolhead(0., .25);
+    gantry.slices.push_back({.4, false, {rectangle(4., -.5, 5., .5)}});
+    if (GENERATE(false, true))
+        gantry.slices.back().polygons.push_back(rectangle(-5., -.5, -4., .5));
+    const auto bead = [](double x) {
+        return make_printed_toolpath_obstacle({Vec3d(x, -.3, 1.8), Vec3d(x, .3, 1.9)}, .4);
+    };
+    const double margin = GENERATE(0., .125);
+    const double gap = GENERATE(1.e-6, 1.e-4);
+    // First populate both band caches on a distant miss and a bead in
+    // the gap. The third bead grazes the shroud within roundoff or clears
+    // it, in which case the fourth is the first collision, with the tip.
+    const std::vector<PrintedToolpathObstacle> bounded{
+        bead(-30.), bead(2.), bead(5. + .2 + margin + gap), bead(0.)};
+    auto reference = bounded;
+    for (auto &b : reference) b.bbox.defined = false;
+    const Vec3d from(0., -1., 1.), to(0., 1., 1.1);
+    const auto exact = check_toolhead_clearance(from, to, gantry, reference, {}, 1.e-4, margin);
+    const auto cached = check_toolhead_clearance(from, to, gantry, bounded, {}, 1.e-4, margin);
+    REQUIRE(exact);
+    REQUIRE(cached);
+    CHECK(exact.obstacle_index == (gap < 2. * SCALING_FACTOR ? 2 : 3));
+    CHECK(cached.obstacle_index == exact.obstacle_index);
+    CHECK(cached.slice_index == exact.slice_index);
+}
+
+TEST_CASE("Long sloped contours retain local contact and crossing moves", "[SequentialGantryGeometry][Regression]")
+{
+    const auto gantry = square_toolhead(0., 0.5);
+    const std::vector<PrintedToolpathObstacle> contour{make_printed_toolpath_obstacle(
+        {Vec3d(-100., -100., 2.), Vec3d(100., -100., 2.2), Vec3d(100., 100., 2.4),
+         Vec3d(-100., 100., 2.2), Vec3d(-100., -100., 2.)}, 0.4)};
+    // Aggregate bounds surround the head, but none of the distant edges do.
+    CHECK_FALSE(check_toolhead_clearance(Vec3d(0., 0., 1.), Vec3d(1., 1., 1.), gantry, contour));
+    for (double y : {-100.7, -100., -99.3}) {
+        CAPTURE(y);
+        CHECK(check_toolhead_clearance(Vec3d(0., y, 1.), Vec3d(1., y, 1.), gantry, contour));
+    }
+    CHECK_FALSE(check_toolhead_clearance(Vec3d(0., -99.2999, 1.), Vec3d(1., -99.2999, 1.), gantry, contour));
+    // Both endpoints are remote; the swept move still crosses the bead.
+    CHECK(check_toolhead_clearance(Vec3d(0., -110., 3.), Vec3d(0., -90., 0.), gantry, contour));
+    CHECK(check_toolhead_clearance(Vec3d(0., -90., 0.), Vec3d(0., -110., 3.), gantry, contour));
+}
+
 TEST_CASE("Historical height pruning preserves travel and deposition clearance", "[SequentialGantryGeometry][Regression]")
 {
     const bool fallback = GENERATE(false, true);
@@ -919,6 +1180,47 @@ TEST_CASE("Historical height pruning preserves travel and deposition clearance",
                 check_nonplanar_deposition_clearance(start, end, gantry, candidates, 0.2));
     // The filter is per query, not destructive: a later descent sees the old layers again.
     CHECK_FALSE(obstacles.front().is_below(0.));
+}
+
+TEST_CASE("Indexed clearance can revisit earlier layers after descending", "[SequentialGantryGeometry][Regression]")
+{
+    NonplanarObstacleHistory history;
+    std::vector<PrintedToolpathObstacle> obstacles;
+    for (double z : {1., 4., 2., 8.}) {
+        obstacles.push_back(make_printed_toolpath_obstacle({Vec3d(1., 0., z), Vec3d(2., 0., z - .2)}, .45));
+        history.append_layer(obstacles);
+    }
+    CHECK(history.first_candidate(obstacles, 10.) == obstacles.size());
+    CHECK(history.first_candidate(obstacles, 4.00005) == 1);
+    CHECK(history.first_candidate(obstacles, 4.0002) == 3);
+    CHECK(history.first_candidate(obstacles, 1.) == 0);
+    CHECK(history.first_candidate(obstacles, std::numeric_limits<double>::quiet_NaN()) == 0);
+
+    obstacles.push_back(obstacles.front());
+    obstacles.back().top_z = .05; // inconsistent with the bead's centerline
+    history.append_layer(obstacles);
+    CHECK(history.first_candidate(obstacles, 100.) == 4);
+    obstacles.resize(1);
+    CHECK(history.first_candidate(obstacles, 100.) == 0);
+    history.append_layer(obstacles);
+    CHECK(history.first_candidate(obstacles, 100.) == 1);
+    history.clear();
+    CHECK(history.first_candidate(obstacles, 100.) == 0);
+}
+
+TEST_CASE("Prepared toolhead reach matches each complete geometry query", "[SequentialGantryGeometry][Regression]")
+{
+    auto head = square_toolhead(0., .5);
+    head.slices.push_back(square_toolhead(.8, 2.).slices.front());
+    head.slices.push_back(square_toolhead(.8, 3.).slices.front());
+    head.slices.push_back(square_toolhead(2., 1.).slices.front());
+    head.slices.push_back(square_toolhead(5., 20.).slices.front());
+    if (GENERATE(false, true)) std::swap(head.slices[1], head.slices.back());
+    const NonplanarSelfClearance prepared(head);
+    for (double z : {-1., 0., .79999, .8, 2., 4.9999, 5., 20., std::numeric_limits<double>::infinity()}) {
+        CAPTURE(z);
+        CHECK_THAT(prepared.maximum_xy_reach(z), Catch::Matchers::WithinAbs(head.maximum_xy_reach(z), 1e-12));
+    }
 }
 
 TEST_CASE("Historical height pruning retains uncertain bounds and contact margins", "[SequentialGantryGeometry][Regression]")

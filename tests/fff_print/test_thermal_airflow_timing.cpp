@@ -4,6 +4,7 @@
 #include "libslic3r/ThermalAirflowTiming.hpp"
 #include "libslic3r/ThermalAirflow.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Utils.hpp"
@@ -73,9 +74,6 @@ TEST_CASE("Airflow line boundaries retain all modeled durations and same-line st
 
 TEST_CASE("Airflow timing maps a matching parsed stream with arc children and a dwell", "[ThermalAirflowTiming]")
 {
-    const bool was_bbl = GCodeProcessor::s_IsBBLPrinter;
-    const ScopeGuard restore([was_bbl] { GCodeProcessor::s_IsBBLPrinter = was_bbl; });
-    GCodeProcessor::s_IsBBLPrinter = false;
     const std::vector<std::string> lines{
         "M106 S0", "G90", "M83", ";TYPE:Outer wall", ";HEIGHT:1",
         "G1 X1 Y1 Z1 F600", "G1 X3 Y1 E1.2 F600", "M106 S128", "G4 S2",
@@ -92,6 +90,7 @@ TEST_CASE("Airflow timing maps a matching parsed stream with arc children and a 
         REQUIRE(stream.good());
     }
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     processor.process_file(input.string());
     const auto& source = processor.get_result();
@@ -118,6 +117,7 @@ TEST_CASE("Airflow timing maps a matching parsed stream with arc children and a 
         REQUIRE(stream.good());
     }
     GCodeProcessor without_dwell;
+    without_dwell.set_machine(Machine::from_bambu_flag(false));
     without_dwell.apply_config(FullPrintConfig{});
     without_dwell.process_file(input.string());
     const auto faster = time_airflow_events(without_dwell.get_result(), {});
@@ -179,6 +179,7 @@ TEST_CASE("An external final G-code stream retains ordered modeled airflow timin
     REQUIRE(bytes <= max_bytes);
     const auto started = std::chrono::steady_clock::now();
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     const auto checkpoint = [&] {
         if (std::chrono::steady_clock::now() - started > std::chrono::seconds(120))
             throw std::runtime_error("External airflow timing exceeded its time budget.");
@@ -187,9 +188,6 @@ TEST_CASE("An external final G-code stream retains ordered modeled airflow timin
         if (boost::filesystem::file_size(path) != bytes || boost::filesystem::last_write_time(path) != modified)
             throw std::runtime_error("External G-code changed during airflow timing admission.");
     };
-    const bool was_bbl = GCodeProcessor::s_IsBBLPrinter;
-    const ScopeGuard restore([was_bbl] { GCodeProcessor::s_IsBBLPrinter = was_bbl; });
-    GCodeProcessor::s_IsBBLPrinter = false;
     processor.apply_config(FullPrintConfig{});
     processor.process_file(path.string(), checkpoint);
     checkpoint();

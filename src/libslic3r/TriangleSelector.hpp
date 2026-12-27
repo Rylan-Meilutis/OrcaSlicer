@@ -29,6 +29,7 @@ enum class EnforcerBlockerType : int8_t {
     // Typed support enforcers use the same extended encoding as filament states.
     NORMAL_SUPPORT = 3,
     TREE_SUPPORT = 4,
+    FIN_SUPPORT = 5,
     // For the fuzzy skin, we use just two values (NONE and FUZZY_SKIN).
     FUZZY_SKIN = ENFORCER,
     // States 3..17 are serialized into 6 bits using a 2 bit prefix code; states 18 and above use

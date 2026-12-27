@@ -2338,6 +2338,8 @@ public:
         printer_agent_select,
         // A complete numeric curve edited through a dialog, independent of extruder count.
         curve,
+        // Floating-point input with an Auto checkbox; zero is the automatic sentinel.
+        f_auto,
     };
 
 	// Identifier of this option. It is stored here so that it is accessible through the by_serialization_key_ordinal map.

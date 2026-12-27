@@ -46,6 +46,9 @@ struct SettingsFactory
     // get_options() for an FFF printer, which reads no printer: the region settings for a part or modifier, and the
     // object settings too for an object.
     static std::vector<std::string>             get_fff_options(bool is_part);
+    // A segment's build direction belongs to its volume, not to the assembly
+    // or to a height range measured in the original world-Z frame.
+    static bool is_part_only_option(const std::string& key) { return key == "layer_rotation_b" || key == "layer_rotation_c"; }
     // Options of this category are not offered to objects (is_object_settings) or to parts and
     // modifiers: internal options without a category, and per-feature filaments with one filament.
     static bool                                 is_improper_category(const std::string& category, int filaments_cnt, bool is_object_settings = true);

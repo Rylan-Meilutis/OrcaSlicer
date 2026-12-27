@@ -15,6 +15,8 @@
 #include "Flashforge.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/WarpMitigation.hpp"
+#include "libslic3r/NonplanarCollision.hpp"
+#include "libslic3r/NonplanarTopSlice.hpp"
 #include "libslic3r_version.h"
 
 #include <boost/assert/source_location.hpp>
@@ -210,6 +212,7 @@
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/SlicingTimeEstimator.hpp"
 #include "libslic3r/SLAPrint.hpp"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/PresetBundle.hpp"
@@ -337,6 +340,8 @@
 #include "PhysicalPrinterDialog.hpp"
 #include "PrintHostDialogs.hpp"
 #include "PlateSettingsDialog.hpp"
+#include "BedSurfaceDialog.hpp"
+#include "libslic3r/BedSurface.hpp"
 #include "DailyTips.hpp"
 #include "CreatePresetsDialog.hpp"
 #include "FileArchiveDialog.hpp"
@@ -504,13 +509,19 @@ public:
         note->Wrap(FromDIP(480));
         layout->Add(note, 0, wxEXPAND | wxALL, FromDIP(12));
         m_options = std::make_unique<ConfigOptionsGroup>(this, _L("Plate overrides"), &edited);
-        for (const char *key : {"automatic_warp_mitigation", "brim_type", "brim_width", "brim_object_gap"})
+        for (const char *key : {"automatic_warp_mitigation", "warp_anchor_brim", "brim_type", "brim_width", "brim_object_gap"})
             m_options->append_single_option_line(key);
         m_options->activate();
         m_options->reload_config();
+        const auto sync_anchor = [this] {
+            if (auto *field = m_options->get_field("warp_anchor_brim"))
+                field->toggle(edited.opt_bool("automatic_warp_mitigation"));
+        };
+        m_options->m_on_change = [sync_anchor](const auto &, const auto &) { sync_anchor(); };
+        sync_anchor();
         layout->Add(m_options->sizer, 0, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(12));
         auto *minimum = new wxStaticText(this, wxID_ANY,
-            _L("With Auto enabled, brim width is a minimum: Auto may increase it and add outer coverage while retaining mouse ears. Disable Auto here to use fully manual brim settings."));
+            _L("Auto treats the width as a minimum and can add outer coverage while retaining mouse ears. Anchoring closes the outer gap on eligible ABS and ASA parts and can make removal harder. Turn Auto off for manual brim settings."));
         minimum->Wrap(FromDIP(480));
         layout->Add(minimum, 0, wxEXPAND | wxALL, FromDIP(12));
         auto *buttons = new DialogButtons(this, {"OK", "Cancel"});
@@ -536,6 +547,43 @@ protected:
 private:
     std::unique_ptr<ConfigOptionsGroup> m_options;
 };
+
+void request_plate_mitigations(Plater *plater)
+{
+    if (!plater || !plater->get_partplate_list().get_plate_count()) return;
+    auto *plate = plater->get_partplate_list().get_curr_plate();
+    if (!plate) return;
+    plater->CallAfter([plater, plate] {
+        if (wxGetApp().is_closing() || plater->only_gcode_mode()) return;
+        auto &plates = plater->get_partplate_list();
+        if (!plates.get_plate_count() || plates.get_curr_plate() != plate) return;
+        DynamicPrintConfig initial = wxGetApp().preset_bundle->full_config();
+        initial.apply(*plate->config());
+        // Match Print::apply rather than displaying the preset's inputs
+        // as if they were the generated Auto settings. Only user edits
+        // below are persisted, never this derived configuration.
+        resolve_project_filament_bindings(initial, project_default_filament(plater->model()));
+        if (initial.opt_bool("automatic_warp_mitigation"))
+            apply_warp_mitigations(initial, assess_warp_risk(initial, plater->model()));
+        AutoMitigationDialog dialog(&plater->sidebar(), initial);
+        wxWeakRef<Plater> alive(plater);
+        if (dialog.ShowModal() != wxID_OK || !alive || wxGetApp().is_closing()) return;
+        // A nested modal loop must not redirect edits to another plate.
+        if (!plates.get_plate_count() || plates.get_curr_plate() != plate) return;
+        // Persist only edits, not the generated settings displayed by Auto.
+        // Disabling Auto must reveal the existing manual configuration again.
+        const auto changed = initial.diff(dialog.edited);
+        if (changed.empty()) return;
+        plater->take_snapshot(_u8L("Adjust active-plate auto mitigations"));
+        plate->config()->apply_only(dialog.edited, changed);
+        plate->update_slice_result_valid_state(false);
+        plater->set_plater_dirty(true);
+        plater->update_project_dirty_from_presets();
+        for (const auto &key : changed)
+            plater->config_change_notification(*plate->config(), key);
+        plater->update();
+    });
+}
 
 class ToolMappingDialog final : public DPIDialog
 {
@@ -1343,6 +1391,7 @@ static std::map<BedType, std::string> bed_type_thumbnails = {
     {BedType::btPC,        "bed_cool"           },
     {BedType::btEP,        "bed_engineering"    },
     {BedType::btPEI,       "bed_high_templ"     },
+    {BedType::btSatin,     "bed_high_templ"     },
     {BedType::btPTE,       "bed_pei"            },
     {BedType::btPCT,       "bed_pei_cool"       },
     {BedType::btSuperTack, "bed_cool_supertack" }
@@ -1872,6 +1921,15 @@ struct Sidebar::priv
     wxBoxSizer *sizer_filaments = nullptr;
     wxPanel *area_bindings_panel = nullptr;
     ComboBox *project_print_order = nullptr;
+    ComboBox *active_plate_bed = nullptr;
+    Button *edit_bed_surfaces = nullptr;
+    std::vector<BedSurfaceChoice> available_surfaces;
+    std::string displayed_surface;
+    std::string displayed_surface_printer;
+    BedType displayed_local_bed = btCount;
+    std::vector<BedType> active_plate_choices;
+    BedType displayed_project_bed = btCount;
+    bool bed_choices_enabled = false;
     std::map<std::string, ::ComboBox *> project_support_choices;
     std::map<std::string, std::vector<std::string>> project_support_values;
     Button *project_support_reset_objects = nullptr;
@@ -2310,7 +2368,7 @@ struct DynamicFilamentList : DynamicList
         // still listed and sends a vanished slot to the fallback below.
         int old_slot = old_index >= 0 && old_index < int(slot_map.size()) ? slot_map[old_index] : -1;
         cb->Clear();
-        cb->Append(_L("Default"));
+        cb->Append(c->m_opt_id == "support_fin_filament" ? _L("Use support base filament") : _L("Default"));
         for (auto i : items) {
             cb->Append(i.first, i.second ? *i.second : wxNullBitmap);
         }
@@ -3865,11 +3923,30 @@ void Sidebar::update_sync_ams_btn_enable(wxUpdateUIEvent &e)
      }
  }
 
+static void set_active_plate_surface(Plater *plater, BedType type, const std::string &snapshot = {})
+{
+    auto *plate = plater->get_partplate_list().get_curr_plate();
+    if (!plate || (plate->get_bed_type() == type && bed_surface_snapshot(*plate->config()) == snapshot))
+        return;
+    plater->take_snapshot(_u8L("Change active plate surface"));
+    plate->set_bed_type(type);
+    if (!snapshot.empty()) {
+        plate->config()->set_key_value(bed_surface_key, new ConfigOptionString(snapshot));
+        plate->update_slice_result_valid_state(false);
+    }
+    plater->update_project_dirty_from_presets();
+    plater->set_plater_dirty(true);
+    plater->config_change_notification(*plate->config(), "curr_bed_type");
+    plater->update();
+    wxGetApp().obj_list()->update_selections();
+}
+
 Sidebar::Sidebar(Plater *parent)
     : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxSize(39 * wxGetApp().em_unit(), -1)), p(new priv(parent))
 {
     Choice::register_dynamic_list("support_filament", &dynamic_physical_filament_list);
     Choice::register_dynamic_list("support_interface_filament", &dynamic_physical_filament_list);
+    Choice::register_dynamic_list("support_fin_filament", &dynamic_physical_filament_list);
     for (const char *key : feature_filament_keys)
         Choice::register_dynamic_list(key, &dynamic_filament_list);
     dynamic_explicit_filament_list.allow_per_print = false;
@@ -4253,13 +4330,15 @@ Sidebar::Sidebar(Plater *parent)
         std::string str_bed_type = app_config->get("curr_bed_type");
         int bed_type_value = atoi(str_bed_type.c_str());
         // hotfix: btDefault is added as the first one in BedType, and app_config should not be btDefault
-        if (bed_type_value == 0) {
+        if (bed_type_value <= btDefault || bed_type_value >= btCount) {
             app_config->set("curr_bed_type", "1");
             bed_type_value = 1;
         }
 
-        int bed_type_idx = bed_type_value - 1;
-        p->combo_printer_bed->Select(bed_type_idx);
+        const auto selected = std::find(m_cur_combox_bed_types.begin(), m_cur_combox_bed_types.end(), bed_type_value);
+        if (!m_cur_combox_bed_types.empty())
+            p->combo_printer_bed->SetSelection(selected == m_cur_combox_bed_types.end() ? 0 :
+                                              int(selected - m_cur_combox_bed_types.begin()));
 
         auto& project_config = wxGetApp().preset_bundle->project_config;
         /*const t_config_enum_values* keys_map = print_config_def.get("curr_bed_type")->enum_keys_map;
@@ -4681,47 +4760,64 @@ Sidebar::Sidebar(Plater *parent)
         project_sizer->Add(adjust_mitigations, 0, wxEXPAND | wxALL, FromDIP(8));
         adjust_mitigations->Bind(wxEVT_BUTTON, [this](wxCommandEvent &event) {
             event.Skip();
-            CallAfter([this] {
-                if (wxGetApp().is_closing() || p->plater->only_gcode_mode()) return;
-                auto &plates = p->plater->get_partplate_list();
-                auto *plate = plates.get_curr_plate();
-                if (!plate) return;
-                DynamicPrintConfig initial = wxGetApp().preset_bundle->full_config();
-                initial.apply(*plate->config());
-                // Match Print::apply rather than displaying the preset's inputs
-                // as if they were the generated Auto settings. Only user edits
-                // below are persisted, never this derived configuration.
-                resolve_project_filament_bindings(initial, project_default_filament(p->plater->model()));
-                if (initial.opt_bool("automatic_warp_mitigation"))
-                    apply_warp_mitigations(initial, assess_warp_risk(initial, p->plater->model()));
-                AutoMitigationDialog dialog(this, initial);
-                wxWeakRef<Sidebar> alive(this);
-                if (dialog.ShowModal() != wxID_OK || !alive || wxGetApp().is_closing()) return;
-                // A nested modal loop must not redirect edits to another plate.
-                if (plates.get_curr_plate() != plate) return;
-                // Persist only edits, not the generated settings displayed by Auto.
-                // Disabling Auto must reveal the existing manual configuration again.
-                const auto changed = initial.diff(dialog.edited);
-                if (changed.empty()) return;
-                p->plater->take_snapshot(_u8L("Adjust active-plate auto mitigations"));
-                plate->config()->apply_only(dialog.edited, changed);
-                plate->update_slice_result_valid_state(false);
-                p->plater->set_plater_dirty(true);
-                p->plater->update_project_dirty_from_presets();
-                for (const auto &key : changed)
-                    p->plater->config_change_notification(*plate->config(), key);
-                p->plater->update();
-            });
+            request_plate_mitigations(p->plater);
         });
         p->project_settings_toggle->Bind(wxEVT_BUTTON, [this, project_content](wxCommandEvent &) {
             project_content->CallAfter([this, project_content] {
                 const bool expanded = !project_content->IsShown();
+                if (expanded)
+                    update_active_plate_bed_type();
                 project_content->Show(expanded);
                 p->project_settings_toggle->SetIcon(expanded ? "collapse_btn" : "expand_btn");
                 p->scrolled->Layout();
                 p->scrolled->FitInside();
                 Layout();
             });
+        });
+        auto *bed_row = new wxBoxSizer(wxHORIZONTAL);
+        bed_row->Add(new wxStaticText(project_content, wxID_ANY, _L("Active plate surface")),
+                     1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+        p->active_plate_bed = new ComboBox(project_content, wxID_ANY, wxEmptyString, wxDefaultPosition,
+                                           wxDefaultSize, 0, nullptr, wxCB_READONLY);
+        p->active_plate_bed->SetName("active_plate_bed_type");
+        p->active_plate_bed->GetDropDown().SetUseContentWidth(true);
+        bed_row->Add(p->active_plate_bed, 1, wxEXPAND);
+        project_sizer->Add(bed_row, 0, wxEXPAND | wxALL, FromDIP(8));
+        p->active_plate_bed->Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent &event) {
+            // A plate can also change through the plate manager, undo or the object list.
+            if (p->active_plate_bed->IsShownOnScreen())
+                update_active_plate_bed_type();
+            event.Skip();
+        });
+        p->active_plate_bed->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent &event) {
+            event.Skip();
+            const int selected = p->active_plate_bed->GetSelection();
+            if (selected < 0)
+                return;
+            if (size_t(selected) < p->available_surfaces.size()) {
+                // Changing the plate may synchronously rebuild the list.
+                const auto sheet = p->available_surfaces[selected];
+                set_active_plate_surface(p->plater, sheet.base, sheet.snapshot);
+            }
+            update_active_plate_bed_type();
+        });
+        p->edit_bed_surfaces = new Button(project_content, _L("Manage build surfaces…"));
+        p->edit_bed_surfaces->SetName("manage_build_surfaces");
+        p->edit_bed_surfaces->SetStyle(ButtonStyle::Regular, ButtonType::Parameter);
+        project_sizer->Add(p->edit_bed_surfaces, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
+        p->edit_bed_surfaces->Bind(wxEVT_BUTTON, [this](wxCommandEvent &event) {
+            event.Skip();
+            auto *plate = p->plater->get_partplate_list().get_curr_plate();
+            if (!plate || !wxGetApp().mainframe)
+                return;
+            const auto bases = p->bed_choices_enabled ? m_cur_combox_bed_types : std::vector<BedType>{};
+            const auto sheet = edit_bed_surface(wxGetApp().mainframe, bases, bed_surface_snapshot(*plate->config()));
+            if (wxGetApp().is_closing())
+                return;
+            p->displayed_project_bed = btCount;
+            if (sheet && plate == p->plater->get_partplate_list().get_curr_plate())
+                set_active_plate_surface(p->plater, sheet->base, sheet->serialize());
+            update_active_plate_bed_type();
         });
         auto *order_row = new wxBoxSizer(wxHORIZONTAL);
         order_row->Add(new wxStaticText(project_content, wxID_ANY, _L("Project print order")),
@@ -4767,13 +4863,13 @@ Sidebar::Sidebar(Plater *parent)
                 const std::string value = values[selected];
                 auto &plates = p->plater->get_partplate_list();
                 if (key == "support_style" && !value.empty() && value != "default") {
-                    const bool tree_style = value != "grid" && value != "snug";
+                    const auto style = static_cast<SupportMaterialStyle>(ConfigOptionEnum<SupportMaterialStyle>::get_enum_values().at(value));
                     const auto &profile = wxGetApp().preset_bundle->prints.get_edited_preset().config;
                     for (int i = 0; i < plates.get_plate_count(); ++i) {
                         const auto *type = plates.get_plate(i)->config()->option("support_type");
                         if (!type) type = profile.option("support_type");
-                        if (is_tree(static_cast<SupportType>(type->getInt())) != tree_style) {
-                            show_info(this, _L("Choose a matching project support type first: Normal for Grid or Snug, and Tree for Organic, Slim, Strong or Hybrid."), _L("Support style"));
+                        if (!support_style_matches_type(static_cast<SupportType>(type->getInt()), style)) {
+                            show_info(this, _L("Choose a matching project support type first. Normal uses Grid or Snug, Tree uses Organic, Slim, Strong or Hybrid, and Fin uses the default style."), _L("Support style"));
                             update_area_bindings();
                             return;
                         }
@@ -4786,12 +4882,15 @@ Sidebar::Sidebar(Plater *parent)
                     else plate->config()->set_deserialize_strict(key, value);
                     if (key == "support_type") {
                         const auto &profile = wxGetApp().preset_bundle->prints.get_edited_preset().config;
+                        if (!value.empty() && profile.opt_bool("support_stabilizing_fins"))
+                            plate->config()->set_key_value("support_stabilizing_fins", new ConfigOptionBool(false));
+                        else
+                            plate->config()->erase("support_stabilizing_fins");
                         const auto *type = plate->config()->option("support_type");
                         const auto *style = plate->config()->option("support_style");
                         if (!type) type = profile.option("support_type");
                         if (style && style->getInt() != smsDefault) {
-                            const bool tree_style = style->getInt() != smsGrid && style->getInt() != smsSnug;
-                            if (is_tree(static_cast<SupportType>(type->getInt())) != tree_style)
+                            if (!support_style_matches_type(static_cast<SupportType>(type->getInt()), static_cast<SupportMaterialStyle>(style->getInt())))
                                 plate->config()->set_key_value("support_style", new ConfigOptionEnum<SupportMaterialStyle>(smsDefault));
                         }
                     }
@@ -4813,7 +4912,7 @@ Sidebar::Sidebar(Plater *parent)
             size_t object_index = 0;
             for (ModelObject *object : p->plater->model().objects) {
                 DynamicPrintConfig config = object->config.get();
-                for (const char *key : {"enable_support", "support_type", "support_style"}) config.erase(key);
+                for (const char *key : {"enable_support", "support_type", "support_style", "support_stabilizing_fins"}) config.erase(key);
                 object->config.assign_config(config);
                 wxGetApp().obj_list()->update_info_items(object_index++);
             }
@@ -4963,7 +5062,12 @@ Sidebar::Sidebar(Plater *parent)
                 }
                 auto *slots = bundle->project_config.option<ConfigOptionInts>("project_filament_bindings", true);
                 slots->values.resize(project_filament_role_keys().size(), 0);
-                slots->values[i] = std::max(0, choice->GetSelection());
+                int selection = std::max(0, choice->GetSelection());
+                if (key == "support_fin_filament" && selection > 0) {
+                    const auto physical = bundle->physical_filament_config_indices();
+                    selection = size_t(selection) <= physical.size() ? int(physical[selection - 1]) + 1 : 0;
+                }
+                slots->values[i] = selection;
                 p->plater->on_config_change(bundle->full_config());
                 p->plater->update_project_dirty_from_presets();
                 p->plater->update();
@@ -5657,8 +5761,10 @@ void Sidebar::update_presets_from_to(Slic3r::Preset::Type preset_type, std::stri
 }
 
 BedType Sidebar::get_cur_select_bed_type() {
+    if (m_cur_combox_bed_types.empty())
+        return btDefault;
     int selection = p->combo_printer_bed->GetSelection();
-    if (selection < 0 && selection >= m_cur_combox_bed_types.size()) {
+    if (selection < 0 || size_t(selection) >= m_cur_combox_bed_types.size()) {
         p->combo_printer_bed->SetSelection(0);
         selection = 0;
     }
@@ -5696,28 +5802,29 @@ bool Sidebar::reset_bed_type_combox_choices(bool is_sidebar_init)
             m_cur_image_bed_type = pm->image_bed_type;
         }
     }
-    if (m_last_combo_bedtype_count != 0 && pm) {
-        auto cur_count = (int) BedType::btCount - 1 - pm->not_support_bed_types.size();
-        if (cur_count == m_last_combo_bedtype_count) {//no change
-            return false;
-        }
-    }
     // ORCA: the order of the bed temperatures in the filament settings; the enum order is kept for saved configs
-    static const BedType bed_types_in_display_order[] = {btSuperTack, btPC, btPCT, btEP, btPEI, btPTE};
+    static const BedType bed_types_in_display_order[] = {btSuperTack, btPC, btPCT, btEP, btPEI, btSatin, btPTE};
     static_assert(std::size(bed_types_in_display_order) == btCount - 1);
     const ConfigOptionDef *bed_type_def = print_config_def.get("curr_bed_type");
-    p->combo_printer_bed->Clear();
-    m_cur_combox_bed_types.clear();
+    std::vector<BedType> available;
     if (!pm)
         m_cur_image_bed_type = "";
+    auto excluded = [&](BedType type) {
+        return pm && std::find(pm->not_support_bed_types.begin(), pm->not_support_bed_types.end(),
+                               bed_type_def->enum_labels[type - 1]) != pm->not_support_bed_types.end();
+    };
     for (BedType bed_type : bed_types_in_display_order) {
-        const std::string& label = bed_type_def->enum_labels[bed_type - 1];
-        if (pm && std::find(pm->not_support_bed_types.begin(), pm->not_support_bed_types.end(), label) != pm->not_support_bed_types.end())
+        // Bambu's plate ID table has no satin sheet.
+        if (excluded(bed_type) || (bed_type == btSatin && (excluded(btPEI) || wxGetApp().preset_bundle->is_bbl_vendor())))
             continue;
-        m_cur_combox_bed_types.emplace_back(bed_type);
-        p->combo_printer_bed->AppendString(_L(label));
+        available.push_back(bed_type);
     }
-    m_last_combo_bedtype_count = p->combo_printer_bed->GetCount();
+    if (available == m_cur_combox_bed_types)
+        return false;
+    p->combo_printer_bed->Clear();
+    m_cur_combox_bed_types = std::move(available);
+    for (BedType type : m_cur_combox_bed_types)
+        p->combo_printer_bed->AppendString(_L(bed_type_def->enum_labels[type - 1]));
     if (!is_sidebar_init) {
         p->plater->get_partplate_list().check_all_plate_local_bed_type(m_cur_combox_bed_types);
     }
@@ -6997,6 +7104,8 @@ void Sidebar::msw_rescale()
     p->single_extruder->Rescale();
     rescale_sidebar_section_header(p->project_settings_toggle);
     if (p->adjust_auto_mitigations) p->adjust_auto_mitigations->Rescale();
+    if (p->active_plate_bed) p->active_plate_bed->Rescale();
+    if (p->edit_bed_surfaces) p->edit_bed_surfaces->Rescale();
     for (const auto &entry : p->project_support_choices)
         entry.second->Rescale();
     if (p->project_support_reset_objects) p->project_support_reset_objects->Rescale();
@@ -7115,6 +7224,8 @@ void Sidebar::sys_color_changed()
             ext->sys_color_changed();
     rescale_sidebar_section_header(p->project_settings_toggle);
     if (p->adjust_auto_mitigations) p->adjust_auto_mitigations->Rescale();
+    if (p->active_plate_bed) p->active_plate_bed->Rescale();
+    if (p->edit_bed_surfaces) p->edit_bed_surfaces->Rescale();
 
     // call a kill focus event to ensure new colors applied
     for (ComboBox* combo : std::vector<ComboBox*>{p->combo_printer, p->combo_nozzle_dia, p->combo_printer_bed}){
@@ -8751,8 +8862,56 @@ void Sidebar::update_dynamic_filament_list()
     update_area_bindings();
 }
 
+void Sidebar::update_active_plate_bed_type()
+{
+    auto *choice = p->active_plate_bed;
+    if (!choice || wxGetApp().is_closing() || !wxGetApp().preset_bundle || !p->plater->get_partplate_list().get_plate_count())
+        return;
+    auto &bundle = *wxGetApp().preset_bundle;
+    const auto &printer = bundle.printers.get_edited_preset();
+    auto *plate = p->plater->get_partplate_list().get_curr_plate();
+    const bool editable = plate && printer.printer_technology() == ptFFF &&
+                          !p->plater->only_gcode_mode() && !p->plater->is_gcode_3mf();
+    if (choice->IsEnabled() != editable)
+        choice->Enable(editable);
+    if (p->edit_bed_surfaces && p->edit_bed_surfaces->IsEnabled() != editable)
+        p->edit_bed_surfaces->Enable(editable);
+    if (!editable)
+        return;
+    const bool multiple = bundle.is_bbl_vendor() || printer.config.opt_bool("support_multi_bed_types");
+    const BedType global = bundle.project_config.opt_enum<BedType>("curr_bed_type");
+    const auto snapshot = bed_surface_snapshot(*plate->config());
+    const auto model = bed_surface_printer(printer.config);
+    const BedType local = plate->get_bed_type();
+    if (p->active_plate_choices != m_cur_combox_bed_types || p->displayed_project_bed != global ||
+        p->displayed_local_bed != local || p->displayed_surface != snapshot || p->displayed_surface_printer != model ||
+        p->bed_choices_enabled != multiple || choice->GetCount() == 0) {
+        p->displayed_surface = snapshot;
+        p->displayed_surface_printer = model;
+        p->active_plate_choices = m_cur_combox_bed_types;
+        p->displayed_project_bed = global;
+        p->displayed_local_bed = local;
+        p->bed_choices_enabled = multiple;
+        const auto bases = multiple ? m_cur_combox_bed_types : std::vector<BedType>{};
+        p->available_surfaces = bed_surface_choices(bases, model, global, local, snapshot);
+        choice->Clear();
+        for (const auto &sheet : p->available_surfaces)
+            choice->Append(sheet.label);
+        choice->SetToolTip(_L("Choose a surface for this plate only. Its material offsets and adhesion data are saved in the 3MF. Enable multiple bed types in the printer settings to select a different temperature profile."));
+    }
+    for (size_t i = 0; i < p->available_surfaces.size(); ++i) {
+        const auto &sheet = p->available_surfaces[i];
+        if (sheet.base == local && sheet.snapshot == snapshot) {
+            if (choice->GetSelection() != int(i))
+                choice->SetSelection(int(i));
+            break;
+        }
+    }
+}
+
 void Sidebar::update_area_bindings()
 {
+    update_active_plate_bed_type();
     auto &support_plates = p->plater->get_partplate_list();
     if (support_plates.get_plate_count() > 0) {
         for (const auto &[key, choice] : p->project_support_choices) {
@@ -8776,13 +8935,13 @@ void Sidebar::update_area_bindings()
                 const auto *def = print_config_def.get(key);
                 for (size_t i = 0; i < def->enum_values.size(); ++i) {
                     if (key == "support_style" && def->enum_values[i] != "default") {
-                        const bool tree_style = def->enum_values[i] != "grid" && def->enum_values[i] != "snug";
+                        const auto style = static_cast<SupportMaterialStyle>(def->enum_keys_map->at(def->enum_values[i]));
                         const auto &profile = wxGetApp().preset_bundle->prints.get_edited_preset().config;
                         bool compatible = true;
                         for (int plate_index = 0; plate_index < support_plates.get_plate_count(); ++plate_index) {
                             const auto *type = support_plates.get_plate(plate_index)->config()->option("support_type");
                             if (!type) type = profile.option("support_type");
-                            if (is_tree(static_cast<SupportType>(type->getInt())) != tree_style) {
+                            if (!support_style_matches_type(static_cast<SupportType>(type->getInt()), style)) {
                                 compatible = false;
                                 break;
                             }
@@ -8813,7 +8972,8 @@ void Sidebar::update_area_bindings()
     if (p->project_support_reset_objects) {
         wxString overridden;
         for (const ModelObject *object : p->plater->model().objects)
-            if (object->config.has("enable_support") || object->config.has("support_type") || object->config.has("support_style")) {
+            if (object->config.has("enable_support") || object->config.has("support_type") || object->config.has("support_style") ||
+                object->config.has("support_stabilizing_fins")) {
                 if (!overridden.empty()) overridden += "\n";
                 overridden += from_u8(object->name);
             }
@@ -8860,19 +9020,22 @@ void Sidebar::update_area_bindings()
             choice->SetToolTip(_L("Brim filament for the active plate, saved in the project without changing the process preset. Object overrides take precedence. Skirts and rafts are unchanged."));
         } else
             choice->Append(wxString::Format(_L("Automatic (filament %d)"), automatic));
+        const bool fin = keys[i] == "support_fin_filament";
+        int selected = slots != nullptr && i < slots->values.size() ? slots->values[i] : 0;
+        int selection = 0;
         for (size_t slot = 0; slot < bundle->filament_presets.size(); ++slot) {
+            if (fin && bundle->is_mixed_filament(slot)) continue;
             const wxString label = wxString::Format("%d: ", int(slot) + 1) + from_u8(bundle->filament_presets[slot]);
             choice->Append(label, slot < icons.size() && icons[slot] != nullptr ? *icons[slot] : wxNullBitmap);
+            if (selected == int(slot) + 1) selection = int(choice->GetCount()) - 1;
         }
         if (brim) {
             auto *plate = p->plater->get_partplate_list().get_curr_plate();
             const auto *override = plate ? plate->config()->option<ConfigOptionInt>("brim_filament") : nullptr;
             const int selected = override ? override->value + 1 : 0;
             choice->SetSelection(selected >= 0 && selected <= int(bundle->filament_presets.size()) + 1 ? selected : 0);
-        } else {
-            const int selected = slots != nullptr && i < slots->values.size() ? slots->values[i] : 0;
-            choice->SetSelection(selected >= 0 && selected <= int(bundle->filament_presets.size()) ? selected : 0);
-        }
+        } else
+            choice->SetSelection(selection);
     }
     p->area_bindings_panel->Show(any);
     // Hidden roles must not reserve their initial expanded height. Preserve
@@ -9196,7 +9359,8 @@ void Sidebar::update_printer_thumbnail()
     // installing a vendor bundle or editing a preset must immediately update its cover.
     wxBitmap cover;
     auto load_cover = [this, &cover](const std::string &path) {
-        if (!boost::filesystem::is_regular_file(path)) return false;
+        boost::system::error_code ec;
+        if (path.empty() || !boost::filesystem::is_regular_file(path, ec)) return false;
         try {
             auto bitmap_path = boost::filesystem::path(path);
             if (bitmap_path.extension() == ".svg") bitmap_path.replace_extension();
@@ -9206,20 +9370,8 @@ void Sidebar::update_printer_thumbnail()
     };
     const auto *custom = selected_preset.config.option<ConfigOptionString>("printer_custom_thumbnail");
     if (custom && !custom->value.empty()) load_cover(custom->value);
-    const auto model_name = selected_preset.config.opt_string("printer_model");
-    if (!cover.IsOk()) {
-        for (const auto &vendor : preset_bundle->vendors) {
-            for (const auto &candidate : vendor.second.models) {
-                if (candidate.name != model_name) continue;
-                const auto root = boost::filesystem::path(resources_dir()) / "profiles" / vendor.second.id;
-                if (!load_cover((root / (model_name + "_cover.png")).string()) && rme &&
-                    boost::algorithm::ends_with(model_name, " RME"))
-                    load_cover((root / (model_name.substr(0, model_name.size() - 4) + "_cover.png")).string());
-                break;
-            }
-            if (cover.IsOk()) break;
-        }
-    }
+    if (!cover.IsOk() && model)
+        load_cover(preset_bundle->get_cover_for_printer_model(model->value, rme));
     if (!cover.IsOk())
         cover = create_scaled_bitmap("printer_placeholder", this, PRINTER_THUMBNAIL_SIZE.GetHeight());
     if (rme) {
@@ -9518,6 +9670,9 @@ struct Plater::priv
     // Set while a slice request, or Slice All moving to its next plate, validates and starts its
     // run: only such a refusal is recorded as a run of that request. Other updates validate too.
     bool                          in_slice_request {false};
+    SlicingTimeEstimator          slicing_eta;
+    double                        slicing_started_at {0.};
+    int                           slicing_progress {0};
     // Numbers a new slice request, noting whether the previous one was still slicing.
     void begin_slice_request();
     // A background run started; a run still open from before was restarted, so it ends cancelled.
@@ -10198,7 +10353,7 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
         // These values are necessary to construct SlicingParameters by the Canvas3D variable layer height editor.
         "layer_height", "initial_layer_print_height", "min_layer_height", "max_layer_height",
         "wall_loops", "outer_wall_filament_id", "inner_wall_filament_id", "sparse_infill_density", "sparse_infill_filament_id", "top_shell_layers",
-        "enable_support", "support_filament", "support_interface_filament",
+        "enable_support", "support_filament", "support_interface_filament", "support_fin_filament",
         "support_top_z_distance", "support_bottom_z_distance", "raft_layers",
         "wipe_tower_rotation_angle", "wipe_tower_cone_angle", "wipe_tower_extra_spacing", "wipe_tower_extra_flow", "wipe_tower_max_purge_speed",
         "wipe_tower_wall_type", "wipe_tower_extra_rib_length","wipe_tower_rib_width","wipe_tower_fillet_wall",
@@ -14032,6 +14187,16 @@ void Plater::priv::process_validation_warning(StringObjectException const &warni
         //}
 
         const bool warp_note = warning.opt_key == "automatic_warp_mitigation" && !warning.is_warning;
+        if (warp_note && !q->only_gcode_mode() && partplate_list.get_plate_count()) {
+            hypertext = _u8L("Adjust auto mitigations…");
+            action_fn = [plate = partplate_list.get_curr_plate()](wxEvtHandler *) {
+                auto *plater = wxGetApp().plater();
+                if (plater && plater->get_partplate_list().get_plate_count() &&
+                    plater->get_partplate_list().get_curr_plate() == plate)
+                    request_plate_mitigations(plater);
+                return false;
+            };
+        }
         notification_manager->push_notification(
             warning.opt_key == "automatic_warp_mitigation" ?
                 NotificationType::WarpRiskWarning : NotificationType::ValidateWarning,
@@ -14183,6 +14348,7 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
         // Reset preview canvases. If the print has been invalidated, the preview canvases will be cleared.
         // Otherwise they will be just refreshed.
         if (preview != nullptr) {
+            preview->get_canvas3d()->clear_clearance_samples();
             // If the preview is not visible, the following line just invalidates the preview,
             // but the G-code paths or SLA preview are calculated first once the preview is made visible.
             reset_gcode_toolpaths();
@@ -14351,6 +14517,11 @@ unsigned int Plater::priv::update_background_process(bool force_validation, bool
     return return_state;
 }
 
+static double slicing_clock_seconds()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // Restart background processing thread based on a bitmask of UpdateBackgroundProcessReturnState.
 bool Plater::priv::restart_background_process(unsigned int state)
 {
@@ -14366,9 +14537,23 @@ bool Plater::priv::restart_background_process(unsigned int state)
            (state & UPDATE_BACKGROUND_PROCESS_FORCE_EXPORT) != 0 ||
            (state & UPDATE_BACKGROUND_PROCESS_RESTART) != 0 ) ) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: print is valid, try to start it now")%__LINE__;
-        // The print is valid and it can be started.
+        // Capture the actual pending work while the print is still idle. Export,
+        // uploads and cached previews can report the very same progress events.
+        std::optional<SlicingTimeEstimator::Workload> work;
+        if (printer_technology == ptFFF && !show_warning_dialog && !background_process.running() &&
+            !background_process.is_export_scheduled() && !background_process.is_upload_scheduled()) {
+            const Print *print = background_process.fff_print();
+            if (print && !print->finished() && !print->is_step_done(psSlicingFinished))
+                work = slicing_workload(*print);
+        }
         if (this->background_process.start()) {
             note_run_started();
+            if (work) {
+                slicing_started_at = slicing_clock_seconds();
+                slicing_progress = 0;
+                slicing_eta.load(wxGetApp().app_config->get("slicing_time_history"));
+                slicing_eta.start(*work, slicing_started_at);
+            }
             if (!show_warning_dialog)
                 on_slicing_began();
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: start successfully")%__LINE__;
@@ -15679,6 +15864,8 @@ void Plater::priv::on_select_bed_type(wxCommandEvent &evt)
 {
     ComboBox* combo = static_cast<ComboBox*>(evt.GetEventObject());
     auto        select_bed_type = sidebar->get_cur_select_bed_type();
+    if (select_bed_type <= btDefault || select_bed_type >= btCount)
+        return;
     std::string bed_type_name = print_config_def.get("curr_bed_type")->enum_values[(int)select_bed_type - 1];
 
     PresetBundle& preset_bundle = *wxGetApp().preset_bundle;
@@ -16011,6 +16198,10 @@ void Plater::priv::on_slicing_update(SlicingStatusEvent &evt)
             return;
         }
 
+        if (slicing_eta.active()) {
+            slicing_progress = std::max(slicing_progress, evt.status.percent);
+            slicing_eta.remaining(slicing_progress, slicing_clock_seconds());
+        }
         notification_manager->set_slicing_progress_percentage(evt.status.text, (float)evt.status.percent / 100.0f);
 
         // update slicing percent
@@ -16093,7 +16284,7 @@ void Plater::priv::on_slicing_completed(wxCommandEvent & evt)
             const auto state = object->step_state_with_warnings(posSlice);
             if (state.state != PrintStateBase::DONE) continue;
             for (const auto &warning : state.warnings) {
-                if (!warning.current || warning.message_id != PrintStateBase::SlicingNonplanarFallback)
+                if (!warning.current || !PrintStateBase::is_nonplanar_notice(warning.message_id))
                     continue;
                 const bool delivered = std::any_of(current_warnings.begin(), current_warnings.end(), [&](const auto &entry) {
                     return entry.second == object->id().id && entry.first.message_id == warning.message_id &&
@@ -16149,6 +16340,7 @@ void Plater::priv::on_export_finished(wxCommandEvent& evt)
 void Plater::priv::on_slicing_began()
 {
     clear_warnings();
+    if (preview) preview->get_canvas3d()->clear_clearance_samples();
     if (const PrintBase *print = background_process.current_print())
         warp_warning_state.new_slice(print->id().id);
     notification_manager->close_notification_of_type(NotificationType::SignDetected);
@@ -16204,7 +16396,7 @@ bool Plater::priv::warnings_dialog()
 {
     const auto needs_confirmation = [](const auto &entry) {
         return entry.first.level != PrintStateBase::WarningLevel::NON_CRITICAL ||
-            entry.first.message_id != PrintStateBase::SlicingNotificationType::SlicingNonplanarFallback;
+            !PrintStateBase::is_nonplanar_notice(entry.first.message_id);
     };
     if (std::none_of(current_warnings.begin(), current_warnings.end(), needs_confirmation))
         return true;
@@ -16257,6 +16449,9 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
     // At this point of time the thread should be either finished or canceled,
     // so the following call just confirms, that the produced data were consumed.
     this->background_process.stop();
+    if (evt.success() && !evt.cancelled() && slicing_eta.finish(slicing_clock_seconds()))
+        wxGetApp().app_config->set("slicing_time_history", slicing_eta.save());
+    slicing_eta.cancel();
     notification_manager->set_slicing_progress_export_possible();
 
     // Reset the "export G-code path" name, so that the automatic background processing will be enabled again.
@@ -16277,6 +16472,31 @@ void Plater::priv::on_process_completed(SlicingProcessCompletedEvent &evt)
     // This bool stops showing export finished notification even when process_completed_with_error is false
     bool has_error = false;
     std::string lifecycle_error_msg;
+    // The worker is idle. Keep only immutable geometry, never a pointer to
+    // a mutable PrintObject or a partially written G-code result.
+    if (preview && !evt.cancelled() && printer_technology == ptFFF && background_process.get_current_plate()) {
+        auto *canvas = preview->get_canvas3d();
+        canvas->clear_clearance_samples();
+        const ObjectID plate_id = background_process.get_current_plate()->id();
+        if (const Print *print = background_process.fff_print()) {
+            for (const PrintObject *object : print->objects()) {
+                const auto diagnostic = nonplanar_top_diagnostic(*object);
+                if (diagnostic.witness)
+                    for (const PrintInstance &instance : object->instances())
+                        canvas->add_clearance_sample(plate_id, diagnostic.witness, unscale(instance.shift), false,
+                                                     object->model_object()->name);
+            }
+        }
+        if (evt.error()) {
+            try {
+                evt.rethrow_exception();
+            } catch (const NonplanarCollisionError &error) {
+                canvas->add_clearance_sample(plate_id, std::make_shared<NonplanarCollision>(error.location), Vec2d::Zero(), true);
+            } catch (...) {
+                // Other failures use the existing error handling below.
+            }
+        }
+    }
     if (evt.error()) {
         auto message = evt.format_error_message();
         lifecycle_error_msg = message.first;
@@ -16557,11 +16777,11 @@ static std::vector<wxString> collect_imex_warnings(PartPlate* plate)
     // Two or more tools is what makes a primary/secondary comparison meaningful; both checks
     // below are primary-vs-secondary. A single-tool roster is left to Print::validate.
     if (active_tools.size() < 2 || primary_tool < 0) return warnings;
-    const DynamicPrintConfig& full_cfg = bundle->full_config();
-    // Bed temps are per-plate-type; resolve the active plate's bed type to get the right key.
-    const BedType bed_type = bundle->project_config.opt_enum<BedType>("curr_bed_type");
-    const std::string bed_temp_key = get_bed_temp_key(bed_type);
-    const auto* bed_temps = bed_temp_key.empty() ? nullptr : full_cfg.option<ConfigOptionInts>(bed_temp_key);
+    auto full_cfg = bundle->full_config();
+    full_cfg.apply_only(*plate->config(), {"curr_bed_type", bed_surface_key});
+    if (!resolve_bed_surface(full_cfg))
+        return warnings; // Print::validate reports the invalid sheet.
+    const auto bed_temps = bed_temperatures(full_cfg, plate->get_bed_type(true), false);
     const auto& filament_presets = bundle->filament_presets;
 
     // active_tools and primary_tool are PHYSICAL extruder indices (from
@@ -16595,9 +16815,8 @@ static std::vector<wxString> collect_imex_warnings(PartPlate* plate)
     const int primary_logical = routing.routes_to_primary()
                                     ? routing.primary_logical
                                     : first_filament_for_physical_head(pem, primary_tool);
-    const int primary_bed_temp = (bed_temps && primary_logical >= 0 &&
-                                  primary_logical < (int)bed_temps->values.size())
-                                    ? bed_temps->values[primary_logical] : 0;
+    const int primary_bed_temp = (primary_logical >= 0 && primary_logical < (int)bed_temps.values.size())
+                                    ? bed_temps.values[primary_logical] : 0;
     std::string primary_display_type;
     if (primary_logical >= 0 && primary_logical < (int)filament_presets.size()) {
         Preset* p = bundle->filaments.find_preset(filament_presets[primary_logical]);
@@ -16612,15 +16831,15 @@ static std::vector<wxString> collect_imex_warnings(PartPlate* plate)
         const int secondary_logical = logical_for_secondary(tool_idx);
 
         std::string secondary_display_type;
-        if (secondary_logical < (int)filament_presets.size()) {
+        if (secondary_logical >= 0 && secondary_logical < (int)filament_presets.size()) {
             Preset* p = bundle->filaments.find_preset(filament_presets[secondary_logical]);
             if (p) p->get_filament_type(secondary_display_type);
         }
         if (secondary_display_type.empty()) secondary_display_type = "unknown";
 
         // Check 1: bed temperature — primary wins, secondary may not get what it needs
-        if (bed_temps && primary_bed_temp > 0 && secondary_logical < (int)bed_temps->values.size()) {
-            const int secondary_bed_temp = bed_temps->values[secondary_logical];
+        if (primary_bed_temp > 0 && secondary_logical >= 0 && secondary_logical < (int)bed_temps.values.size()) {
+            const int secondary_bed_temp = bed_temps.values[secondary_logical];
             if (secondary_bed_temp > 0 && std::abs(secondary_bed_temp - primary_bed_temp) > 5) {
                 warnings.push_back(wxString::Format(
                     _L("Bed temperature conflict: T%d (%s) sets the bed to %d℃ \u2014 "
@@ -25229,7 +25448,7 @@ void Plater::on_filaments_delete(size_t num_filaments, size_t filament_id, int r
     sidebar().obj_list()->update_objects_list_filament_column_when_delete_filament(filament_id, num_filaments, replace_filament_id);
 
     // update global support and brim filament
-    static const char *keys[] = {"support_filament", "support_interface_filament", "brim_filament", "brim_filament_id"};
+    static const char *keys[] = {"support_filament", "support_interface_filament", "support_fin_filament", "brim_filament", "brim_filament_id"};
     for (auto key : keys)
         if (p->config->has(key)) {
             if(p->config->opt_int(key) == filament_id + 1)
@@ -25431,7 +25650,7 @@ void Plater::on_config_change(const DynamicPrintConfig &config)
             update_scheduled = true;
         }
         // Orca: update when *_filament changed
-        else if (opt_key == "support_interface_filament" || opt_key == "support_filament" ||
+        else if (opt_key == "support_interface_filament" || opt_key == "support_filament" || opt_key == "support_fin_filament" ||
                  opt_key == "outer_wall_filament_id" || opt_key == "inner_wall_filament_id" ||
                  opt_key == "sparse_infill_filament_id" || opt_key == "internal_solid_filament_id" ||
                  opt_key == "top_surface_filament_id" || opt_key == "bottom_surface_filament_id" ||
@@ -26517,6 +26736,7 @@ int Plater::select_plate(int plate_index, bool need_slice)
     take_plate_selection_snapshot();
     ret = p->partplate_list.select_plate(plate_index);
     if (!ret) {
+        sidebar().update_active_plate_bed_type();
         if (is_view3D_shown())
             wxGetApp().plater()->canvas3D()->render();
     }
@@ -27021,7 +27241,7 @@ bool Plater::plugins_block_slicing() const
 void Plater::open_platesettings_dialog(wxCommandEvent& evt) {
     PlateSettingsDialog dlg(this, _L("Plate Settings"), evt.GetString() == "only_layer_sequence");
     PartPlate* curr_plate = p->partplate_list.get_curr_plate();
-    dlg.sync_bed_type(curr_plate->get_bed_type());
+    dlg.sync_bed_type(*curr_plate);
 
     auto curr_print_seq = curr_plate->get_print_seq();
     if (curr_print_seq != PrintSequence::ByDefault) {
@@ -27047,7 +27267,9 @@ void Plater::open_platesettings_dialog(wxCommandEvent& evt) {
 
     dlg.Bind(EVT_SET_BED_TYPE_CONFIRM, [this, &dlg](wxCommandEvent& e) {
         const int ps_sel = dlg.get_print_seq_choice();
-        apply_plate_settings(p->partplate_list.get_curr_plate_index(), dlg.get_bed_type_choice(),
+        const auto &surface = dlg.get_bed_type_choice();
+        set_active_plate_surface(this, surface.base, surface.snapshot);
+        apply_plate_settings(p->partplate_list.get_curr_plate_index(), surface.base,
                              dlg.get_first_layer_print_seq_choice() != 0 ? dlg.get_first_layer_print_seq() : std::vector<int>(),
                              dlg.get_other_layers_print_seq_choice() != 0 ? dlg.get_other_layers_print_seq_infos() :
                                                                             std::vector<LayerPrintSequence>(),
@@ -27499,6 +27721,20 @@ bool Plater::is_background_process_slicing() const
     return p->m_is_slicing;
 }
 
+std::string Plater::slicing_time_status() const
+{
+    if (!p->slicing_eta.active() || p->slicing_progress >= 100)
+        return {};
+    const double now = slicing_clock_seconds();
+    const auto remaining = p->slicing_eta.remaining(p->slicing_progress, now);
+    const double seconds = remaining ? std::ceil(*remaining) : std::floor(now - p->slicing_started_at);
+    if (seconds < 1.) return {};
+    const auto time = short_time(get_time_dhms(static_cast<float>(seconds)));
+    // TRN %1% is a duration for slicing this plate, not the printer's run time.
+    return remaining ? GUI::format(_u8L("About %1% left"), time) :
+                       GUI::format(_u8L("Elapsed: %1%"), time);
+}
+
 bool Plater::is_slicing_any() const
 {
     return p->m_is_slicing || p->background_process.running() || is_background_process_update_scheduled() || p->auto_reslice_pending;
@@ -27601,6 +27837,7 @@ void Plater::priv::begin_slice_request()
 
 void Plater::priv::note_run_started()
 {
+    slicing_eta.cancel();
     for (Plater::SliceRun& run : slice_runs)
         if (!run.finished) {
             run.finished              = true;

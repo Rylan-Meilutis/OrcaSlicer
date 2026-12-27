@@ -1572,6 +1572,8 @@ void TriangleSelectorPatch::render(ImGuiWrapper* imgui, const Transform3d& matri
     for (size_t buffer_idx = 0; buffer_idx < m_triangle_patches.size(); ++buffer_idx) {
         if (this->has_VBOs(buffer_idx)) {
             const TrianglePatch& patch = m_triangle_patches[buffer_idx];
+            if (m_highlight_unpainted_slopes)
+                shader->set_uniform("slope.actived", patch.type == EnforcerBlockerType::NONE);
             ColorRGBA color;
             if (patch.is_fragment() && !patch.neighbor_types.empty()) {
                 size_t color_idx = (size_t)*patch.neighbor_types.begin();

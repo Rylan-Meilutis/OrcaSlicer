@@ -17,6 +17,7 @@
 #include "libslic3r/Point.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/BedSurface.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/ObjectID.hpp"
@@ -4708,11 +4709,13 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             }
             else if (key == BED_TYPE_ATTR)
             {
-                BedType bed_type = BedType::btPC;
+                BedType bed_type = btDefault;
                 const std::string bed_type_value = value == "SuperTack Plate" ? "Supertack Plate" : value;
-                ConfigOptionEnum<BedType>::from_string(bed_type_value, bed_type);
-                m_curr_plater->config.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(bed_type));
+                if (ConfigOptionEnum<BedType>::from_string(bed_type_value, bed_type) && bed_type != btDefault)
+                    m_curr_plater->config.set_key_value("curr_bed_type", new ConfigOptionEnum<BedType>(bed_type));
             }
+            else if (key == bed_surface_key && !value.empty())
+                m_curr_plater->config.set_key_value(bed_surface_key, new ConfigOptionString(value));
             else if (key == PRINT_SEQUENCE_ATTR)
             {
                 PrintSequence print_sequence = PrintSequence::ByLayer;
@@ -4733,8 +4736,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 std::istringstream(value) >> std::boolalpha >> spiral_mode;
                 m_curr_plater->config.set_key_value("spiral_mode", new ConfigOptionBool(spiral_mode));
             }
-            else if (key == "enable_support" || key == "support_type" || key == "support_style" ||
-                     key == "automatic_warp_mitigation" || key == "brim_type" || key == "brim_width" || key == "brim_object_gap" || key == "raft_layers" ||
+            else if (key == "enable_support" || key == "support_type" || key == "support_style" || key == "support_stabilizing_fins" ||
+                     key == "automatic_warp_mitigation" || key == "warp_anchor_brim" || key == "brim_type" || key == "brim_width" || key == "brim_object_gap" || key == "raft_layers" ||
                      key == "brim_flow_ratio" || key == "raft_contact_distance" || key == "raft_expansion" ||
                      key == "raft_first_layer_expansion" || key == "raft_first_layer_density") {
                 m_curr_plater->config.set_deserialize_strict(key, value);
@@ -8610,6 +8613,9 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
                 t_config_enum_names bed_type_names = ConfigOptionEnum<BedType>::get_enum_names();
                 if (bed_type_opt != nullptr && bed_type_names.size() > bed_type_opt->getInt())
                     stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << BED_TYPE_ATTR << "\" " << VALUE_ATTR << "=\"" << bed_type_names[bed_type_opt->getInt()] << "\"/>\n";
+                if (const auto surface = bed_surface_snapshot(plate_data->config); !surface.empty())
+                    stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << bed_surface_key << "\" "
+                           << VALUE_ATTR << "=\"" << xml_escape(surface.c_str()) << "\"/>\n";
 
                 ConfigOption* print_sequence_opt = plate_data->config.option("print_sequence");
                 t_config_enum_names print_sequence_names = ConfigOptionEnum<PrintSequence>::get_enum_names();
@@ -8672,8 +8678,8 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
                 }
 
                 //filament map related
-                for (const char *key : {"enable_support", "support_type", "support_style",
-                                       "automatic_warp_mitigation", "brim_type", "brim_width", "brim_object_gap", "raft_layers", "brim_flow_ratio",
+                for (const char *key : {"enable_support", "support_type", "support_style", "support_stabilizing_fins",
+                                       "automatic_warp_mitigation", "warp_anchor_brim", "brim_type", "brim_width", "brim_object_gap", "raft_layers", "brim_flow_ratio",
                                        "raft_contact_distance", "raft_expansion", "raft_first_layer_expansion", "raft_first_layer_density"})
                     if (const auto *option = plate_data->config.option(key))
                         stream << "    <" << METADATA_TAG << " " << KEY_ATTR << "=\"" << key << "\" " << VALUE_ATTR << "=\"" << option->serialize() << "\"/>\n";

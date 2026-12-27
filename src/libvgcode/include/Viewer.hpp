@@ -481,7 +481,8 @@ public:
         EGCodeExtrusionRole::StaggeredPerimeter,
         EGCodeExtrusionRole::SmoothOuterWall,
         EGCodeExtrusionRole::NonplanarInterlockingWall,
-        EGCodeExtrusionRole::ShrinkageCompensation
+        EGCodeExtrusionRole::ShrinkageCompensation,
+        EGCodeExtrusionRole::LSeam, EGCodeExtrusionRole::ScarfSeam, EGCodeExtrusionRole::ZContouredTop
     }) const;
     //
     // Return the size of the used cpu memory, in bytes

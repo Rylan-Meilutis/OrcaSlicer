@@ -35,6 +35,16 @@ class LayerTools;
 namespace CustomGCode { struct Item; }
 class PrintRegion;
 
+// A bound fin is a separate print group even though its paths use ordinary
+// support roles. Tool discovery and G-code emission must agree on the split.
+struct SupportLayerTools {
+    SupportLayerTools(const ExtrusionEntityCollection &fills, int selected_fin_filament);
+    bool has_support = false;
+    bool has_interface = false;
+    int fin_filament = 0; // One-based, only when there are bound fins on this layer.
+    ExtrusionRole ordinary_role;
+};
+
 // Object of this class holds information about whether an extrusion is printed immediately
 // after a toolchange (as part of infill/perimeter wiping) or not. One extrusion can be a part
 // of several copies - this has to be taken into account.

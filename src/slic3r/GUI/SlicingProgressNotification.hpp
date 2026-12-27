@@ -56,6 +56,7 @@ public:
     void                on_change_color_mode(bool is_dark) override;
 protected:
     void        init() override;
+    void        set_next_window_size(ImGuiWrapper &imgui) override;
     void        render(GLCanvas3D& canvas, float initial_y, bool move_from_overlay, float overlay_width, float right_margin) override;
     /* PARAMS: pos is relative to screen */
     void	    render_progress_text(const ImVec2& pos);

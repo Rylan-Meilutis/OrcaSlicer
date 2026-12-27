@@ -45,12 +45,6 @@ constexpr const char *body = "G1 X10 Y10 Z0.2 F3000\nG1 X20 Y10 E1 F1200\n";
 
 TEST_CASE("Tool change statistics count transitions rather than initial pickup or parking", "[GCodeProcessor][ToolChanges]")
 {
-    struct BBLPrinterGuard {
-        bool previous = GCodeProcessor::s_IsBBLPrinter;
-        BBLPrinterGuard() { GCodeProcessor::s_IsBBLPrinter = false; }
-        ~BBLPrinterGuard() { GCodeProcessor::s_IsBBLPrinter = previous; }
-    } bbl_guard;
-
     FullPrintConfig config;
     config.apply(Test::multifilament_config(2, {
         {"nozzle_diameter", "0.4,0.4"},
@@ -59,6 +53,7 @@ TEST_CASE("Tool change statistics count transitions rather than initial pickup o
         {"gcode_flavor", "marlin2"}
     }));
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(config);
     const auto &statistics = processor.get_result().print_statistics;
 

@@ -177,7 +177,6 @@ class Sidebar : public wxPanel
     FinishSyncAmsDialog*                    m_fna_dialog{nullptr};
     std::vector<BedType>                    m_cur_combox_bed_types;
     std::string                             m_cur_image_bed_type;
-    int                                     m_last_combo_bedtype_count{0};
     bool                                    m_begin_sync_printer_status{false};
     SyncAmsInfoDialog*                      m_sync_dlg{nullptr};
 
@@ -211,6 +210,7 @@ public:
     BedType get_cur_select_bed_type();
     std::string get_cur_select_bed_image();
     void set_bed_type_accord_combox(BedType bed_type);
+    void update_active_plate_bed_type();
     bool reset_bed_type_combox_choices(bool is_sidebar_init = false);
     void change_top_border_for_mode_sizer(bool increase_border);
     void update_filaments_area_height();
@@ -1049,6 +1049,8 @@ public:
     void set_bed_position(Vec2d& pos);
     //BBS: is the background process slicing currently
     bool is_background_process_slicing() const;
+    // Empty for cached G-code, remapping and inactive jobs.
+    std::string slicing_time_status() const;
     // Slicing in any form: the background process running, Slice All in progress, or an update or
     // an automatic reslice after a change scheduled to start one.
     bool is_slicing_any() const;

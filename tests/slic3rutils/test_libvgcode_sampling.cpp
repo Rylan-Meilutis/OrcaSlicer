@@ -1,6 +1,7 @@
 // The vertex that stands for a role when the solid model takes the toolpaths' colours: the
 // length-weighted median of what the view grades by.
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -31,6 +32,7 @@ TEST_CASE("Hidden nonplanar roles retain their playback timeline", "[Libvgcode][
     vertex.type = EMoveType::Extrude;
     for (size_t i = 0; i < size_t(EGCodeExtrusionRole::COUNT); ++i) {
         vertex.role = static_cast<EGCodeExtrusionRole>(i);
+        CHECK(settings.extrusion_roles_visibility[i]);
         CHECK(libvgcode::is_timeline_visible(vertex, settings));
         settings.extrusion_roles_visibility[i] = false;
         CHECK(libvgcode::is_timeline_visible(vertex, settings));
@@ -38,6 +40,78 @@ TEST_CASE("Hidden nonplanar roles retain their playback timeline", "[Libvgcode][
     vertex.type = EMoveType::Travel;
     CHECK_FALSE(libvgcode::is_timeline_visible(vertex, settings));
     settings.options_visibility[size_t(libvgcode::EOptionType::Travels)] = true;
+    CHECK(libvgcode::is_timeline_visible(vertex, settings));
+}
+
+TEST_CASE("Changing preview mode clears inaccessible legend filters", "[Libvgcode][Regression]")
+{
+    libvgcode::Settings settings;
+    settings.extrusion_roles_visibility.fill(false);
+    settings.update_enabled_entities = false;
+    settings.update_colors = false;
+    const auto options = settings.options_visibility;
+
+    // The automatic default for a newly sliced multimaterial print follows
+    // the same renderer transition as the manual Filament menu selection.
+    settings.set_view_type(libvgcode::EViewType::ColorPrint);
+    for (bool visible : settings.extrusion_roles_visibility)
+        CHECK(visible);
+    CHECK(settings.update_enabled_entities);
+    CHECK(settings.update_colors);
+    CHECK(settings.options_visibility == options);
+
+    settings.hidden_filaments.set(2);
+    settings.update_enabled_entities = false;
+    settings.set_view_type(libvgcode::EViewType::FeatureType);
+    CHECK(settings.hidden_filaments.none());
+    CHECK(settings.update_enabled_entities);
+}
+
+TEST_CASE("Reapplying the same preview mode preserves legend filters", "[Libvgcode][Regression]")
+{
+    libvgcode::Settings settings;
+    settings.extrusion_roles_visibility.fill(false);
+    settings.update_enabled_entities = false;
+    settings.set_view_type(libvgcode::EViewType::FeatureType);
+    for (bool visible : settings.extrusion_roles_visibility)
+        CHECK_FALSE(visible);
+    CHECK_FALSE(settings.update_enabled_entities);
+
+    settings.set_view_type(libvgcode::EViewType::ColorPrint);
+    settings.hidden_filaments.set(2);
+    settings.update_enabled_entities = false;
+    settings.set_view_type(libvgcode::EViewType::ColorPrint);
+    CHECK(settings.hidden_filaments.test(2));
+    CHECK_FALSE(settings.update_enabled_entities);
+}
+
+TEST_CASE("Top contour, curved shell and ordinary top visibility are independent", "[Libvgcode][Regression]")
+{
+    libvgcode::Settings settings;
+    const auto role = GENERATE(EGCodeExtrusionRole::NonplanarSurface, EGCodeExtrusionRole::ZContouredTop,
+                               EGCodeExtrusionRole::TopSolidInfill);
+    settings.extrusion_roles_visibility[size_t(role)] = false;
+    for (const auto other : {EGCodeExtrusionRole::NonplanarSurface, EGCodeExtrusionRole::ZContouredTop,
+                             EGCodeExtrusionRole::TopSolidInfill, EGCodeExtrusionRole::Perimeter}) {
+        CHECK(settings.extrusion_roles_visibility[size_t(other)] == (other != role));
+    }
+}
+
+TEST_CASE("Seam preview visibility is independent from wall and other seam visibility", "[Libvgcode][Regression]")
+{
+    libvgcode::Settings settings;
+    const auto role = GENERATE(EGCodeExtrusionRole::LSeam, EGCodeExtrusionRole::ScarfSeam);
+    const size_t seam = size_t(role);
+    const auto other_role = role == EGCodeExtrusionRole::LSeam ? EGCodeExtrusionRole::ScarfSeam : EGCodeExtrusionRole::LSeam;
+    REQUIRE(seam < settings.extrusion_roles_visibility.size());
+    CHECK(settings.extrusion_roles_visibility[seam]);
+    settings.extrusion_roles_visibility[seam] = false;
+    CHECK(settings.extrusion_roles_visibility[size_t(EGCodeExtrusionRole::Perimeter)]);
+    CHECK(settings.extrusion_roles_visibility[size_t(EGCodeExtrusionRole::ExternalPerimeter)]);
+    CHECK(settings.extrusion_roles_visibility[size_t(other_role)]);
+    PathVertex vertex;
+    vertex.type = EMoveType::Extrude;
+    vertex.role = role;
     CHECK(libvgcode::is_timeline_visible(vertex, settings));
 }
 

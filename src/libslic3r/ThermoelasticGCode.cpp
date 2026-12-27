@@ -166,14 +166,16 @@ ConfiguredAnalysis analyze_configured_gcode(GCodeProcessorResult &gcode,
         const auto *chambers = config.option<ConfigOptionInts>("chamber_temperature");
         const auto *nozzles = config.option<ConfigOptionInts>("nozzle_temperature");
         const auto *plate = config.option<ConfigOptionEnum<BedType>>("curr_bed_type");
-        const auto *beds = plate ? config.option<ConfigOptionInts>(get_bed_temp_key(plate->value)) : nullptr;
+        const auto beds = plate ? bed_temperatures(config, plate->value, false) : ConfigOptionInts{};
         std::set<std::size_t> used;
         double width = std::numeric_limits<double>::infinity(), height = width, top = 0.;
         std::size_t count = 0;
+        std::size_t last_targets = 0;
         visit_deposited_moves(gcode, [&](std::size_t, const Eigen::Vector3f &,
                                        const GCodeProcessorResult::MoveVertex &move) {
             if (++count > limits.max_segments) throw ResourceLimit("Mechanical path budget exceeded.");
             used.insert(move.extruder_id);
+            last_targets = move.temperature_targets_id;
             width = std::min(width, double(move.width));
             height = std::min(height, double(move.height));
             top = std::max(top, double(move.position.z()));
@@ -200,21 +202,34 @@ ConfiguredAnalysis analyze_configured_gcode(GCodeProcessorResult &gcode,
             result.state = AnalysisState::UnsupportedMaterial;
             return result;
         }
-        if (!chambers || !nozzles || !beds || chambers->values.empty() ||
-            nozzles->values.empty() || beds->values.empty()) {
+        // This is a static end-of-print scenario. The entire part sees the
+        // shared setpoints at the last deposition, not shutdown moves or a
+        // different bed for each material. Fall back independently per channel
+        // for files without an operating target (M191 alone is only a wait).
+        if (!nozzles || nozzles->values.empty() ||
+            (last_targets != 0 && last_targets >= gcode.temperature_targets.size())) {
             result.state = AnalysisState::InvalidThermalInputs;
             return result;
         }
+        const auto *targets = gcode.temperature_targets.empty() ? nullptr : &gcode.temperature_targets[last_targets];
+        struct Temperatures { double chamber, bed; };
+        std::vector<Temperatures> temperatures(properties.size());
         std::vector<Voxel> materials(properties.size(), Voxel{{0,0,0}, 0., 0.});
         for (const auto id : used) {
             const auto &property = properties[id];
             materials[id].young_pa = property.young_pa;
             materials[id].poisson = property.poisson;
-            if (chambers->get_at(id) <= 0 || chambers->get_at(id) >= property.maximum_chamber_temperature_c ||
-                nozzles->get_at(id) <= property.stress_free_temperature_c || beds->get_at(id) <= 0) {
+            const double chamber = targets && targets->chamber ? double(*targets->chamber) :
+                chambers && !chambers->values.empty() ? double(chambers->get_at(id)) : 0.;
+            const double bed = targets && targets->bed ? double(*targets->bed) :
+                !beds.values.empty() ? double(beds.get_at(id)) : 0.;
+            if (!std::isfinite(chamber) || !std::isfinite(bed) || chamber <= 0. || bed <= 0. ||
+                chamber >= property.maximum_chamber_temperature_c ||
+                nozzles->get_at(id) <= property.stress_free_temperature_c) {
                 result.state = AnalysisState::InvalidThermalInputs;
                 return result;
             }
+            temperatures[id] = {chamber, bed};
         }
         std::vector<std::size_t> canonical(materials.size());
         result.scenario_parameters.push_back(1.); // Correlated CTE/temperature scenario version.
@@ -223,7 +238,7 @@ ConfiguredAnalysis analyze_configured_gcode(GCodeProcessorResult &gcode,
             result.scenario_parameters.insert(result.scenario_parameters.end(), {
                 double(id), property.young_pa, property.poisson, property.cte_min, property.cte_max,
                 property.stress_free_temperature_c, property.maximum_chamber_temperature_c,
-                double(chambers->get_at(id)), double(nozzles->get_at(id)), double(beds->get_at(id))});
+                temperatures[id].chamber, double(nozzles->get_at(id)), temperatures[id].bed});
             result.scenario_sources.push_back(property.filament_type);
             result.scenario_sources.push_back(property.provenance);
             canonical[id] = id;
@@ -235,9 +250,9 @@ ConfiguredAnalysis analyze_configured_gcode(GCodeProcessorResult &gcode,
                     a.cte_min == b.cte_min && a.cte_max == b.cte_max &&
                     a.stress_free_temperature_c == b.stress_free_temperature_c &&
                     a.maximum_chamber_temperature_c == b.maximum_chamber_temperature_c &&
-                    chambers->get_at(id) == chambers->get_at(previous) &&
+                    temperatures[id].chamber == temperatures[previous].chamber &&
                     nozzles->get_at(id) == nozzles->get_at(previous) &&
-                    beds->get_at(id) == beds->get_at(previous)) {
+                    temperatures[id].bed == temperatures[previous].bed) {
                     canonical[id] = canonical[previous];
                     break;
                 }
@@ -267,10 +282,10 @@ ConfiguredAnalysis analyze_configured_gcode(GCodeProcessorResult &gcode,
                 const auto id = voxel.material;
                 const auto &property = properties[id];
                 const double reference = property.stress_free_temperature_c;
-                const double chamber = double(chambers->get_at(id));
+                const auto [chamber, bed] = temperatures[id];
                 const double fraction = std::clamp((voxel.index[2] + .5) * grid.spacing_m.z() / component_tops[i], 0., 1.);
                 const double temperature = scenario < 2 ? chamber :
-                    chamber + (std::min(double(beds->get_at(id)), reference) - chamber) * (1. - fraction);
+                    chamber + (std::min(bed, reference) - chamber) * (1. - fraction);
                 const double alpha = scenario % 2 == 0 ? property.cte_min : property.cte_max;
                 voxel.eigenstrain.head<3>().setConstant(-alpha * std::max(0., reference - temperature));
             }

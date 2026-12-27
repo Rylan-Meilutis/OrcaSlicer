@@ -1,9 +1,11 @@
 #include "Arrange.hpp"
 #include "ClipperUtils.hpp"
+#include "Config.hpp"
 #include "ExPolygon.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
 #include "Print.hpp"
+#include "NonplanarGantryGeometry.hpp"
 #include "SequentialGantryGeometry.hpp"
 #include "BoundingBox.hpp"
 #include "PrintConfig.hpp"
@@ -164,6 +166,34 @@ void update_arrange_items(ArrangePolygons& selected, ArrangePolygons& unselected
     update_selected_items_axis_align(selected, print_cfg, params);
     update_selected_items_inflation(selected, print_cfg, params);
     update_unselected_items_inflation(unselected, print_cfg, params);
+    update_curved_bands(params, selected, unselected, *print_cfg);
+}
+
+void update_curved_bands(ArrangeParams &params, const ArrangePolygons &selected, const ArrangePolygons &fixed,
+                         const DynamicPrintConfig &config)
+{
+    params.curved_bands.clear();
+    if (params.is_seq_print || params.is_belt || selected.empty() || selected.size() + fixed.size() < 2) return;
+    if (const auto *belt = config.option<ConfigOptionBool>("belt_printer"); belt && belt->value) return;
+    double depth = 0.;
+    size_t physical_parts = 0;
+    for (const auto *group : {&selected, &fixed})
+        for (const auto &part : *group) {
+            if (part.is_virt_object || part.is_bed_exclusion) continue;
+            ++physical_parts;
+            depth = std::max(depth, part.curved_depth);
+        }
+    if (depth <= 0. || physical_parts < 2) return;
+    const auto gantry = load_nonplanar_gantry_geometry(config);
+    if (!gantry.validation_error().empty() || gantry.slices.front().height > EPSILON) return;
+    BoundingBox swept;
+    for (const auto &band : gantry.slices) {
+        if (band.height > depth + EPSILON) break;
+        swept.merge(get_extents(band.polygons));
+        // Validation allows sub-epsilon height noise; keep the lookup sorted.
+        const double z = params.curved_bands.empty() ? band.height : std::max(band.height, params.curved_bands.back().height);
+        params.curved_bands.push_back({z, swept});
+    }
 }
 
 // The size of an item as the nester packs it, inflated with square joins and then turned by `rotation`.
@@ -1431,6 +1461,8 @@ void arrange(ArrangePolygons &      items,
     call_with_bed(bed, [&](const auto &bin) {
         arrange(items, excludes, bin, params);
     });
+    if (!params.curved_bands.empty())
+        space_curved_roofs(items, excludes, bed, params);
 }
 
 template<class BedT>

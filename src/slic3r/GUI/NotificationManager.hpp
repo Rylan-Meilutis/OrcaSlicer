@@ -707,6 +707,30 @@ private:
 		int    		warning_step { 0 };
 	};
 
+    // One non-planar fallback cause, with independently navigable affected objects.
+    // Hidden (dismissed) groups survive incremental warnings until the next slice.
+    class GroupedSlicingWarningNotification : public ObjectIDNotification
+    {
+    public:
+        using ObjectIDNotification::ObjectIDNotification;
+        void add_object(ObjectID oid, ObjectID vid, const std::string& label,
+                        const std::function<bool(wxEvtHandler*)>& callback);
+        void remove_released_objects(const std::vector<ObjectID>& living_oids);
+        void close() override { hide(true); }
+    protected:
+        bool on_text_click() override;
+        void render_text(ImGuiWrapper& imgui, float win_size_x, float win_size_y,
+                         float win_pos_x, float win_pos_y) override;
+    private:
+        struct AffectedObject {
+            ObjectID object_id;
+            ObjectID volume_id;
+            std::string label;
+            std::function<bool(wxEvtHandler*)> callback;
+        };
+        std::vector<AffectedObject> m_objects;
+        void refresh_objects();
+    };
 	class PlaterWarningNotification : public PopNotification
 	{
 	public:

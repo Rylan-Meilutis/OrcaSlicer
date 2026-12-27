@@ -8,6 +8,7 @@
 #include "libslic3r/ThermalHistory.hpp"
 #include "libslic3r/SectionIntegration.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/ThermoelasticToolpath.hpp"
 #include "libslic3r/ThermoelasticMesh.hpp"
@@ -27,9 +28,6 @@ using Catch::Matchers::WithinAbs;
 
 TEST_CASE("Paired cooling studies isolate boundary laws and retain material accounting", "[SectionCoolingStudy]")
 {
-    const bool was_bbl = GCodeProcessor::s_IsBBLPrinter;
-    const ScopeGuard restore([was_bbl] { GCodeProcessor::s_IsBBLPrinter = was_bbl; });
-    GCodeProcessor::s_IsBBLPrinter = false;
     ScopedTemporaryFile input(".gcode");
     {
         boost::nowide::ofstream stream(input.string());
@@ -38,6 +36,7 @@ TEST_CASE("Paired cooling studies isolate boundary laws and retain material acco
         REQUIRE(stream.good());
     }
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     processor.process_file(input.string());
     const auto& source = processor.get_result();

@@ -9,6 +9,7 @@
 #include <cmath>
 #include <math.h>
 #include <limits>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "WallToolPaths.hpp"
@@ -847,6 +848,10 @@ bool WallToolPaths::removeEmptyToolPaths(std::vector<VariableWidthLines> &toolpa
 WallToolPaths::ExtrusionLineSet WallToolPaths::getRegionOrder(const std::vector<ExtrusionLine *> &input, const bool outer_to_inner)
 {
     ExtrusionLineSet order_requirements;
+    if (input.empty() || std::all_of(input.begin(), input.end(), [&](const ExtrusionLine *line) {
+            return line->inset_idx == input.front()->inset_idx;
+        }))
+        return order_requirements;
     // We build a grid where we map toolpath vertex locations to toolpaths,
     // so that we can easily find which two toolpaths are next to each other,
     // which is the requirement for there to be an order constraint.
@@ -868,9 +873,12 @@ WallToolPaths::ExtrusionLineSet WallToolPaths::getRegionOrder(const std::vector<
     // This problem is expected to be not so severe and happen very sparsely.
 
     coord_t max_line_w = 0u;
-    for (const ExtrusionLine *line : input) // compute max_line_w
+    size_t vertices = 0;
+    for (const ExtrusionLine *line : input) {
+        vertices += line->junctions.size();
         for (const ExtrusionJunction &junction : *line)
             max_line_w = std::max(max_line_w, junction.w);
+    }
     if (max_line_w == 0u)
         return order_requirements;
 
@@ -897,30 +905,54 @@ WallToolPaths::ExtrusionLineSet WallToolPaths::getRegionOrder(const std::vector<
 
     for (const ExtrusionLine *line : input)
         for (const ExtrusionJunction &junction : *line) grid.insert(LineLoc{junction, line});
-    for (const std::pair<const SquareGrid::GridPoint, LineLoc> &pair : grid) {
-        const LineLoc       &lineloc_here = pair.second;
-        const ExtrusionLine *here         = lineloc_here.line;
-        Point                loc_here     = pair.second.j.p;
-        std::vector<LineLoc> nearby_verts = grid.getNearby(loc_here, searching_radius);
-        for (const LineLoc &lineloc_nearby : nearby_verts) {
-            const ExtrusionLine *nearby = lineloc_nearby.line;
-            if (nearby == here)
-                continue;
-            if (nearby->inset_idx == here->inset_idx)
-                continue;
-            if (nearby->inset_idx > here->inset_idx + 1)
-                continue; // not directly adjacent
-            if (here->inset_idx > nearby->inset_idx + 1)
-                continue; // not directly adjacent
-            if (!shorter_then(loc_here - lineloc_nearby.j.p, (lineloc_here.j.w + lineloc_nearby.j.w) / 2 * diagonal_extension))
-                continue; // points are too far away from each other
-            if ((nearby->inset_idx < here->inset_idx) == outer_to_inner) {
-                order_requirements.emplace(std::make_pair(nearby, here));
-            } else {
-                assert((nearby->inset_idx > here->inset_idx) == outer_to_inner);
-                order_requirements.emplace(std::make_pair(here, nearby));
-            }
+    // Clipped curved surfaces can put thousands of junctions of the same
+    // wall in one cell. Index contiguous runs in the grid's iteration order
+    // so that an ordered pair can be skipped without changing tie order.
+    // Keep small islands allocation-free apart from the original grid.
+    using Iterator = GridT::const_iterator;
+    struct Run { Iterator first, last; };
+    std::unordered_map<Point, std::vector<Run>, PointHash> cells;
+    if (vertices >= 256) {
+        for (Iterator first = grid.begin(), end = grid.end(); first != end;) {
+            Iterator last = first;
+            while (++last != end && last->first == first->first && last->second.line == first->second.line) {}
+            cells[first->first].push_back({first, last});
+            first = last;
         }
+    }
+    for (const auto &entry : grid) {
+        const LineLoc &here = entry.second;
+        const auto adjacent = [&](const ExtrusionLine *other) {
+            return here.line->inset_idx != other->inset_idx && here.line->inset_idx <= other->inset_idx + 1 &&
+                   other->inset_idx <= here.line->inset_idx + 1;
+        };
+        const auto constraint = [&](const ExtrusionLine *other) {
+            return ((other->inset_idx < here.line->inset_idx) == outer_to_inner) ?
+                std::make_pair(other, here.line) : std::make_pair(here.line, other);
+        };
+        const auto close = [&](const LineLoc &other) {
+            return shorter_then(here.j.p - other.j.p, (here.j.w + other.j.w) / 2 * diagonal_extension);
+        };
+        if (cells.empty()) {
+            grid.processNearby(here.j.p, searching_radius, [&](const LineLoc &other) {
+                if (adjacent(other.line) && close(other)) order_requirements.emplace(constraint(other.line));
+                return true;
+            });
+            continue;
+        }
+        grid.SquareGrid::processNearby(here.j.p, searching_radius, [&](const Point &point) {
+            const auto cell = cells.find(point);
+            if (cell == cells.end()) return true;
+            for (const Run &run : cell->second) {
+                const ExtrusionLine *other = run.first->second.line;
+                if (!adjacent(other)) continue;
+                const auto pair = constraint(other);
+                if (order_requirements.count(pair)) continue;
+                if (std::any_of(run.first, run.last, [&](const auto &item) { return close(item.second); }))
+                    order_requirements.emplace(pair);
+            }
+            return true;
+        });
     }
     return order_requirements;
 }

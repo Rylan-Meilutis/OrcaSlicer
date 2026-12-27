@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <initializer_list>
+#include <map>
 #include <set>
 #include <optional>
 #include <string>
@@ -30,11 +31,15 @@ struct WarpRisk {
     std::set<std::string> resin_screened_materials;
     std::set<std::string> family_screened_materials;
     std::set<ObjectID> elevated_objects;
-    std::set<size_t> asa_cooling_slots;
+    std::map<ObjectID, double> automatic_brim_widths;
+    std::set<size_t> cooling_review_slots;
     double span_mm = 0.;
     double free_contraction_mm = 0.;
     double free_bow_mm = 0.;
     double restrained_energy_j_m2 = 0.;
+    // Retain per-material demands: the strongest contraction need not belong
+    // to the filament with a measured build-surface interface.
+    std::map<std::string, double> restrained_energy_by_material;
     double crystallization_contraction_mm = 0.;
     double layer_height_mm = 0.2;
     bool estimated_ambient = false;
@@ -143,12 +148,15 @@ inline void assess_thermal_strip(WarpRisk &risk, const WarpMaterial &material,
             material.phase_contraction_bound() * span);
 }
 
-inline WarpRisk assess_warp_risk(const DynamicPrintConfig &config, const Model &model)
+inline WarpRisk assess_warp_risk(const DynamicPrintConfig &config, const Model &model,
+                                 const ModelObjectPtrs *on_plate = nullptr)
 {
     WarpRisk risk;
     const auto *types = config.option<ConfigOptionStrings>("filament_type");
     if (!types) return risk;
     for (const ModelObject *object : model.objects) {
+        if (on_plate && std::find(on_plate->begin(), on_plate->end(), object) == on_plate->end())
+            continue;
         if (!object->printable || std::none_of(object->instances.begin(), object->instances.end(),
                 [](const ModelInstance *instance) { return instance->is_printable(); }))
             continue;
@@ -188,6 +196,7 @@ inline WarpRisk assess_warp_risk(const DynamicPrintConfig &config, const Model &
             return values && !values->values.empty() ? double(values->get_at(slot)) : fallback;
         };
         const auto *plate = effective.option<ConfigOptionEnum<BedType>>("curr_bed_type");
+        const auto beds = plate ? bed_temperatures(effective, plate->value, false) : ConfigOptionInts{};
         std::vector<std::pair<double, double>> sections; // span and solid base thickness, mm
         if (std::any_of(used_slots.begin(), used_slots.end(), [&](size_t slot) {
                 return warp_material(types->values[slot]).has_value(); })) {
@@ -219,8 +228,12 @@ inline WarpRisk assess_warp_risk(const DynamicPrintConfig &config, const Model &
             if (material->resin_screening) risk.resin_screened_materials.insert(types->values[slot]);
             if (material->family_screening) risk.family_screened_materials.insert(types->values[slot]);
             double ambient = temperature("chamber_temperature", slot, 0.);
-            if (ambient <= 0.) { ambient = 20.; risk.estimated_ambient = true; }
-            const double bed = plate ? temperature(get_bed_temp_key(plate->value), slot, -1.) : -1.;
+            if (ambient <= 0.) {
+                const auto *room = effective.option<ConfigOptionFloat>("warp_ambient_temperature");
+                ambient = room ? room->value : 20.;
+                risk.estimated_ambient = true;
+            }
+            const double bed = beds.values.empty() ? -1. : double(beds.get_at(slot));
             const double deposition = temperature("nozzle_temperature", slot, -1.);
             if (bed < 0. || deposition <= 0.) { risk.geometry_unknown = true; continue; }
             for (const auto &[span, thickness] : sections) {
@@ -228,12 +241,20 @@ inline WarpRisk assess_warp_risk(const DynamicPrintConfig &config, const Model &
                 assess_thermal_strip(section, *material, span, thickness, bed, ambient, deposition);
                 if (section.free_bow_mm > layer) {
                     risk.elevated_objects.insert(object->id());
-                    if (types->values[slot] == "ASA")
-                        risk.asa_cooling_slots.insert(slot);
+                    // Keep warning about PETG bow, but do not prescribe extra
+                    // adhesion from this uncalibrated thermal screen alone.
+                    if (types->values[slot] != "PETG") {
+                        double &width = risk.automatic_brim_widths[object->id()];
+                        width = std::max(width, std::clamp(2. * section.free_bow_mm, 3., 10.));
+                    }
+                    if (types->values[slot] == "ASA" || types->values[slot] == "ABS")
+                        risk.cooling_review_slots.insert(slot);
                 }
                 risk.span_mm = std::max(risk.span_mm, section.span_mm);
                 risk.free_contraction_mm = std::max(risk.free_contraction_mm, section.free_contraction_mm);
                 risk.restrained_energy_j_m2 = std::max(risk.restrained_energy_j_m2, section.restrained_energy_j_m2);
+                auto &energy = risk.restrained_energy_by_material[types->values[slot]];
+                energy = std::max(energy, section.restrained_energy_j_m2);
                 risk.crystallization_contraction_mm = std::max(risk.crystallization_contraction_mm, section.crystallization_contraction_mm);
                 if (section.free_bow_mm / layer > risk.free_bow_mm / risk.layer_height_mm) {
                     risk.free_bow_mm = section.free_bow_mm;
@@ -245,7 +266,26 @@ inline WarpRisk assess_warp_risk(const DynamicPrintConfig &config, const Model &
     return risk;
 }
 
-inline void apply_warp_mitigations(DynamicPrintConfig &config, const WarpRisk &risk)
+inline void apply_object_warp_brim(PrintObjectConfig &config, const ModelObject &object, const WarpRisk &risk, bool belt)
+{
+    const auto width = risk.automatic_brim_widths.find(object.id());
+    // Keep the requested gap in the project. Only the generated outer ring
+    // may close it, once the first layer's actual filament roles are known.
+    config.warp_anchor_brim.value = config.warp_anchor_brim.value &&
+        !belt && config.raft_layers.value == 0 && width != risk.automatic_brim_widths.end() &&
+        !object.config.has("brim_object_gap") && !object.config.has("brim_type") &&
+        !object.config.has("brim_width") && config.brim_type.value != btEar;
+    if (belt || config.raft_layers.value > 0 || width == risk.automatic_brim_widths.end()) return;
+    if (!object.config.get().has("brim_type")) {
+        if (config.brim_type.value != btEar)
+            config.brim_type.value = config.brim_type.value == btInnerOnly || config.brim_type.value == btOuterAndInner ?
+                btOuterAndInner : btOuterOnly;
+    }
+    if (!object.config.get().has("brim_width"))
+        config.brim_width.value = std::max(config.brim_width.value, width->second);
+}
+
+inline void apply_warp_mitigations(DynamicPrintConfig &config, const WarpRisk &risk, bool apply_brim = true)
 {
     if (!risk.elevated()) return;
     // Do not alter temperatures or structural geometry.
@@ -254,12 +294,15 @@ inline void apply_warp_mitigations(DynamicPrintConfig &config, const WarpRisk &r
     const auto *raft = config.option<ConfigOptionInt>("raft_layers");
     const auto *belt = config.option<ConfigOptionBool>("belt_printer");
     const auto *brim = config.option<ConfigOptionEnum<BrimType>>("brim_type");
-    if ((!raft || raft->value == 0) && (!belt || !belt->value) && brim) {
+    double recommended_width = risk.elevated_objects.empty() ? risk.brim_mm() : 0.;
+    for (const auto &entry : risk.automatic_brim_widths)
+        recommended_width = std::max(recommended_width, entry.second);
+    if (apply_brim && recommended_width > 0. && (!raft || raft->value == 0) && (!belt || !belt->value) && brim) {
         config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(
             brim->value == btEar ? btEar :
             brim->value == btInnerOnly || brim->value == btOuterAndInner ? btOuterAndInner : btOuterOnly));
         const auto *width = config.option<ConfigOptionFloat>("brim_width");
-        config.set_key_value("brim_width", new ConfigOptionFloat(std::max(width ? width->value : 0., risk.brim_mm())));
+        config.set_key_value("brim_width", new ConfigOptionFloat(std::max(width ? width->value : 0., recommended_width)));
     }
     for (const char *key : {"enable_overhang_speed", "slowdown_for_curled_perimeters"}) {
         if (auto *value = config.option<ConfigOptionBoolsNullable>(key))

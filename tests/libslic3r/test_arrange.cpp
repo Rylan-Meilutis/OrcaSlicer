@@ -24,6 +24,9 @@
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/SequentialGantryGeometry.hpp"
 #include "libslic3r/MultiMaterialSegmentation.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/ModelArrange.hpp"
+#include "libslic3r/TriangleMesh.hpp"
 
 using namespace Slic3r;
 using namespace Slic3r::arrangement;
@@ -986,6 +989,195 @@ TEST_CASE("Sequential print with rotations allowed arranges an object that has t
 
     REQUIRE(items.front().bed_idx == 0);
     REQUIRE(bed(200, 200).contains(items.front().transformed_poly().contour.bounding_box()));
+}
+
+TEST_CASE("Curved roof spacing follows the head, not the part's rotation", "[Arrange][NonplanarArrange]")
+{
+    const double rotation = GENERATE(0., PI / 2);
+    auto items = squares(1, 10., 25.);
+    auto fixed = squares(1, 10., 25.);
+    auto &roof = items.front();
+    roof.rotation = rotation;
+    roof.translation = Point::new_scale(rotation > 0. ? 50. : 40., 40.);
+    roof.curved_depth = 4.;
+    roof.curved_floor = 20.;
+    auto &obstacle = fixed.front();
+    obstacle.translation = Point::new_scale(40., 26.);
+    obstacle.has_z_range = true;
+    obstacle.z_max = 25.;
+    auto params = quiet_params();
+    params.curved_bands = {{0., {Point::new_scale(-1., -1.), Point::new_scale(1., 1.)}},
+                           {2., {Point::new_scale(-6., -9.), Point::new_scale(6., 2.)}}};
+    const auto check_layout = [&](double movement = 0.) {
+        const Point original = roof.translation, locked = obstacle.translation;
+        space_curved_roofs(items, fixed, bed(100, 100).polygon().points, params);
+        CHECK(obstacle.translation == locked);
+        CHECK(roof.translation.x() == original.x());
+        CHECK_THAT(unscale<double>(roof.translation.y() - original.y()), WithinAbs(movement, 0.00001));
+        CHECK_THAT(roof.rotation, WithinAbs(rotation, 1e-10));
+    };
+    SECTION("A tall obstacle behind the roof intercepts the duct") { check_layout(5.001); }
+    SECTION("The object is below the roof") { obstacle.z_max = 18.; check_layout(); }
+    SECTION("Only the nozzle reaches a lower object") { obstacle.z_max = 21.; check_layout(); }
+    SECTION("The duct is on the other side of the nozzle") { obstacle.translation = Point::new_scale(40., 54.); check_layout(); }
+    SECTION("A shallow course cannot engage the duct") { roof.curved_depth = 1.; check_layout(); }
+    SECTION("Objects on different beds do not collide") { obstacle.bed_idx = 1; check_layout(); }
+    SECTION("Sequential print clearance takes precedence") { params.is_seq_print = true; check_layout(); }
+    SECTION("An interrupted layout makes no partial changes") { params.stopcondition = [] { return true; }; check_layout(); }
+    SECTION("A dense unrelated bed does not suppress refinement") {
+        auto dense = squares(129, 2.);
+        for (auto &part : dense) part.bed_idx = 1;
+        fixed.insert(fixed.end(), dense.begin(), dense.end());
+        space_curved_roofs(items, fixed, bed(100, 100).polygon().points, params);
+        CHECK_THAT(unscale<double>(items.front().translation.y()), WithinAbs(45.001, 0.00001));
+    }
+}
+
+TEST_CASE("Toolhead spacing can keep diagonally nested roofs on one bed", "[Arrange][NonplanarArrange]")
+{
+    ArrangePolygons items(2, make_rect(scaled(30.), scaled(3.)));
+    for (auto &item : items) {
+        item.rotation = PI / 4;
+        item.curved_depth = 3.;
+    }
+    items[0].translation = Point::new_scale(7., 2.);
+    items[1].translation = Point::new_scale(2.5, 6.5);
+    auto params = quiet_params();
+    const bool compacted = GENERATE(false, true);
+    if (compacted) params.compacted_tower_growth = 0;
+    // The duct reaches farther towards one part than the other.
+    params.curved_bands = {{0., {Point::new_scale(-3., -3.), Point::new_scale(2., 3.)}}};
+    const auto original = items;
+    const auto boundary = bed(31.5, 31.5).polygon();
+    const auto separation = [&] {
+        const Point v = items.front().translation - items.back().translation;
+        return unscale<double>(v.x() - v.y()) / std::sqrt(2.) - 3.;
+    };
+    const double reach = 3. * std::sqrt(2.);
+    REQUIRE(separation() < reach);
+    space_curved_roofs(items, {}, boundary.points, params);
+    CHECK_THAT(separation(), WithinAbs(reach + 0.001, 0.00001));
+    if (compacted) {
+        CHECK(items[0].translation.y() == original[0].translation.y());
+        CHECK(items[1].translation.y() == original[1].translation.y());
+    }
+    for (const auto &item : items) {
+        CHECK(item.bed_idx == 0);
+        CHECK(diff(item.transformed_poly().contour, boundary).empty());
+    }
+    const auto finished = items;
+    space_curved_roofs(items, {}, boundary.points, params);
+    CHECK(items[0].translation == finished[0].translation);
+    CHECK(items[1].translation == finished[1].translation);
+}
+
+TEST_CASE("A finely tessellated neighbour leaves room to consider the long edge of a diagonal roof", "[Arrange][NonplanarArrange]")
+{
+    ArrangePolygons items = {make_rect(scaled(30.), scaled(3.)), make_disc(36., 15.)};
+    const double diagonal = std::sqrt(2.);
+    // Put the disc 3 mm off the bar's long edge. The 64 sides of the disc
+    // alone exhaust the normal budget, and none is parallel to that edge.
+    items[0].curved_depth = 2.;
+    items[0].rotation = PI / 4;
+    items[0].translation = Point::new_scale(42. - 13.5 / diagonal, 18. - 16.5 / diagonal);
+    items[1].translation = Point::new_scale(42. - 22.5 / diagonal, 18. + 22.5 / diagonal);
+    const Point original = items[1].translation - items[0].translation;
+    auto params = quiet_params();
+    params.curved_bands = {{0., {Point::new_scale(-3., -3.), Point::new_scale(3., 3.)}}};
+    space_curved_roofs(items, {}, bed(78., 78.).polygon().points, params);
+    const Point shift = items[1].translation - items[0].translation - original;
+    CHECK_THAT(unscale<double>(shift.x()), WithinAbs(-(3. * diagonal - 3. + 0.001) / diagonal, 0.00001));
+    CHECK_THAT(unscale<double>(shift.y()), WithinAbs( (3. * diagonal - 3. + 0.001) / diagonal, 0.00001));
+}
+
+TEST_CASE("Curved roof spacing splits movement unevenly between two keep-outs", "[Arrange][NonplanarArrange]")
+{
+    auto items = squares(2, 10.);
+    items[0].curved_depth = 1.;
+    items[0].translation = Point::new_scale(10., 1.);
+    items[1].translation = Point::new_scale(21., 1.);
+    auto params = quiet_params();
+    params.curved_bands = {{0., {Point::new_scale(-7., -7.), Point::new_scale(7., 7.)}}};
+    // Six millimetres of extra clearance are needed. The left part can
+    // move only 2.6 mm and the right 4.8 mm, so neither a centered split
+    // nor moving either part alone works.
+    for (double x : {6.4, 35.8}) {
+        auto keepout = make_rect(scaled(1.), scaled(10.));
+        keepout.is_virt_object = keepout.is_bed_exclusion = true;
+        keepout.translation = Point::new_scale(x, 1.);
+        params.excluded_regions.push_back(keepout);
+    }
+    space_curved_roofs(items, {}, bed(41., 12.).polygon().points, params);
+    const auto left  = items[0].transformed_poly().contour.bounding_box();
+    const auto right = items[1].transformed_poly().contour.bounding_box();
+    CHECK(left.min.x() >= scaled(7.4));
+    CHECK(right.max.x() <= scaled(35.8));
+    CHECK(right.min.x() - left.max.x() >= scaled(7.));
+}
+
+TEST_CASE("Curved spacing respects fixed obstacles and conditional keep-outs on overflow beds", "[Arrange][NonplanarArrange]")
+{
+    auto items = squares(2, 10.);
+    items[0].translation = Point::new_scale(1., 1.);
+    items[1].translation = Point::new_scale(13., 1.);
+    items[0].locked_plate = 1;
+    items[0].bed_idx = items[1].bed_idx = 1;
+    items[0].curved_depth = 2.;
+    items[1].bed_exclusion_extruder_ids = {1};
+    auto params = quiet_params();
+    params.curved_bands = {{0., {Point::new_scale(-5., -5.), Point::new_scale(5., 5.)}}};
+    auto block = make_square(scaled(3.));
+    block.translation = Point::new_scale(24., 2.);
+    block.is_bed_exclusion = block.is_virt_object = true;
+    block.bed_exclusion_extruder_id = GENERATE(0, 1);
+    params.excluded_regions = {block};
+    const auto original = items;
+    space_curved_roofs(items, {}, bed(32., 12.).polygon().points, params);
+    CHECK(items[0].translation == original[0].translation);
+    if (block.bed_exclusion_extruder_id == 1)
+        CHECK(items[1].translation == original[1].translation);
+    else
+        CHECK(items[1].translation.x() > original[1].translation.x());
+}
+
+TEST_CASE("Auto arrange samples the active curved model and uses the printer's height bands", "[Arrange][NonplanarArrange]")
+{
+    auto cfg = DynamicPrintConfig::full_print_config();
+    cfg.set_deserialize_strict("nonplanar_layers", "1");
+    cfg.set_deserialize_strict("nonplanar_max_height", "4");
+    cfg.set_deserialize_strict("sequential_print_gantry_geometry", R"({"slices":[
+        {"height":0,"polygons":["-0.3,-0.3;0.3,-0.3;0.3,0.3;-0.3,0.3"]},
+        {"height":2,"polygons":["-11,-11;11,-11;11,11;-11,11"]},
+        {"height":9,"type":"box","polygons":["-59,-50;59,-50;59,50;-59,50"]}]})");
+    Model model;
+    auto *object = model.add_object("roof", "", make_cube(15., 15., 20.));
+    object->config.set_key_value("extruder", new ConfigOptionInt(1));
+    auto *instance = object->add_instance();
+    enum class Override { Process, Object, Volume };
+    const auto choice = GENERATE(Override::Process, Override::Object, Override::Volume);
+    const auto tilt = GENERATE(0., PI / 24.);
+    instance->set_rotation(Vec3d(0., tilt, 0.));
+    object->ensure_on_bed();
+    if (choice != Override::Process)
+        object->config.set_key_value("nonplanar_layers", new ConfigOptionBool(false));
+    if (choice == Override::Volume)
+        object->volumes.front()->config.set_key_value("nonplanar_layers", new ConfigOptionBool(true));
+    ArrangePolygons items(2, get_instance_arrange_poly(instance, cfg)), fixed;
+    auto params = quiet_params(scaled(2.));
+    update_arrange_items(items, fixed, &cfg, params);
+    if (choice == Override::Object || tilt == 0.) {
+        CHECK(params.curved_bands.empty());
+        CHECK_THAT(items[0].curved_depth, WithinAbs(0., EPSILON));
+        return;
+    }
+    REQUIRE(params.curved_bands.size() == 2);
+    CHECK_THAT(items[0].curved_depth, WithinAbs(4., EPSILON));
+    CHECK(items[0].curved_floor > 10.);
+    arrange(items, fixed, get_shrink_bedpts(&cfg, params), params);
+    REQUIRE(items.front().bed_idx == 0);
+    REQUIRE(items.back().bed_idx == 0);
+    const auto shapes = placed_shapes(items);
+    CHECK(box_gap(shapes.front().contour.bounding_box(), shapes.back().contour.bounding_box()) >= scaled(11.));
 }
 
 TEST_CASE("Layered printing does not floor the object distance", "[Arrange]")

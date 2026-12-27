@@ -37,7 +37,9 @@
 #include <ctime>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -60,11 +62,26 @@ namespace Slic3r {
 namespace {
 
 constexpr const char *CONFIG_KEY = "profile_sources";
+constexpr const char *PROFILE_REVISION_PREFIX = "profiles-v1:";
+constexpr size_t MAX_PROBE_ZIP = 32 * 1024 * 1024;
+constexpr size_t MAX_PROBE_PROFILE = 8 * 1024 * 1024;
+constexpr size_t MAX_PROBE_TOTAL = 64 * 1024 * 1024;
+constexpr size_t MAX_PROBE_FILES = 50000;
+constexpr size_t MAX_SYNC_BYTES = 512 * 1024 * 1024;
+
+bool single_ini(const ProfileSource &source)
+{
+    return source.format == ProfileSource::Format::Prusa &&
+        boost::iends_with(source.url.substr(0, source.url.find_first_of("?#")), ".ini");
+}
 
 std::string sanitize(std::string value)
 {
+    // A process locale change (for example when initializing a plugin) must
+    // not turn one byte of a UTF-8 code point into part of a filename.
     for (char &ch : value)
-        if (!std::isalnum(static_cast<unsigned char>(ch)) && ch != '-' && ch != '_')
+        if (!(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') &&
+            !(ch >= '0' && ch <= '9') && ch != '-' && ch != '_')
             ch = '_';
     while (value.find("__") != std::string::npos)
         boost::replace_all(value, "__", "_");
@@ -72,29 +89,21 @@ std::string sanitize(std::string value)
     return value.empty() ? "source" : value;
 }
 
-std::string header_value(const std::string &headers, const std::string &name)
+std::string http_cache_key(const std::string &headers)
 {
     std::istringstream input(headers);
     std::string line;
     std::string value;
-    const std::string prefix = boost::to_lower_copy(name) + ':';
     while (std::getline(input, line)) {
-        boost::trim_right_if(line, boost::is_any_of("\r"));
-        const std::string lower = boost::to_lower_copy(line);
-        if (!boost::starts_with(lower, prefix))
-            continue;
-        value = line.substr(prefix.size());
-        boost::trim(value);
+        // Http reports all redirect responses, not just the final download.
+        if (boost::istarts_with(line, "HTTP/"))
+            value.clear();
+        else if (boost::istarts_with(line, "ETag:"))
+            value = boost::trim_copy(line.substr(5));
     }
-    return value;
-}
-
-std::string revision_from_headers(const std::string &headers)
-{
-    std::string revision = header_value(headers, "etag");
-    if (revision.empty())
-        revision = header_value(headers, "last-modified");
-    return revision;
+    // Only a strong ETag can avoid a content probe. A changed tag, a weak
+    // tag or a timestamp is never, by itself, a reason to offer an update.
+    return value.size() >= 2 && value.front() == '"' && value.back() == '"' ? "http:" + value : std::string{};
 }
 
 bool cancelled(const ProfileSourceManager::CancelFn &cancel)
@@ -103,55 +112,55 @@ bool cancelled(const ProfileSourceManager::CancelFn &cancel)
 }
 
 std::string download(const std::string &url, std::string &error, std::string *revision,
-                     const ProfileSourceManager::CancelFn &cancel)
+                     const ProfileSourceManager::CancelFn &cancel, size_t limit = MAX_PROBE_ZIP, unsigned *http_status = nullptr)
 {
+    if (cancelled(cancel)) {
+        error = "Profile source synchronization was cancelled.";
+        return {};
+    }
     std::string body;
     std::string headers;
     Http::get(url)
         .timeout_connect(15)
         .timeout_max(120)
-        .size_limit(512 * 1024 * 1024)
+        .size_limit(limit)
         .tls_verify(true)
         .on_header_callback([&](std::string response_headers) { headers = std::move(response_headers); })
         .on_complete([&](std::string response, unsigned status) {
+            if (http_status)
+                *http_status = status;
             if (status >= 200 && status < 300)
                 body = std::move(response);
             else
                 error = "HTTP " + std::to_string(status);
         })
         .on_error([&](std::string, std::string message, unsigned status) {
+            if (http_status)
+                *http_status = status;
             error = message.empty() ? "HTTP " + std::to_string(status) : std::move(message);
         })
         .on_progress([&](Http::Progress, bool &cancel_http) { cancel_http = cancelled(cancel); })
         .perform_sync();
     if (revision != nullptr)
-        *revision = revision_from_headers(headers);
+        *revision = http_cache_key(headers);
     return body;
 }
 
-std::string remote_revision(const std::string &url, std::string &error,
-                            const ProfileSourceManager::CancelFn &cancel)
+std::string remote_cache_key(const std::string &url, const ProfileSourceManager::CancelFn &cancel)
 {
     std::string headers;
+    bool success = false;
     Http::head(url)
         .timeout_connect(15)
         .timeout_max(30)
         .size_limit(64 * 1024)
         .tls_verify(true)
         .on_header_callback([&](std::string response_headers) { headers = std::move(response_headers); })
-        .on_complete([&](std::string, unsigned) {})
-        .on_error([&](std::string, std::string message, unsigned status) {
-            error = message.empty() ? "HTTP " + std::to_string(status) : std::move(message);
-        })
+        .on_complete([&](std::string, unsigned status) { success = status == 200; })
         .on_progress([&](Http::Progress, bool &cancel_http) { cancel_http = cancelled(cancel); })
         .perform_sync();
-    const std::string revision = revision_from_headers(headers);
-    if (error.empty() && revision.empty())
-        error = "The server did not provide an ETag or Last-Modified revision.";
-    return revision;
+    return success ? http_cache_key(headers) : std::string{};
 }
-
-std::string archive_url(std::string url);
 
 std::string github_repository(const std::string &url)
 {
@@ -165,31 +174,29 @@ std::string github_repository(const std::string &url)
     return std::count(repository.begin(), repository.end(), '/') == 1 ? repository : std::string{};
 }
 
-std::string source_revision(const ProfileSource &source, std::string &error,
-                            const ProfileSourceManager::CancelFn &cancel)
+bool is_git_commit(const std::string &value)
 {
-    // Native slicer repositories contain far more than profiles. Comparing
-    // their archive ETag reports every code/documentation commit as a profile
-    // update. GitHub's path-filtered commit endpoint changes only when the
-    // canonical profile tree changes.
-    const std::string repository = source.format == ProfileSource::Format::Orca ?
-        github_repository(source.url) : std::string{};
-    if (!repository.empty()) {
-        const std::string body = download(
-            "https://api.github.com/repos/" + repository +
-                "/commits?path=resources/profiles&per_page=1",
-            error, nullptr, cancel);
-        if (!error.empty())
-            return {};
-        const json commits = json::parse(body, nullptr, false);
-        if (!commits.is_array() || commits.empty() ||
-            !commits.front().contains("sha") || !commits.front()["sha"].is_string()) {
-            error = "The profile source did not provide a profile revision.";
-            return {};
-        }
-        return commits.front()["sha"].get<std::string>();
+    return value.size() == 40 && value.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+}
+
+std::string github_commit(const std::string &repository, bool native, std::string &error,
+                          const ProfileSourceManager::CancelFn &cancel)
+{
+    // Cheap cache key, not proof of a profile change. The canonical tree
+    // filter avoids re-reading a whole slicer repository on every code commit.
+    const std::string body = download("https://api.github.com/repos/" + repository +
+        (native ? "/commits?path=resources/profiles&per_page=1" : "/commits?per_page=1"), error, nullptr, cancel);
+    if (!error.empty() || cancelled(cancel))
+        return {};
+    const json commits = json::parse(body, nullptr, false);
+    if (native && commits.is_array() && commits.empty())
+        return github_commit(repository, false, error, cancel); // Custom profile tree.
+    if (!commits.is_array() || commits.empty() || !commits.front().contains("sha") ||
+        !commits.front()["sha"].is_string() || !is_git_commit(commits.front()["sha"].get_ref<const std::string &>())) {
+        error = "The profile source did not provide a profile revision.";
+        return {};
     }
-    return remote_revision(archive_url(source.url), error, cancel);
+    return commits.front()["sha"].get<std::string>();
 }
 
 bool safe_archive_name(const std::string &name)
@@ -204,28 +211,42 @@ bool safe_archive_name(const std::string &name)
 }
 
 bool extract_zip(const std::string &body, const fs::path &destination, std::string &error,
-                 const ProfileSourceManager::CancelFn &cancel = {})
+                 const ProfileSourceManager::CancelFn &cancel, bool direct)
 {
     mz_zip_archive archive {};
     if (!mz_zip_reader_init_mem(&archive, body.data(), body.size(), 0)) {
         error = "The downloaded file is not a valid ZIP archive.";
         return false;
     }
-    const int count = static_cast<int>(mz_zip_reader_get_num_files(&archive));
-    for (int i = 0; i < count; ++i) {
+    std::unique_ptr<mz_zip_archive, decltype(&mz_zip_reader_end)> close(&archive, mz_zip_reader_end);
+    const mz_uint count = mz_zip_reader_get_num_files(&archive);
+    if (direct && count > MAX_PROBE_FILES) {
+        error = "The profile archive contains too many files.";
+        return false;
+    }
+    size_t remaining = MAX_SYNC_BYTES;
+    for (mz_uint i = 0; i < count; ++i) {
         if (cancelled(cancel)) {
             error = "Profile source synchronization was cancelled.";
-            mz_zip_reader_end(&archive);
             return false;
         }
         mz_zip_archive_file_stat stat {};
-        if (!mz_zip_reader_file_stat(&archive, i, &stat))
-            continue;
+        if (!mz_zip_reader_file_stat(&archive, i, &stat) ||
+            mz_zip_reader_get_filename(&archive, i, nullptr, 0) != std::strlen(stat.m_filename) + 1) {
+            error = "The profile archive contains an invalid file entry.";
+            return false;
+        }
         const std::string name = stat.m_filename;
         if (!safe_archive_name(name)) {
             error = "The archive contains an unsafe path.";
-            mz_zip_reader_end(&archive);
             return false;
+        }
+        if (direct) {
+            if (stat.m_uncomp_size > remaining) {
+                error = "The expanded profile archive exceeds the download limit.";
+                return false;
+            }
+            remaining -= static_cast<size_t>(stat.m_uncomp_size);
         }
         const fs::path output = destination / fs::path(name);
         if (mz_zip_reader_is_file_a_directory(&archive, i)) {
@@ -236,11 +257,9 @@ bool extract_zip(const std::string &body, const fs::path &destination, std::stri
         const std::string encoded_output = encode_path(output.string().c_str());
         if (!mz_zip_reader_extract_to_file(&archive, i, encoded_output.c_str(), 0)) {
             error = "Could not extract " + name;
-            mz_zip_reader_end(&archive);
             return false;
         }
     }
-    mz_zip_reader_end(&archive);
     return true;
 }
 
@@ -983,16 +1002,10 @@ bool write_preset(const fs::path &root, const std::string &section_name, const S
     return true;
 }
 
-std::vector<fs::path> selected_ini_files(const fs::path &root)
+using IniFilesByDirectory = std::map<fs::path, std::vector<fs::path>>;
+
+std::vector<fs::path> selected_ini_files(const IniFilesByDirectory &by_directory)
 {
-    std::map<fs::path, std::vector<fs::path>> by_directory;
-    if (!fs::exists(root))
-        return {};
-    for (fs::recursive_directory_iterator it(root), end; it != end; ++it) {
-        if (!fs::is_regular_file(it->path()) || it->path().extension() != ".ini")
-            continue;
-        by_directory[it->path().parent_path()].push_back(it->path());
-    }
     std::vector<fs::path> result;
     for (const auto &[directory, files] : by_directory) {
         fs::path newest;
@@ -1017,7 +1030,14 @@ ProfileSourceSyncResult convert_prusa_tree(const fs::path &input_root, const fs:
                                            const ProfileSourceManager::CancelFn &cancel = {})
 {
     ProfileSourceSyncResult result;
-    const auto files = selected_ini_files(input_root);
+    IniFilesByDirectory by_directory;
+    if (fs::exists(input_root)) {
+        for (fs::recursive_directory_iterator it(input_root), end; it != end; ++it) {
+            if (fs::is_regular_file(it->path()) && it->path().extension() == ".ini")
+                by_directory[it->path().parent_path()].push_back(it->path());
+        }
+    }
+    const auto files = selected_ini_files(by_directory);
     if (files.empty()) {
         result.error = "No PrusaSlicer INI profiles were found in the source.";
         return result;
@@ -1090,6 +1110,20 @@ struct NativePreset
     json        contents;
 };
 
+void consider_profile_root(const fs::path &path, std::vector<fs::path> &roots, size_t &shallowest_depth)
+{
+    if (!boost::iequals(path.filename().string(), "profiles") ||
+        !boost::iequals(path.parent_path().filename().string(), "resources"))
+        return;
+    const auto depth = static_cast<size_t>(std::distance(path.begin(), path.end()));
+    if (depth < shallowest_depth) {
+        roots.clear();
+        shallowest_depth = depth;
+    }
+    if (depth == shallowest_depth)
+        roots.push_back(path);
+}
+
 std::string preset_category(const fs::path &path, const fs::path &root, fs::path &category_path)
 {
     for (fs::path parent = path.parent_path(); parent != root && !parent.empty(); parent = parent.parent_path()) {
@@ -1144,20 +1178,8 @@ ProfileSourceSyncResult import_native_tree(const fs::path &input_root, const fs:
             result.error = "Profile source synchronization was cancelled.";
             return result;
         }
-        if (!fs::is_directory(it->path()))
-            continue;
-        const std::string directory = boost::to_lower_copy(it->path().filename().string());
-        const std::string parent = boost::to_lower_copy(it->path().parent_path().filename().string());
-        if (directory == "profiles" && parent == "resources") {
-            const fs::path relative = it->path().lexically_relative(input_root);
-            const size_t depth = static_cast<size_t>(std::distance(relative.begin(), relative.end()));
-            if (depth < shallowest_depth) {
-                profile_roots.clear();
-                shallowest_depth = depth;
-            }
-            if (depth == shallowest_depth)
-                profile_roots.push_back(it->path());
-        }
+        if (fs::is_directory(it->path()))
+            consider_profile_root(it->path(), profile_roots, shallowest_depth);
     }
     if (profile_roots.empty())
         profile_roots.push_back(input_root);
@@ -1229,9 +1251,176 @@ ProfileSourceSyncResult import_native_tree(const fs::path &input_root, const fs:
     return result;
 }
 
+std::string profile_digest(boost::uuids::detail::sha1 &hash)
+{
+    unsigned int digest[5] {};
+    hash.get_digest(digest);
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << PROFILE_REVISION_PREFIX << std::hex << std::setfill('0');
+    for (const unsigned int word : digest)
+        out << std::setw(8) << word;
+    return out.str();
+}
+
+// Both transports must select the same inputs as the importers. GitHub
+// supplies blob IDs; direct ZIPs only need to inflate the selected entries.
+template<class Entry, class AddContents>
+std::string profile_manifest(bool native, const std::map<fs::path, Entry> &blobs,
+                             const std::vector<fs::path> &profile_roots, AddContents add_contents,
+                             bool strip_archive_wrapper = false)
+{
+    boost::uuids::detail::sha1 hash;
+    size_t count = 0;
+    auto add_blob = [&](const fs::path &path, const Entry &entry) {
+        const std::string filename = path.generic_string();
+        hash.process_bytes(filename.c_str(), filename.size() + 1);
+        ++count;
+        return add_contents(hash, entry);
+    };
+    if (native) {
+        const std::set<fs::path> roots(profile_roots.begin(), profile_roots.end());
+        for (const auto &[path, entry] : blobs) {
+            fs::path root, category;
+            if (!roots.empty()) {
+                root = path.parent_path();
+                while (!root.empty() && !roots.count(root))
+                    root = root.parent_path();
+                if (root.empty())
+                    continue;
+            }
+            if (preset_category(path, root, category).empty())
+                continue;
+            // ZIP release names can change on every build. Keep the vendor
+            // and category which actually qualify imported preset names.
+            const auto name = strip_archive_wrapper ?
+                category.parent_path().filename() / category.filename() / path.lexically_relative(category) : path;
+            if (!add_blob(name, entry))
+                return {};
+        }
+    } else {
+        IniFilesByDirectory ini_files;
+        for (const auto &[path, entry] : blobs)
+            ini_files[path.parent_path()].push_back(path);
+        for (const fs::path &path : selected_ini_files(ini_files))
+            if (!add_blob(strip_archive_wrapper ? path.parent_path().filename() / path.filename() : path, blobs.at(path)))
+                return {};
+    }
+    return count ? profile_digest(hash) : std::string{};
+}
+
 } // namespace
 
-ProfileSourceManager::ProfileSourceManager(AppConfig &config) : m_config(config) {}
+bool ProfileSource::same_source(const ProfileSource &other) const
+{
+    return id == other.id && url == other.url && format == other.format && name == other.name;
+}
+
+bool ProfileSource::matches_request(const ProfileSource &request) const
+{
+    return enabled && same_source(request) && last_check == request.last_check && last_sync == request.last_sync &&
+           revision == request.revision && seen_revision == request.seen_revision && seen_commit == request.seen_commit;
+}
+
+ProfileSourceManager::ProfileSourceManager(AppConfig &config)
+    : m_config(config), m_user(config.get("preset_folder"))
+{
+    // A background sync must not read AppConfig while the GUI is editing it.
+    if (m_user.empty())
+        m_user = DEFAULT_USER_FOLDER_NAME;
+}
+
+std::string ProfileSourceManager::github_profile_revision(ProfileSource::Format format, const std::string &tree_json)
+{
+    const json tree = json::parse(tree_json, nullptr, false);
+    if (!tree.is_object() || !tree.contains("truncated") || tree["truncated"] != false ||
+        !tree.contains("tree") || !tree["tree"].is_array())
+        return {};
+
+    // Hash only the inputs to the converter. A changed ZIP, vendor index,
+    // thumbnail, README, or old version of a Prusa INI is not an update.
+    std::map<fs::path, std::string> blobs;
+    const bool native = format == ProfileSource::Format::Orca;
+    std::vector<fs::path> profile_roots;
+    size_t shallowest_depth = std::numeric_limits<size_t>::max();
+    for (const auto &item : tree["tree"]) {
+        if (!item.contains("path") || !item["path"].is_string() ||
+            !item.contains("type") || !item["type"].is_string())
+            return {};
+        const fs::path path(item["path"].get<std::string>());
+        if (path.empty() || path.has_root_path())
+            return {};
+        if (native && item["type"] == "tree")
+            consider_profile_root(path, profile_roots, shallowest_depth);
+        if (item["type"] != "blob" || path.extension() != (native ? ".json" : ".ini"))
+            continue;
+        if (!item.contains("sha") || !item["sha"].is_string() || item["sha"].get_ref<const std::string &>().empty())
+            return {};
+        blobs.emplace(path, item["sha"].get<std::string>());
+    }
+    return profile_manifest(native, blobs, profile_roots, [](auto &hash, const std::string &sha) {
+        hash.process_bytes(sha.c_str(), sha.size() + 1);
+        return true;
+    });
+}
+
+std::string ProfileSourceManager::direct_profile_revision(const ProfileSource &source, const std::string &body,
+                                                           const CancelFn &cancel)
+{
+    if (cancelled(cancel) || body.empty() || body.size() > MAX_PROBE_ZIP)
+        return {};
+    if (single_ini(source)) {
+        if (body.size() > MAX_PROBE_PROFILE || body.find('=') == std::string::npos || body.find('\0') != std::string::npos)
+            return {};
+        boost::uuids::detail::sha1 hash;
+        hash.process_bytes(body.data(), body.size());
+        return profile_digest(hash);
+    }
+
+    mz_zip_archive archive {};
+    if (!mz_zip_reader_init_mem(&archive, body.data(), body.size(), MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY))
+        return {};
+    std::unique_ptr<mz_zip_archive, decltype(&mz_zip_reader_end)> close(&archive, mz_zip_reader_end);
+    const mz_uint count = mz_zip_reader_get_num_files(&archive);
+    if (count > MAX_PROBE_FILES)
+        return {};
+    const bool native = source.format == ProfileSource::Format::Orca;
+    std::map<fs::path, mz_uint> blobs;
+    std::vector<fs::path> roots;
+    size_t depth = std::numeric_limits<size_t>::max();
+    size_t expanded = MAX_SYNC_BYTES;
+    for (mz_uint i = 0; i < count; ++i) {
+        mz_zip_archive_file_stat stat {};
+        if (cancelled(cancel) || !mz_zip_reader_file_stat(&archive, i, &stat) ||
+            mz_zip_reader_get_filename(&archive, i, nullptr, 0) != std::strlen(stat.m_filename) + 1 ||
+            !safe_archive_name(stat.m_filename) || stat.m_uncomp_size > expanded)
+            return {};
+        expanded -= static_cast<size_t>(stat.m_uncomp_size);
+        const fs::path path(stat.m_filename);
+        if (path.empty() || path.has_root_path())
+            return {};
+        // ZIP writers may omit directory records entirely.
+        if (native)
+            for (fs::path parent = path.parent_path(); !parent.empty(); parent = parent.parent_path())
+                consider_profile_root(parent, roots, depth);
+        if (!stat.m_is_directory && path.extension() == (native ? ".json" : ".ini") && !blobs.emplace(path, i).second)
+            return {};
+    }
+
+    size_t remaining = MAX_PROBE_TOTAL;
+    return profile_manifest(native, blobs, roots, [&](auto &hash, mz_uint index) {
+        mz_zip_archive_file_stat stat {};
+        if (cancelled(cancel) || !mz_zip_reader_file_stat(&archive, index, &stat) ||
+            stat.m_uncomp_size > MAX_PROBE_PROFILE || stat.m_uncomp_size > remaining)
+            return false;
+        std::string bytes(static_cast<size_t>(stat.m_uncomp_size), '\0');
+        if (!mz_zip_reader_extract_to_mem(&archive, index, bytes.data(), bytes.size(), 0))
+            return false;
+        remaining -= bytes.size();
+        hash.process_bytes(bytes.c_str(), bytes.size() + 1);
+        return true;
+    }, true);
+}
 
 ProfileSourceSyncResult ProfileSourceManager::convert_prusa_profiles(const std::string &input_root,
                                                                       const std::string &output_root,
@@ -1271,6 +1460,8 @@ std::vector<ProfileSource> ProfileSourceManager::sources() const
             source.last_sync = entry.value("last_sync", 0LL);
             source.enabled   = entry.value("enabled", false);
             source.revision  = entry.value("revision", "");
+            source.seen_revision = entry.value("seen_revision", "");
+            source.seen_commit = entry.value("seen_commit", "");
             if (!source.id.empty() && !source.url.empty())
                 result.push_back(std::move(source));
         }
@@ -1288,7 +1479,8 @@ void ProfileSourceManager::set_sources(const std::vector<ProfileSource> &sources
                           {"format", source.format == ProfileSource::Format::Orca ? "orca" : "prusa"},
                           {"last_check", source.last_check},
                           {"last_sync", source.last_sync}, {"enabled", source.enabled},
-                          {"revision", source.revision}});
+                          {"revision", source.revision}, {"seen_revision", source.seen_revision},
+                          {"seen_commit", source.seen_commit}});
     m_config.set(CONFIG_KEY, output.dump(-1, ' ', false, json::error_handler_t::replace));
     m_config.save();
 }
@@ -1310,58 +1502,120 @@ bool ProfileSourceManager::remove(const std::string &id, std::string &error)
     current.erase(std::remove_if(current.begin(), current.end(), [&](const ProfileSource &source) { return source.id == id; }), current.end());
     set_sources(current);
     boost::system::error_code ec;
-    const std::string user = m_config.get("preset_folder").empty() ? DEFAULT_USER_FOLDER_NAME : m_config.get("preset_folder");
-    fs::remove_all(fs::path(data_dir()) / PRESET_USER_DIR / user / PRESET_LOCAL_DIR / ("profile_source_" + sanitize(id)), ec);
+    fs::remove_all(fs::path(data_dir()) / PRESET_USER_DIR / m_user / PRESET_LOCAL_DIR / ("profile_source_" + sanitize(id)), ec);
     if (ec)
         error = ec.message();
     return !ec;
 }
 
-ProfileSourceUpdateResult ProfileSourceManager::check_for_update(const ProfileSource &source,
-                                                                  const CancelFn &cancel) const
+void ProfileSourceUpdateResult::set_legacy_revision(std::string fingerprint, unsigned http_status)
 {
+    migrated_revision = std::move(fingerprint);
+    // The repository may have dropped the installed commit. Only a missing
+    // historical tree permits quietly baselining a verified current tree.
+    // Leave network, rate-limit and incomplete-tree errors for the next check.
+    if (!revision.empty() && migrated_revision.empty() && (http_status == 404 || http_status == 410))
+        error.clear();
+}
+
+ProfileSourceUpdateResult ProfileSourceManager::check_for_update(const ProfileSource &source,
+                                                                  const CancelFn &cancel) try
+{
+    if (cancelled(cancel))
+        return {};
     ProfileSourceUpdateResult result;
-    result.revision = source_revision(source, result.error, cancel);
-    if (!result.error.empty())
+    const std::string repository = github_repository(source.url);
+    if (repository.empty()) {
+        const std::string url = archive_url(source.url);
+        if (boost::starts_with(source.seen_revision, PROFILE_REVISION_PREFIX) &&
+            boost::starts_with(source.seen_commit, "http:") && source.seen_commit == remote_cache_key(url, cancel)) {
+            result.revision = source.seen_revision;
+            result.commit = source.seen_commit;
+            return result;
+        }
+        if (cancelled(cancel))
+            return {};
+        const auto body = download(url, result.error, &result.commit, cancel, single_ini(source) ? MAX_PROBE_PROFILE : MAX_PROBE_ZIP);
+        if (result.error.empty()) {
+            result.revision = direct_profile_revision(source, body, cancel);
+            if (result.revision.empty())
+                result.error = "Could not verify direct profile contents within the automatic check limits.";
+        }
         return result;
-    if (source.revision.empty()) {
-        // Migrated configurations may already have an installed source but no
-        // revision. Establish a silent baseline for those; a newly enabled,
-        // never-installed source contains genuinely new profiles and prompts.
-        const std::string user = m_config.get("preset_folder").empty() ?
-            DEFAULT_USER_FOLDER_NAME : m_config.get("preset_folder");
-        const fs::path installed = fs::path(data_dir()) / PRESET_USER_DIR / user /
-            PRESET_LOCAL_DIR / ("profile_source_" + sanitize(source.id));
-        result.update_available = !fs::exists(installed);
-    } else {
-        result.update_available = has_update(source, result.revision);
+    }
+    result.commit = github_commit(repository, source.format == ProfileSource::Format::Orca, result.error, cancel);
+    if (result.commit.empty())
+        return result;
+    if (result.commit == source.seen_commit && !source.seen_revision.empty()) {
+        result.revision = source.seen_revision;
+        return result;
+    }
+    auto revision_at = [&](const std::string &commit, unsigned *status = nullptr) {
+        const std::string tree = download("https://api.github.com/repos/" + repository +
+            "/git/trees/" + commit + "?recursive=1", result.error, nullptr, cancel, MAX_PROBE_ZIP, status);
+        if (!result.error.empty() || cancelled(cancel))
+            return std::string{};
+        const auto revision = github_profile_revision(source.format, tree);
+        if (revision.empty())
+            result.error = "The source did not provide a complete list of compatible profile files.";
+        return revision;
+    };
+    result.revision = revision_at(result.commit);
+    // Compare an older installation at the exact commit it recorded. Do not
+    // swallow the first real update simply because our cache format changed.
+    if (!result.revision.empty() && source.seen_revision.empty() && is_git_commit(source.revision)) {
+        if (result.commit == source.revision)
+            result.migrated_revision = result.revision;
+        else {
+            unsigned status = 0;
+            auto installed = revision_at(source.revision, &status);
+            if (cancelled(cancel))
+                return {};
+            result.set_legacy_revision(std::move(installed), status);
+        }
     }
     return result;
 }
+catch (const std::exception &error) {
+    return {{}, {}, error.what(), {}};
+}
+catch (...) {
+    return {{}, {}, "Could not read the profile revision.", {}};
+}
 
-ProfileSourceSyncResult ProfileSourceManager::sync(const ProfileSource &source, bool record_sync,
+ProfileSourceSyncResult ProfileSourceManager::sync(const ProfileSource &source, bool save_result,
                                                     const CancelFn &cancel) try
 {
     ProfileSourceSyncResult result;
-    std::string revision_error;
-    const std::string profile_revision = source_revision(source, revision_error, cancel);
-    if (!revision_error.empty()) {
-        result.error = revision_error;
-        return result;
+    const std::string repository = github_repository(source.url);
+    ProfileSourceUpdateResult update;
+    // An accepted GitHub offer identifies the exact immutable archive. A
+    // manual Sync must instead check the current revision, even if declined.
+    if (!repository.empty()) {
+        update = !save_result && is_git_commit(source.seen_commit) && !source.seen_revision.empty()
+            ? ProfileSourceUpdateResult{source.seen_revision, source.seen_commit, {}, {}}
+            : check_for_update(source, cancel);
+        if (!update.error.empty() || update.revision.empty()) {
+            if (!save_result || cancelled(cancel)) {
+                result.error = update.error.empty() ? "Profile source synchronization was cancelled." : update.error;
+                return result;
+            }
+            // A manual Sync can still import a valid archive if GitHub truncates its tree.
+            update.revision.clear();
+        }
     }
-    if (record_sync) {
+    if (save_result) {
         auto current = sources();
         for (ProfileSource &item : current)
             if (item.id == source.id)
                 item.last_check = std::time(nullptr);
         set_sources(current);
     }
-    const std::string user = m_config.get("preset_folder").empty() ? DEFAULT_USER_FOLDER_NAME : m_config.get("preset_folder");
-    const fs::path target = fs::path(data_dir()) / PRESET_USER_DIR / user / PRESET_LOCAL_DIR / ("profile_source_" + sanitize(source.id));
+    const fs::path target = fs::path(data_dir()) / PRESET_USER_DIR / m_user / PRESET_LOCAL_DIR / ("profile_source_" + sanitize(source.id));
     // Keep transient trees outside _local. Preset loading enumerates that
     // directory, and an interrupted large import must never look like an
     // installed bundle or burden startup with tens of thousands of files.
-    const fs::path work_root = fs::path(data_dir()) / "cache" / "profile_sources" / sanitize(user);
+    const fs::path work_root = fs::path(data_dir()) / "cache" / "profile_sources" / sanitize(m_user);
     const fs::path staging = work_root / ("profile_source_" + sanitize(source.id) + ".staging");
     const fs::path backup = work_root / ("profile_source_" + sanitize(source.id) + ".backup");
     const fs::path extracted = work_root / ("profile_source_" + sanitize(source.id) + ".download");
@@ -1389,38 +1643,47 @@ ProfileSourceSyncResult ProfileSourceManager::sync(const ProfileSource &source, 
     }
 
     std::string error;
-    std::string body = download(archive_url(source.url), error, nullptr, cancel);
-    if (!error.empty() && boost::starts_with(source.url, "https://github.com/") &&
-        !boost::ends_with(source.url, ".zip")) {
+    const std::string url = archive_url(source.url) + (update.commit.empty() ? "" : "/" + update.commit);
+    const size_t limit = save_result || !repository.empty() ? MAX_SYNC_BYTES : (single_ini(source) ? MAX_PROBE_PROFILE : MAX_PROBE_ZIP);
+    std::string body = download(url, error, repository.empty() ? &update.commit : nullptr, cancel, limit);
+    if (!error.empty() && !repository.empty() && !cancelled(cancel)) {
         error.clear();
-        std::string head_url = source.url;
-        boost::trim_right_if(head_url, boost::is_any_of("/"));
-        body = download(head_url + "/archive/HEAD.zip", error, nullptr, cancel);
+        body = download("https://github.com/" + repository + "/archive/" +
+            (update.commit.empty() ? "HEAD" : update.commit) + ".zip", error, nullptr, cancel, MAX_SYNC_BYTES);
     }
     if (!error.empty()) {
         result.error = error;
         return result;
     }
+    if (repository.empty()) {
+        // Direct links are mutable. Check the bytes we will actually install
+        // rather than trusting a timestamp or the contents of an earlier GET.
+        update.revision = direct_profile_revision(source, body, cancel);
+        if (!save_result && (update.revision.empty() || update.revision != source.seen_revision)) {
+            result.error = "The profile source changed after it was checked.";
+            return result;
+        }
+    }
 
     fs::create_directories(extracted);
     if (source.format == ProfileSource::Format::Prusa) {
-        if (boost::ends_with(boost::to_lower_copy(source.url), ".ini")) {
+        if (single_ini(source)) {
             boost::nowide::ofstream stream((extracted / "source.ini").string(), std::ios::binary);
             stream.write(body.data(), body.size());
-        } else if (!extract_zip(body, extracted, result.error, cancel)) {
+        } else if (!extract_zip(body, extracted, result.error, cancel, repository.empty())) {
             return result;
         }
         result = convert_prusa_tree(extracted, staging, source.name, cancel);
         if (!result.success())
             return result;
     } else {
-        if (!extract_zip(body, extracted, result.error, cancel))
+        if (!extract_zip(body, extracted, result.error, cancel, repository.empty()))
             return result;
         result = import_native_tree(extracted, staging, source, cancel);
         if (!result.success())
             return result;
     }
-    result.revision = profile_revision;
+    result.revision = update.revision;
     fs::remove_all(extracted, ec);
 
     if (result.printers + result.filaments + result.processes == 0) {
@@ -1432,7 +1695,9 @@ ProfileSourceSyncResult ProfileSourceManager::sync(const ProfileSource &source, 
     metadata.id            = "profile_source_" + sanitize(source.id);
     metadata.name          = source.name;
     metadata.version       = "1.0.0";
-    metadata.description   = "Profiles synchronized from " + source.url;
+    // Direct download URLs can contain temporary query credentials. Only
+    // AppConfig needs the URL, not the shareable preset bundle.
+    metadata.description   = "Profiles synchronized from " + source.name;
     metadata.author        = source.format == ProfileSource::Format::Prusa ? "PrusaSlicer profile source" : "OrcaSlicer profile source";
     metadata.imported_time = metadata.updated_time = std::time(nullptr);
     if (!metadata.save_to_json((staging / PRESET_BUNDLE_METADATA).string())) {
@@ -1440,6 +1705,10 @@ ProfileSourceSyncResult ProfileSourceManager::sync(const ProfileSource &source, 
         return result;
     }
 
+    if (cancelled(cancel)) {
+        result.error = "Profile source synchronization was cancelled.";
+        return result;
+    }
     fs::remove_all(backup, ec);
     ec.clear();
     if (fs::exists(target)) {
@@ -1458,12 +1727,12 @@ ProfileSourceSyncResult ProfileSourceManager::sync(const ProfileSource &source, 
         return result;
     }
     fs::remove_all(backup, ec);
-    if (record_sync) {
+    if (save_result) {
         auto current = sources();
         for (ProfileSource &item : current)
             if (item.id == source.id) {
-                item.last_check = item.last_sync = std::time(nullptr);
-                item.revision = result.revision;
+                record_sync(item, result.revision, std::time(nullptr));
+                item.seen_commit = update.commit;
             }
         set_sources(current);
     }
@@ -1482,8 +1751,10 @@ catch (...) {
 
 std::vector<ProfileSource> ProfileSourceManager::stale_enabled_sources(long long max_age_seconds) const
 {
-    const long long now = std::time(nullptr);
     std::vector<ProfileSource> result;
+    if (m_config.get_stealth_mode())
+        return result;
+    const long long now = std::time(nullptr);
     for (const ProfileSource &source : sources())
         if (source.enabled && (source.last_check == 0 || now - source.last_check >= max_age_seconds))
             result.push_back(source);
@@ -1527,7 +1798,35 @@ std::string ProfileSourceManager::make_id(const std::string &name, const std::st
 
 bool ProfileSourceManager::has_update(const ProfileSource &source, const std::string &remote_revision)
 {
-    return !source.revision.empty() && source.revision != remote_revision;
+    if (remote_revision.empty() || remote_revision == source.revision || remote_revision == source.seen_revision)
+        return false;
+    // The old GitHub cache held a ZIP ETag or a commit, not a content
+    // fingerprint. A format change alone must not produce an update offer.
+    if (source.seen_revision.empty() && boost::starts_with(remote_revision, PROFILE_REVISION_PREFIX) &&
+        !boost::starts_with(source.revision, PROFILE_REVISION_PREFIX))
+        return false;
+    return !source.seen_revision.empty() || !source.revision.empty();
+}
+
+bool ProfileSourceManager::record_check(ProfileSource &source, const ProfileSourceUpdateResult &result, long long now)
+{
+    source.last_check = now;
+    if (!result.error.empty() || result.revision.empty())
+        return false;
+    if (!result.migrated_revision.empty())
+        source.revision = result.migrated_revision;
+    const bool offer = has_update(source, result.revision);
+    source.seen_revision = result.revision;
+    source.seen_commit = result.commit;
+    return offer;
+}
+
+void ProfileSourceManager::record_sync(ProfileSource &source, const std::string &revision, long long now)
+{
+    if (source.seen_revision != revision)
+        source.seen_commit.clear();
+    source.revision = source.seen_revision = revision;
+    source.last_check = source.last_sync = now;
 }
 
 } // namespace Slic3r

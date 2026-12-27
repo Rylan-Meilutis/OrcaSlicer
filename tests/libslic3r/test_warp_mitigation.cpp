@@ -233,7 +233,7 @@ TEST_CASE("Automatic mitigation respects saved filament cooling", "[WarpMitigati
     const auto original = config;
     WarpRisk risk;
     risk.free_bow_mm = 1.;
-    risk.asa_cooling_slots.insert(0);
+    risk.cooling_review_slots.insert(0);
     apply_warp_mitigations(config, risk);
     const auto *always_on = config.option<ConfigOptionBools>("reduce_fan_stop_start_freq");
     REQUIRE(always_on->values.size() == 1);
@@ -257,10 +257,11 @@ TEST_CASE("Automatic mitigation respects saved filament cooling", "[WarpMitigati
     CHECK(config.diff(applied).empty());
 }
 
-TEST_CASE("ASA cooling mitigation requires an elevated assigned contact", "[WarpMitigation]")
+TEST_CASE("ABS and ASA cooling advice requires an elevated assigned contact", "[WarpMitigation]")
 {
     auto config = DynamicPrintConfig::full_print_config();
-    config.set_key_value("filament_type", new ConfigOptionStrings({"ASA", "ASA"}));
+    const auto material = GENERATE("ABS", "ASA");
+    config.set_key_value("filament_type", new ConfigOptionStrings({material, material}));
     config.set_key_value("reduce_fan_stop_start_freq", new ConfigOptionBools({true, true}));
     config.set_key_value("chamber_temperature", new ConfigOptionInts({50, 50}));
     config.set_deserialize_strict("curr_bed_type", "Textured PEI Plate");
@@ -272,8 +273,8 @@ TEST_CASE("ASA cooling mitigation requires an elevated assigned contact", "[Warp
     object->add_volume(make_cube(size, size, 2.))->config.set_key_value("extruder", new ConfigOptionInt(1));
     object->add_instance();
     const auto risk = assess_warp_risk(config, model);
-    CHECK((risk.asa_cooling_slots.count(0) == 1) == (size == 80.));
-    CHECK(risk.asa_cooling_slots.count(1) == 0);
+    CHECK((risk.cooling_review_slots.count(0) == 1) == (size == 80.));
+    CHECK(risk.cooling_review_slots.count(1) == 0);
     apply_warp_mitigations(config, risk);
     const auto *always_on = config.option<ConfigOptionBools>("reduce_fan_stop_start_freq");
     CHECK(always_on->get_at(0));

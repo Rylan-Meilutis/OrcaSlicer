@@ -6,6 +6,8 @@
 #include "Exception.hpp"
 #include "Layer.hpp"
 #include "BrickCourseRamps.hpp"
+#include "SequentialGantryGeometry.hpp"
+#include "AABBTreeLines.hpp"
 #include "BridgeDetector.hpp"
 #include "ClipperUtils.hpp"
 #include "Geometry.hpp"
@@ -39,6 +41,9 @@
 #include <string>
 #include <map>
 #include <limits>
+#include <set>
+#include <unordered_map>
+#include <tbb/parallel_for.h>
 
 #include <boost/log/trivial.hpp>
 #include <boost/algorithm/clamp.hpp>
@@ -55,9 +60,10 @@ namespace {
 bool path_is_fully_buried(const ExtrusionPath &path,
                           const ExPolygons &upper_coverage)
 {
+    if (upper_coverage.empty()) return false;
     const Polygons footprint = path.polygons_covered_by_width(
         float(SCALED_EPSILON));
-    return !footprint.empty() && !upper_coverage.empty() && diff_ex(
+    return !footprint.empty() && diff_ex(
         footprint, upper_coverage, ApplySafetyOffset::No).empty();
 }
 
@@ -78,21 +84,51 @@ bool path_is_stagger_candidate(const ExtrusionPath &path, int inset_idx,
            !path.z_contoured;
 }
 
-bool outer_brick_boundary_unchanged(const ExtrusionPath &path,
-                                  const ExPolygons &current_coverage,
-                                  const ExPolygons &upper_coverage)
-{
-    const Polygons footprint = path.polygons_covered_by_width(float(SCALED_EPSILON));
-    if (footprint.empty() || current_coverage.empty() || upper_coverage.empty())
-        return false;
-    const ExPolygons changed = xor_ex(current_coverage, upper_coverage, ApplySafetyOffset::No);
-    return changed.empty() || intersection_ex(footprint, changed, ApplySafetyOffset::No).empty();
-}
+// One invocation of make_perimeters() owns these immutable input masks.
+// Arachne may split a course into hundreds of paths, often of equal width.
+// Keep a bounded set of exact offsets, never quantizing a variable width.
+struct StaggerCoverage {
+    const ExPolygons &current;
+    const ExPolygons &upper;
+    const ExPolygons &lower_staggered;
+    const ExPolygons &lower;
+    bool parallel_inner = false;
+
+    struct Inset {
+        std::optional<coord_t> clearance;
+        ExPolygons area;
+    };
+    std::array<Inset, 4> insets{};
+    size_t next_inset = 0;
+    std::optional<ExPolygons> upper_change{}, lower_change{};
+
+    const ExPolygons &safe_centerlines(coord_t clearance)
+    {
+        for (const Inset &inset : insets)
+            if (inset.clearance == clearance)
+                return inset.area;
+        Inset &inset = insets[next_inset];
+        next_inset = (next_inset + 1) % insets.size();
+        inset.area = shrink_ex(upper, clearance);
+        inset.clearance = clearance;
+        return inset.area;
+    }
+
+    bool outer_boundary_unchanged(const ExtrusionPath &path, bool above)
+    {
+        const ExPolygons &a = above ? current : lower;
+        const ExPolygons &b = above ? upper : current;
+        if (a.empty() || b.empty()) return false;
+        const Polygons footprint = path.polygons_covered_by_width(float(SCALED_EPSILON));
+        if (footprint.empty()) return false;
+        auto &changed = above ? upper_change : lower_change;
+        if (!changed) changed = xor_ex(a, b, ApplySafetyOffset::No);
+        return changed->empty() || intersection_ex(footprint, *changed, ApplySafetyOffset::No).empty();
+    }
+};
 
 bool path_can_be_staggered(const ExtrusionPath &path, int inset_idx,
-                           bool inner_only,
-                           const ExPolygons &current_coverage,
-                           const ExPolygons &upper_coverage)
+                           bool inner_only, StaggerCoverage &coverage)
 {
     if (!path_is_stagger_candidate(path, inset_idx, inner_only))
         return false;
@@ -104,14 +140,14 @@ bool path_can_be_staggered(const ExtrusionPath &path, int inset_idx,
         // the complete bead corridor. This admits vertical structural walls
         // while rejecting top edges and sloped walls where either slice gains
         // or loses material beside the path.
-        return outer_brick_boundary_unchanged(path, current_coverage, upper_coverage);
+        return coverage.outer_boundary_unchanged(path, true);
     }
 
     // Raising an inner wall is safe only when its complete deposited bead is
     // buried by the next model layer. Checking the centerline alone lets the
     // outside half of a bead emerge on sloped walls and beside top surfaces,
     // which makes the brick pattern visible and changes the model envelope.
-    return path_is_fully_buried(path, upper_coverage);
+    return path_is_fully_buried(path, coverage.upper);
 }
 
 void stagger_path(ExtrusionPath &path, int inset_idx, coord_t z_offset)
@@ -141,59 +177,61 @@ void set_staggered_transition_height(ExtrusionPath &path, coord_t z_offset,
     path.z_contoured = true;
 }
 
-ExtrusionPaths add_staggered_course_transitions(
-    const ExtrusionPath &source, int inherited_inset_idx, coord_t z_offset,
-    bool inner_only, const ExPolygons &lower_staggered_coverage,
-    const ExPolygons &lower_coverage, const ExPolygons &current_coverage)
+void adjust_outer_course(ExtrusionPath &path, coord_t z_offset, StaggerCoverage &coverage)
+{
+    path.inset_idx = 0;
+    // Outer beads straddle the slice boundary. Reuse the same boundary
+    // stability test that authorized the previous course, not the eroded
+    // interior used for inner walls. Otherwise every outer course gets
+    // entry flow and its final exposed course never gets half-height flow.
+    const bool lower_course_present = !path.nonplanar_surface &&
+        path_is_stagger_wall(path, 0, false) && coverage.outer_boundary_unchanged(path, false);
+    if (path.staggered_perimeter && !lower_course_present)
+        set_staggered_transition_height(path, z_offset, true);
+    else if (!path.z_contoured && lower_course_present)
+        set_staggered_transition_height(path, z_offset, false);
+}
+
+void add_staggered_course_transitions(
+    ExtrusionPaths &result, ExtrusionPath &source, int inherited_inset_idx, coord_t z_offset,
+    bool inner_only, StaggerCoverage &coverage)
 {
     const int inset_idx = source.inset_idx >= 0 ? source.inset_idx : inherited_inset_idx;
-    if (!inner_only && inset_idx == 0 && !source.nonplanar_surface &&
-        path_is_stagger_wall(source, inset_idx, inner_only)) {
-        ExtrusionPath result = source;
-        result.inset_idx = inset_idx;
-        // Outer beads straddle the slice boundary. Reuse the same boundary
-        // stability test that authorized the previous course, not the eroded
-        // interior used for inner walls. Otherwise every outer course gets
-        // entry flow and its final exposed course never gets half-height flow.
-        const bool lower_course_present = outer_brick_boundary_unchanged(
-            source, lower_coverage, current_coverage);
-        if (result.staggered_perimeter && !lower_course_present)
-            set_staggered_transition_height(result, z_offset, true);
-        else if (!result.z_contoured && lower_course_present)
-            set_staggered_transition_height(result, z_offset, false);
-        return {std::move(result)};
+    if (!inner_only && inset_idx == 0) {
+        adjust_outer_course(source, z_offset, coverage);
+        result.emplace_back(std::move(source));
+        return;
     }
+    const ExPolygons &lower_staggered_coverage = coverage.lower_staggered;
     if (!path_is_stagger_wall(source, inset_idx, inner_only) ||
         source.nonplanar_surface ||
         lower_staggered_coverage.empty()) {
-        ExtrusionPath result = source;
-        result.inset_idx = inset_idx;
+        source.inset_idx = inset_idx;
         // With no lower brick course, every newly raised path is the entrance
         // bead and must span the otherwise missing half layer below it.
-        if (result.staggered_perimeter)
-            set_staggered_transition_height(result, z_offset, true);
-        return {std::move(result)};
+        if (source.staggered_perimeter)
+            set_staggered_transition_height(source, z_offset, true);
+        result.emplace_back(std::move(source));
+        return;
     }
 
-    const Polyline source_polyline = source.polyline.to_polyline();
-    Polylines fragments = intersection_pl(
-        Polylines{source_polyline}, lower_staggered_coverage);
-    append(fragments, diff_pl(Polylines{source_polyline}, lower_staggered_coverage));
+    Polylines subject;
+    subject.emplace_back(source.polyline.to_polyline());
+    Polylines fragments = intersection_pl(subject, lower_staggered_coverage);
+    const bool intersects_lower = !fragments.empty();
+    append(fragments, diff_pl(subject, lower_staggered_coverage));
     if (fragments.size() <= 1) {
-        ExtrusionPath result = source;
-        result.inset_idx = inset_idx;
-        const bool lower_course_present = !intersection_pl(
-            Polylines{source_polyline}, lower_staggered_coverage).empty();
-        if (result.staggered_perimeter && !lower_course_present)
-            set_staggered_transition_height(result, z_offset, true);
-        else if (!result.staggered_perimeter && lower_course_present)
-            set_staggered_transition_height(result, z_offset, false);
-        return {std::move(result)};
+        source.inset_idx = inset_idx;
+        if (source.staggered_perimeter && !intersects_lower)
+            set_staggered_transition_height(source, z_offset, true);
+        else if (!source.staggered_perimeter && intersects_lower)
+            set_staggered_transition_height(source, z_offset, false);
+        result.emplace_back(std::move(source));
+        return;
     }
-    restore_source_path_order(source_polyline, fragments);
+    restore_source_path_order(subject.front(), fragments);
 
-    ExtrusionPaths result;
-    result.reserve(fragments.size());
+    const size_t start = result.size();
     for (const Polyline &fragment : fragments) {
         if (fragment.points.size() < 2)
             continue;
@@ -214,7 +252,7 @@ ExtrusionPaths add_staggered_course_transitions(
         else if (!path.staggered_perimeter && lower_course_present)
             set_staggered_transition_height(path, z_offset, false);
     }
-    return result.empty() ? ExtrusionPaths{source} : result;
+    if (start == result.size()) result.emplace_back(std::move(source));
 }
 
 void ramp_staggered_endpoint(ExtrusionPath &path, bool at_start,
@@ -269,21 +307,21 @@ void ramp_staggered_endpoint(ExtrusionPath &path, bool at_start,
         path.polyline.reverse();
 }
 
-ExtrusionPaths stagger_supported_fragments(const ExtrusionPath &source,
-                                           int inherited_inset_idx,
-                                           coord_t z_offset,
-                                           bool inner_only,
-                                           const ExPolygons &current_coverage,
-                                           const ExPolygons &upper_coverage)
+void append_staggered_course(ExtrusionPaths &paths, ExtrusionPath &source,
+                             int inherited_inset_idx, coord_t z_offset,
+                             bool inner_only, StaggerCoverage &coverage)
 {
     const int inset_idx = source.inset_idx >= 0 ? source.inset_idx : inherited_inset_idx;
-    if (!path_is_stagger_candidate(source, inset_idx, inner_only))
-        return {source};
-    if (path_can_be_staggered(
-            source, inset_idx, inner_only, current_coverage, upper_coverage)) {
-        ExtrusionPath result = source;
-        stagger_path(result, inset_idx, z_offset);
-        return {std::move(result)};
+    // Move complete courses straight to the result. Only the two actual
+    // clipping stages may need to construct paths with new points.
+    auto emit = [&](ExtrusionPath &path) {
+        add_staggered_course_transitions(paths, path, inset_idx, z_offset, inner_only, coverage);
+    };
+    if (!path_is_stagger_candidate(source, inset_idx, inner_only) || coverage.upper.empty())
+        return emit(source);
+    if (path_can_be_staggered(source, inset_idx, inner_only, coverage)) {
+        stagger_path(source, inset_idx, z_offset);
+        return emit(source);
     }
 
     // Clip the centerline against coverage inset by the bead radius. This
@@ -291,30 +329,29 @@ ExtrusionPaths stagger_supported_fragments(const ExtrusionPath &source,
     // any raised bead fragment to protrude beyond the next layer. Intersected
     // and subtracted fragments are restored to source order before extrusion.
     const coord_t clearance = scale_(0.5 * source.width) + coord_t(SCALED_EPSILON);
-    const ExPolygons safe_centerline_area = shrink_ex(upper_coverage, clearance);
+    const ExPolygons &safe_centerline_area = coverage.safe_centerlines(clearance);
     if (safe_centerline_area.empty())
-        return {source};
+        return emit(source);
 
-    const Polyline source_polyline = source.polyline.to_polyline();
-    Polylines fragments = intersection_pl(Polylines{source_polyline}, safe_centerline_area);
-    append(fragments, diff_pl(Polylines{source_polyline}, safe_centerline_area));
+    Polylines subject;
+    subject.emplace_back(source.polyline.to_polyline());
+    Polylines fragments = intersection_pl(subject, safe_centerline_area);
+    append(fragments, diff_pl(subject, safe_centerline_area));
     if (fragments.size() <= 1)
-        return {source};
-    restore_source_path_order(source_polyline, fragments);
+        return emit(source);
+    restore_source_path_order(subject.front(), fragments);
 
-    ExtrusionPaths result;
-    result.reserve(fragments.size());
+    const size_t start = paths.size();
     for (const Polyline &fragment : fragments) {
         if (fragment.points.size() < 2)
             continue;
-        result.emplace_back(Polyline3(fragment), source);
-        ExtrusionPath &path = result.back();
+        ExtrusionPath path(Polyline3(fragment), source);
         path.inset_idx = inset_idx;
-        if (path_can_be_staggered(
-                path, inset_idx, inner_only, current_coverage, upper_coverage))
+        if (path_can_be_staggered(path, inset_idx, inner_only, coverage))
             stagger_path(path, inset_idx, z_offset);
+        emit(path);
     }
-    return result.empty() ? ExtrusionPaths{source} : result;
+    if (paths.size() == start) emit(source);
 }
 
 coord_t entity_max_relative_z(const ExtrusionEntity &entity)
@@ -431,62 +468,82 @@ void apply_nonplanar_interlocking_walls(ExtrusionEntity &entity,
                                         int inherited_inset_idx,
                                         double depth, double wavelength,
                                         double resolution, int layer_id,
-                                        const ExPolygons &current_coverage,
                                         const ExPolygons &upper_coverage)
 {
     const int inset_idx = entity.inset_idx >= 0 ? entity.inset_idx : inherited_inset_idx;
     if (auto *path = dynamic_cast<ExtrusionPath *>(&entity)) {
-        if (path_can_be_staggered(*path, inset_idx, true,
-                                  current_coverage, upper_coverage))
+        if (path_is_stagger_candidate(*path, inset_idx, true) && path_is_fully_buried(*path, upper_coverage))
             interlock_inner_wall_path(*path, inset_idx, depth, wavelength,
                                       resolution, layer_id);
     } else if (auto *multipath = dynamic_cast<ExtrusionMultiPath *>(&entity)) {
         for (ExtrusionPath &path : multipath->paths)
             apply_nonplanar_interlocking_walls(path, inset_idx, depth, wavelength,
-                                               resolution, layer_id, current_coverage,
-                                               upper_coverage);
+                                               resolution, layer_id, upper_coverage);
     } else if (auto *loop = dynamic_cast<ExtrusionLoop *>(&entity)) {
         for (ExtrusionPath &path : loop->paths)
             apply_nonplanar_interlocking_walls(path, inset_idx, depth, wavelength,
-                                               resolution, layer_id, current_coverage,
-                                               upper_coverage);
+                                               resolution, layer_id, upper_coverage);
     } else if (auto *collection = dynamic_cast<ExtrusionEntityCollection *>(&entity)) {
         for (ExtrusionEntity *child : collection->entities)
             apply_nonplanar_interlocking_walls(*child, inset_idx, depth, wavelength,
-                                               resolution, layer_id, current_coverage,
-                                               upper_coverage);
+                                               resolution, layer_id, upper_coverage);
     }
+}
+
+// A curved cut can split one Arachne course into hundreds of widths.
+// Classify independent inner paths with private offset caches, then join
+// in source order before choosing a seam or smoothing across boundaries.
+ExtrusionPaths staggered_courses(ExtrusionPaths &source, int inset_idx, coord_t z_offset, bool inner_only,
+                                 StaggerCoverage &coverage)
+{
+    ExtrusionPaths result;
+    if (!coverage.parallel_inner || source.size() < 64 || inset_idx <= 0 || inset_idx % 2 == 0) {
+        result.reserve(source.size());
+        for (ExtrusionPath &path : source)
+            append_staggered_course(result, path, inset_idx, z_offset, inner_only, coverage);
+        return result;
+    }
+
+    std::array<ExtrusionPaths, 4> batches;
+    const size_t workers = std::min(batches.size(), source.size() / 32);
+    tbb::parallel_for(size_t(0), workers, [&](size_t worker) {
+        StaggerCoverage local{coverage.current, coverage.upper, coverage.lower_staggered, coverage.lower};
+        const size_t first = source.size() * worker / workers;
+        const size_t last = source.size() * (worker + 1) / workers;
+        auto &batch = batches[worker];
+        batch.reserve(last - first);
+        for (size_t i = first; i < last; ++i)
+            append_staggered_course(batch, source[i], inset_idx, z_offset, inner_only, local);
+    });
+    size_t count = 0;
+    for (const auto &batch : batches) count += batch.size();
+    result.reserve(count);
+    for (auto &batch : batches)
+        result.insert(result.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+    return result;
 }
 
 void apply_staggered_perimeters(ExtrusionEntity &entity, int inherited_inset_idx,
                                 coord_t z_offset, bool inner_only,
-                                const ExPolygons &current_coverage,
-                                const ExPolygons &upper_coverage,
-                                const ExPolygons &lower_staggered_coverage,
-                                const ExPolygons &lower_coverage)
+                                StaggerCoverage &coverage)
 {
     const int inset_idx = entity.inset_idx >= 0 ? entity.inset_idx : inherited_inset_idx;
     if (auto *path = dynamic_cast<ExtrusionPath *>(&entity)) {
-        if (path_can_be_staggered(
-                *path, inset_idx, inner_only, current_coverage, upper_coverage)) {
+        if (path_can_be_staggered(*path, inset_idx, inner_only, coverage)) {
             stagger_path(*path, inset_idx, z_offset);
             if (!inner_only && inset_idx == 0) {
-                *path = add_staggered_course_transitions(*path, inset_idx,
-                    z_offset, inner_only, lower_staggered_coverage,
-                    lower_coverage, current_coverage).front();
+                adjust_outer_course(*path, z_offset, coverage);
                 return;
             }
             const bool continues_lower_course = !intersection_pl(
-                Polylines{path->polyline.to_polyline()}, lower_staggered_coverage).empty();
+                Polylines{path->polyline.to_polyline()}, coverage.lower_staggered).empty();
             if (!continues_lower_course)
                 set_staggered_transition_height(*path, z_offset, true);
         } else if (!inner_only && inset_idx == 0) {
-            *path = add_staggered_course_transitions(*path, inset_idx,
-                z_offset, inner_only, lower_staggered_coverage,
-                lower_coverage, current_coverage).front();
+            adjust_outer_course(*path, z_offset, coverage);
         } else if (path_is_stagger_candidate(*path, inset_idx, inner_only) &&
                    !intersection_pl(Polylines{path->polyline.to_polyline()},
-                                    lower_staggered_coverage).empty()) {
+                                    coverage.lower_staggered).empty()) {
             path->inset_idx = inset_idx;
             set_staggered_transition_height(*path, z_offset, false);
         }
@@ -495,32 +552,14 @@ void apply_staggered_perimeters(ExtrusionEntity &entity, int inherited_inset_idx
         // let one exposed segment disable brick staggering for every buried
         // segment in the same multipath. G-code already supports a different
         // Z on consecutive Polyline3 paths and emits the connecting Z move.
-        ExtrusionPaths paths;
-        for (const ExtrusionPath &path : multipath->paths) {
-            ExtrusionPaths supported = stagger_supported_fragments(
-                path, inset_idx, z_offset, inner_only, current_coverage,
-                upper_coverage);
-            for (const ExtrusionPath &fragment : supported)
-                append(paths, add_staggered_course_transitions(
-                    fragment, inset_idx, z_offset, inner_only,
-                    lower_staggered_coverage, lower_coverage, current_coverage));
-        }
+        ExtrusionPaths paths = staggered_courses(multipath->paths, inset_idx, z_offset, inner_only, coverage);
         detail::smooth_staggered_transitions(paths, z_offset, false);
         multipath->paths = std::move(paths);
     } else if (auto *loop = dynamic_cast<ExtrusionLoop *>(&entity)) {
         // The same loop may contain independently classified overhang and
         // perimeter sections. Raise only the buried ordinary sections; the
         // exposed portions stay at nominal Z and retain the model envelope.
-        ExtrusionPaths paths;
-        for (const ExtrusionPath &path : loop->paths) {
-            ExtrusionPaths supported = stagger_supported_fragments(
-                path, inset_idx, z_offset, inner_only, current_coverage,
-                upper_coverage);
-            for (const ExtrusionPath &fragment : supported)
-                append(paths, add_staggered_course_transitions(
-                    fragment, inset_idx, z_offset, inner_only,
-                    lower_staggered_coverage, lower_coverage, current_coverage));
-        }
+        ExtrusionPaths paths = staggered_courses(loop->paths, inset_idx, z_offset, inner_only, coverage);
         // A closed course has no geometric beginning, so choose its lowest
         // supported fragment as the emission start. This retains one
         // continuous loop while preventing a seam prime at the raised height
@@ -530,10 +569,7 @@ void apply_staggered_perimeters(ExtrusionEntity &entity, int inherited_inset_idx
         loop->paths = std::move(paths);
     } else if (auto *collection = dynamic_cast<ExtrusionEntityCollection *>(&entity)) {
         for (ExtrusionEntity *child : collection->entities)
-            apply_staggered_perimeters(
-                *child, inset_idx, z_offset, inner_only, current_coverage,
-                upper_coverage,
-                lower_staggered_coverage, lower_coverage);
+            apply_staggered_perimeters(*child, inset_idx, z_offset, inner_only, coverage);
         // Resolve the physical Z dependency before applying the configured
         // wall order: lower courses must exist before a neighboring raised
         // wall is deposited. Stable ordering preserves the user's inner /
@@ -762,6 +798,521 @@ void detail::smooth_staggered_transitions(ExtrusionPaths &paths, coord_t z_offse
     }
 }
 
+void detail::reconcile_short_brick_ramps(const std::vector<BrickLayer> &layers, const std::function<void()> &cancel,
+                                         const SequentialGantryGeometry *gantry,
+                                         const std::vector<std::vector<const ExtrusionPath *>> *layer_bridges)
+{
+    Lines steep;
+    struct Zone { size_t first, last, offset; };
+    std::vector<Zone> zones;
+    double bead_radius = 0., max_offset = 0.;
+    const auto native = [](const ExtrusionPath &p) {
+        return p.role() == erPerimeter && (p.staggered_perimeter || p.staggered_transition) &&
+            p.z_contoured && !p.nonplanar_surface && !p.nonplanar_shell && !p.nonplanar_schedule_owned &&
+            !p.contour_z_generated && !p.is_force_no_extrusion() && p.np_flow.empty() && p.height > 0.;
+    };
+    assert(!layer_bridges || (gantry && layer_bridges->size() == layers.size()));
+    for (size_t li = 0; li < layers.size(); ++li) {
+        const BrickLayer &layer = layers[li];
+        cancel();
+        if (layer_bridges) {
+            const auto &bridges = (*layer_bridges)[li];
+            if (bridges.empty() || gantry->empty()) continue;
+            // A bridge must retain its wall anchors. Moving it ahead
+            // of those walls, or allowing a nozzle to graze their raised tops,
+            // is not a clearance fix. Retire only the conflicting brick offsets.
+            std::vector<PrintedToolpathObstacle> raised;
+            const auto xyz = [](const Point3 &p) -> Vec3d { return p.cast<double>() * SCALING_FACTOR; };
+            for_each_extrusion_path(*layer.walls, [&](const ExtrusionPath &p) {
+                if (!native(p)) return;
+                for (const Line3 &line : p.polyline.lines())
+                    if (std::max(line.a.z(), line.b.z()) > 0)
+                        raised.push_back(make_printed_toolpath_obstacle({xyz(line.a), xyz(line.b)}, p.width));
+            });
+            if (raised.empty()) continue;
+            ToolheadObstacleBroadphase index(*gantry);
+            std::vector<const PrintedToolpathObstacle *> candidates, one(1);
+            std::vector<size_t> indices;
+            const size_t start = steep.size();
+            for (const ExtrusionPath *bridge : bridges) {
+                cancel();
+                for (const Line3 &line : bridge->polyline.lines()) {
+                    const Vec3d a = xyz(line.a), b = xyz(line.b);
+                    index.select(a, b, raised, candidates, indices);
+                    for (size_t i : indices) {
+                        one[0] = &raised[i];
+                        if (!check_nonplanar_deposition_clearance(a, b, *gantry, one, bridge->height)) continue;
+                        // A long wall can graze one short bridge anchor. Do not
+                        // flatten its entire length or the rest of the layer.
+                        const auto &hit = raised[i];
+                        const double reach = gantry->maximum_xy_reach(hit.top_z + .001) + .5 * hit.line_width;
+                        BoundingBox area = get_extents<true>(Points{line.a.to_point(), line.b.to_point()});
+                        area.offset(scaled<coord_t>(reach + .002));
+                        Line wall(hit.centerline.first_point(), hit.centerline.last_point());
+                        if (!wall.clip_with_bbox(area)) continue;
+                        if (wall.a == wall.b) ++wall.b.x();
+                        steep.push_back(wall);
+                        bead_radius = std::max(bead_radius, scaled<double>(.5 * hit.line_width));
+                        max_offset = std::max(max_offset, scaled<double>(hit.top_z));
+                    }
+                }
+            }
+            if (steep.size() != start) {
+                // Include the adjacent courses; overlapping repairs need one
+                // common taper so their Z offsets agree at every junction.
+                const size_t first = li == 0 ? 0 : li - 1, last = std::min(li + 1, layers.size() - 1);
+                if (zones.empty() || first > zones.back().last + 1)
+                    zones.push_back({first, last, start});
+                else
+                    zones.back().last = last;
+            }
+            continue;
+        }
+        bool has_closing = false, has_ramp = false;
+        for_each_extrusion_path(*layer.walls, [&](const ExtrusionPath &p) {
+            if (!native(p)) return;
+            has_closing |= p.staggered_transition && !p.staggered_perimeter && p.height < layer.height - EPSILON;
+            for (const auto &line : p.polyline.lines()) {
+                const double dz = std::abs(double(line.b.z()) - line.a.z());
+                has_ramp |= p.staggered_perimeter && dz > 0.;
+                const Line xy = line.to_line();
+                if (dz <= 0.5 * xy.length() + 1.) continue;
+                // A single rounded XY point can still carry a Z jump.
+                steep.emplace_back(xy.a, xy.a == xy.b ? Point(xy.a.x() + 1, xy.a.y()) : xy.b);
+                bead_radius = std::max(bead_radius, scaled<double>(.5 * p.width));
+                max_offset = std::max({max_offset, std::abs(double(line.a.z())), std::abs(double(line.b.z()))});
+            }
+        });
+        if ((!has_closing && !has_ramp) || !gantry || gantry->empty()) continue;
+
+        // Arachne can terminate a widening strand exactly on a turning wall.
+        // They are distinct extrusion owners but share a physical junction.
+        // Reordering whole owners is insufficient if the second one contains
+        // both closing and raised courses. Associate their actual common XY
+        // vertices, then repair only segment pairs which the toolhead hits.
+        using Owner = size_t;
+        std::unordered_map<Point, std::vector<Owner>, PointHash> at_vertex;
+        std::set<std::pair<Owner, Owner>> joins;
+        std::vector<std::pair<Owner, const ExtrusionPath *>> rising_or_closing;
+        std::vector<PrintedToolpathObstacle> raised;
+        std::vector<Owner> owners;
+        size_t next_owner = 0;
+        const auto xyz = [](const Point3 &p) -> Vec3d { return p.cast<double>() * SCALING_FACTOR; };
+        const auto visit = [&](const ExtrusionEntity *entity, auto &&self) -> void {
+            if (const auto *group = dynamic_cast<const ExtrusionEntityCollection *>(entity)) {
+                for (const auto *child : group->entities) self(child, self);
+                return;
+            }
+            const Owner owner = next_owner++;
+            for_each_extrusion_path(*entity, [&](const ExtrusionPath &p) {
+                if (p.role() != erPerimeter || p.size() < 2) return;
+                for (const Point3 &point : p.polyline.points) {
+                    const Point key(coord_t(std::llround(unscale_(double(point.x())) * 1000.)),
+                                    coord_t(std::llround(unscale_(double(point.y())) * 1000.)));
+                    auto &linked = at_vertex[key];
+                    if (std::find(linked.begin(), linked.end(), owner) != linked.end()) continue;
+                    for (Owner other : linked) { joins.emplace(owner, other); joins.emplace(other, owner); }
+                    linked.push_back(owner);
+                }
+                if (!native(p)) return;
+                if (!p.staggered_perimeter && p.height < layer.height - EPSILON) rising_or_closing.emplace_back(owner, &p);
+                if (!p.staggered_perimeter) return;
+                bool rising = false;
+                for (const Line3 &line : p.polyline.lines()) {
+                    if (std::max(line.a.z(), line.b.z()) <= 0) continue;
+                    rising |= line.a.z() != line.b.z();
+                    raised.push_back(make_printed_toolpath_obstacle({xyz(line.a), xyz(line.b)}, p.width));
+                    owners.push_back(owner);
+                }
+                if (rising) rising_or_closing.emplace_back(owner, &p);
+            });
+        };
+        visit(layer.walls, visit);
+        if ((joins.empty() && !has_ramp) || raised.empty()) continue;
+        ToolheadObstacleBroadphase index(*gantry);
+        std::vector<const PrintedToolpathObstacle *> candidates, single(1);
+        std::vector<size_t> indices;
+        // An uphill ramp within one wall is scheduled by uphill_brick_courses.
+        // Different walls cannot interleave their height bands, and the low
+        // end of one ramp can hit a neighbouring crest without the centrelines
+        // sharing a vertex. Test only the varying sections of these ramps.
+        for (const auto &[owner, p] : rising_or_closing)
+            for (const Line3 &line : p->polyline.lines()) {
+                if (p->staggered_perimeter && line.a.z() == line.b.z()) continue;
+                const Vec3d a = xyz(line.a), b = xyz(line.b);
+                index.select(a, b, raised, candidates, indices);
+                for (size_t i : indices) {
+                    if (p->staggered_perimeter ? owner == owners[i] : !joins.count({owner, owners[i]})) continue;
+                    single.front() = &raised[i];
+                    if (!check_nonplanar_deposition_clearance(a, b, *gantry, single, p->height)) continue;
+                    Line low = line.to_line();
+                    Line high(raised[i].centerline.first_point(), raised[i].centerline.last_point());
+                    BoundingBox low_bounds = get_extents<true>(Points{low.a, low.b}), high_bounds = raised[i].bbox;
+                    const double reach = scaled<double>(gantry->maximum_xy_reach(raised[i].top_z + .001));
+                    low_bounds.offset(coord_t(reach + .5 * scaled<double>(raised[i].line_width)));
+                    high_bounds.offset(coord_t(reach));
+                    const auto add = [&](Line edge, const BoundingBox &box) {
+                        if (edge.clip_with_bbox(box)) {
+                            if (edge.a == edge.b) ++edge.b.x();
+                            steep.push_back(edge);
+                        }
+                    };
+                    add(low, high_bounds);
+                    add(high, low_bounds);
+                    bead_radius = std::max(bead_radius, .5 * scaled<double>(std::max(raised[i].line_width, double(p->width))));
+                    max_offset = std::max(max_offset, scaled<double>(raised[i].top_z));
+                }
+            }
+    }
+    if (steep.empty()) return;
+    // A bridge can hit an already tapered wall. Size the second taper
+    // for the full vertical stagger, including the next closing course.
+    if (layer_bridges) {
+        for (const auto &layer : layers) {
+            cancel();
+            for_each_extrusion_path(*layer.walls, [&](const ExtrusionPath &p) {
+                if (native(p))
+                    for (const Point3 &v : p.polyline.points) {
+                        const double bottom = v.z() - scaled<double>(p.height - layer.height);
+                        max_offset = std::max({max_offset, std::abs(double(v.z())), std::abs(bottom)});
+                    }
+            });
+        }
+    }
+    // For a bridge the problem is local in Z as well as XY. Keep the
+    // full stack for unpaired geometric defects and when a local restart
+    // could need more than the ordinary half-layer brick transition.
+    if (!layer_bridges || std::any_of(layers.begin(), layers.end(), [max_offset](const BrickLayer &layer) {
+            return unscale_(max_offset) > 0.5 * layer.height + EPSILON;
+        }))
+        zones = {{0, layers.size() - 1, 0}};
+    AABBTreeLines::LinesDistancer<Line> problems;
+    bool adjust_top = true, adjust_bottom = true;
+    const double core = std::max(2. * bead_radius, 2. * max_offset);
+    double fade = std::max(core, 4. * max_offset);
+    if (gantry && !gantry->empty()) {
+        // Fading two flat adjacent courses independently over a single bead
+        // can create a new ramp steeper than the nozzle shoulder can traverse.
+        // Distance to the repair is 1-Lipschitz: choose the fade so its rise
+        // over the shoulder's reach (plus the neighbour's bead and sampling
+        // margin) fits below the first band. Do not propagate a local repair
+        // arbitrarily far for degenerate bands; the writer still checks every
+        // deposited segment against the full toolhead.
+        double rise = .04; // maximum deposition contact at the nozzle tip
+        for (const auto &slice : gantry->slices)
+            if (slice.height > EPSILON)
+                rise = std::min(rise, slice.height);
+        const double reach = scaled<double>(gantry->maximum_xy_reach(unscale_(max_offset) + .001)) +
+            bead_radius + .5 * core;
+        if (rise > .001)
+            fade = std::max(fade, std::min((layer_bridges ? 14. : 10.) * core, unscale_(max_offset) * reach / (rise - .001)));
+    }
+    const auto weight = [core, fade](double distance) { return std::clamp((distance - core) / fade, 0., 1.); };
+    // The same XY field applies to *both* surfaces of the native bead: if its
+    // original top is nominal_z + d and its height is h + e, its bottom is
+    // nominal_z - h + d - e. Scaling d and e together keeps neighbouring
+    // courses matched, including the entry and final realignment thickness.
+    const auto repair = [&](const ExtrusionPath &p, double h) {
+        ExtrusionPaths pieces;
+        if (!native(p) || p.size() < 2) return pieces;
+        bool changed = false;
+        const auto segment = [&](const Point3 &a, const Point3 &b, double da, double db, auto &&self) -> void {
+            const double length = (b.to_point() - a.to_point()).cast<double>().norm();
+            // Distance to the problem set is 1-Lipschitz. Prune long lines
+            // proved wholly inside or outside, but catch crossings whose two
+            // endpoints are both far from a small local repair.
+            const bool inside = std::max(da, db) + .5 * length <= core;
+            const double extra = scaled<double>(p.height - h);
+            const double min_distance = .5 * (da + db - length);
+            const bool outside = min_distance >= core + fade ||
+                (layer_bridges && max_offset * weight(min_distance) >=
+                    std::max({std::abs(double(a.z())), std::abs(double(b.z())), std::abs(a.z() - extra), std::abs(b.z() - extra)}));
+            if (!inside && !outside && length > .25 * core) {
+                const Point3 mid = Line3(a, b).midpoint();
+                const double dm = problems.distance_from_lines<false>(mid.to_point());
+                self(a, mid, da, dm, self);
+                self(mid, b, dm, db, self);
+                return;
+            }
+            const double wa = weight(da), wb = weight(db);
+            // Intersect taper limits instead of multiplying an existing ramp: each
+            // surface must stay below both masks without compounding their slopes.
+            const auto constrain = [&](double z, double w) {
+                if (!layer_bridges) return z * w;
+                if (w >= 1.) return z;
+                return std::clamp(z, -max_offset * w, max_offset * w);
+            };
+            const double a_top = adjust_top ? constrain(a.z(), wa) : a.z();
+            const double b_top = adjust_top ? constrain(b.z(), wb) : b.z();
+            const Point3 first(a.to_point(), coord_t(std::llround(a_top)));
+            const Point3 last(b.to_point(), coord_t(std::llround(b_top)));
+            if (first == last) return;
+            const double a_bottom = adjust_bottom ? constrain(a.z() - extra, wa) : a.z() - extra;
+            const double b_bottom = adjust_bottom ? constrain(b.z() - extra, wb) : b.z() - extra;
+            const float height = outside ? p.height : layer_bridges ?
+                float(h + .5 * unscale_(a_top + b_top - a_bottom - b_bottom)) :
+                float(h + .5 * (wa + wb) * (p.height - h));
+            changed |= first != a || last != b || height != p.height;
+            const bool nominal = first.z() == 0 && last.z() == 0 && height == float(h);
+            const bool raised = !nominal && p.staggered_perimeter;
+            const bool transition = !nominal && (p.staggered_transition || height != p.height);
+            if (!pieces.empty() && pieces.back().height == height && pieces.back().staggered_perimeter == raised &&
+                pieces.back().staggered_transition == transition && pieces.back().last_point3() == first)
+                pieces.back().polyline.points.emplace_back(last);
+            else {
+                pieces.emplace_back(Polyline3(Points3{first, last}), p);
+                ExtrusionPath &part = pieces.back();
+                part.height = height;
+                part.mm3_per_mm = p.mm3_per_mm * double(height) / p.height;
+                part.staggered_perimeter = raised;
+                part.staggered_transition = transition;
+                part.z_contoured = !nominal;
+            }
+        };
+        const Points3 &points = p.polyline.points;
+        double da = problems.distance_from_lines<false>(points.front().to_point());
+        for (size_t i = 1; i < points.size(); ++i) {
+            const double db = problems.distance_from_lines<false>(points[i].to_point());
+            segment(points[i - 1], points[i], da, db, segment);
+            da = db;
+        }
+        if (!changed) pieces.clear();
+        return pieces;
+    };
+    const auto rewrite = [&](ExtrusionEntity *&entity, double h, auto &&self) -> void {
+        if (auto *group = dynamic_cast<ExtrusionEntityCollection *>(entity)) {
+            for (auto *&child : group->entities) self(child, h, self);
+        } else if (auto *path = dynamic_cast<ExtrusionPath *>(entity)) {
+            auto parts = repair(*path, h);
+            if (parts.size() == 1) *path = std::move(parts.front());
+            else if (!parts.empty()) {
+                auto *multi = new ExtrusionMultiPath(*path);
+                multi->paths = std::move(parts);
+                multi->inset_idx = path->inset_idx;
+                delete entity;
+                entity = multi;
+            }
+        } else {
+            auto *loop = dynamic_cast<ExtrusionLoop *>(entity);
+            auto *multi = dynamic_cast<ExtrusionMultiPath *>(entity);
+            if (!loop && !multi) return;
+            auto &paths = loop ? loop->paths : multi->paths;
+            ExtrusionPaths rewritten;
+            for (auto &p : paths) {
+                auto parts = repair(p, h);
+                if (parts.empty()) rewritten.emplace_back(std::move(p));
+                else append(rewritten, std::move(parts));
+            }
+            paths = std::move(rewritten);
+        }
+    };
+    for (size_t i = 0; i < zones.size(); ++i) {
+        const Zone &zone = zones[i];
+        const size_t end = i + 1 == zones.size() ? steep.size() : zones[i + 1].offset;
+        problems = AABBTreeLines::LinesDistancer<Line>(Lines(steep.begin() + zone.offset, steep.begin() + end));
+        // Each modified upper surface is the next layer's lower surface,
+        // including the thinning entry and thickening exit of this zone.
+        for (size_t li = zone.first; li <= zone.last + 1 && li < layers.size(); ++li) {
+            cancel();
+            adjust_top = li <= zone.last;
+            adjust_bottom = li > zone.first || li == 0;
+            const BrickLayer &layer = layers[li];
+            for (auto *&entity : layer.walls->entities) rewrite(entity, layer.height, rewrite);
+        }
+    }
+}
+
+ExtrusionPaths detail::uphill_brick_courses(const ExtrusionPaths &paths, const SequentialGantryGeometry &gantry)
+{
+    bool descends = false, cross_descent = false, varies = false;
+    std::optional<coord_t> previous_end;
+    for (const ExtrusionPath &path : paths) {
+        if (path.size() < 2 || !is_perimeter(path.role()) || path.is_force_no_extrusion() ||
+            path.nonplanar_shell || path.nonplanar_surface || path.nonplanar_schedule_owned ||
+            path.contour_z_generated || path.smooth_outer_wall || path.nonplanar_interlocking_wall ||
+            path.nonplanar_transition || path.nonplanar_infill || path.nonplanar_replacement_remainder ||
+            !path.np_flow.empty())
+            return {};
+        const auto &points = path.polyline.points;
+        // Arachne can represent an entire raised plateau and the neighbouring
+        // nominal closing course as separate, individually flat paths. Their
+        // downstep still has to be ordered, just like one within a polyline.
+        if (points.front().z() != 0 && !path.staggered_perimeter) return {};
+        if (previous_end && *previous_end > points.front().z()) cross_descent = varies = true;
+        previous_end = points.back().z();
+        for (size_t i = 1; i < points.size(); ++i) {
+            if (points[i].z() == points[i-1].z()) continue;
+            // Only native buried brick walls have direction-independent flow.
+            if (!path.staggered_perimeter || path.role() != erPerimeter || !path.can_reverse())
+                return {};
+            descends |= points[i].z() < points[i-1].z();
+            varies = true;
+        }
+    }
+    if (!varies || (!descends && paths.size() < 2)) return {};
+
+    // Keep every original segment, width and cross-section. Reversing a
+    // downhill ramp is preferable to lowering its crest (which would change
+    // the thickness of the next layer) or relaxing the toolhead clearance.
+    // Emit flat low sections before ramps and high plateaus after both ramps.
+    ExtrusionPaths courses;
+    for (const ExtrusionPath &path : paths) {
+        const Points3 &points = path.polyline.points;
+        const auto direction = [&](size_t i) {
+            return (points[i].z() > points[i-1].z()) - (points[i].z() < points[i-1].z());
+        };
+        for (size_t begin = 0, end; begin + 1 < points.size(); begin = end) {
+            const int dz = direction(begin + 1);
+            end = begin + 1;
+            while (end + 1 < points.size() && direction(end + 1) == dz) ++end;
+            if (begin == 0 && end + 1 == points.size())
+                courses.push_back(path); // preserve fitting data on unsplit flat paths
+            else
+                courses.emplace_back(Polyline3(Points3(points.begin() + begin, points.begin() + end + 1)), path);
+            if (dz < 0) courses.back().reverse();
+        }
+    }
+    // Two short ramps can converge within the width of one bead. Printing an
+    // entire ramp first puts its crest beside the other ramp's low start.
+    // Advance neighbouring ramps together in height, retaining their XYZ
+    // profiles and cross-sections (including the next layer's support).
+    // Isolated ramps need no extra starts. The normal swept clearance checks
+    // remain authoritative for both travel and deposition on every fragment.
+    std::vector<BoundingBox> bounds;
+    std::vector<bool> banded(courses.size(), false);
+    double min_height = std::numeric_limits<double>::max();
+    coord_t floor = courses.front().first_point3().z(), crest = floor;
+    for (const ExtrusionPath &p : courses) {
+        bounds.push_back(get_extents<true>(p.polyline.to_polyline().points));
+        bounds.back().offset(scaled<coord_t>(0.5 * p.width));
+        min_height = std::min(min_height, double(p.height));
+        floor = std::min(floor, p.first_point3().z());
+        crest = std::max(crest, p.last_point3().z());
+    }
+    const double rise = unscale_(crest - floor) + .001;
+    const double tip_reach = gantry.maximum_xy_reach(rise);
+    // Use a common grid so paths with different layer heights stay in step.
+    double band_height = std::min(.025, .1 * min_height);
+    for (const auto &slice : gantry.slices)
+        if (slice.height > EPSILON && slice.height <= rise)
+            band_height = std::min(band_height, .5 * slice.height);
+    const coord_t band = scaled<coord_t>(std::max(.001, band_height));
+    const auto low_first = [](const ExtrusionPath &a, const ExtrusionPath &b) {
+        return std::make_pair(a.first_point3().z(), a.last_point3().z()) <
+               std::make_pair(b.first_point3().z(), b.last_point3().z());
+    };
+    bool inverted_neighbours = false;
+    if (band > 0)
+        for (size_t i = 0; i < courses.size(); ++i) {
+            const coord_t lo = courses[i].first_point3().z(), hi = courses[i].last_point3().z();
+            if (hi - lo <= band && (!cross_descent || inverted_neighbours)) continue;
+            BoundingBox sweep = bounds[i];
+            // Obstacle boxes already include their own bead half-width.
+            // Bound the moving *machine* around its centerline, not just the
+            // moving bead; the first non-tip band can be much wider.
+            sweep.offset(scaled<coord_t>(std::max(0., tip_reach - 0.5 * courses[i].width) + .001));
+            for (size_t j = 0; j < courses.size(); ++j) {
+                if (i == j || courses[j].last_point3().z() <= lo || !sweep.overlap(bounds[j])) continue;
+                if (cross_descent && j < i && low_first(courses[i], courses[j]))
+                    inverted_neighbours = true;
+                if (hi - lo > band && courses[j].first_point3().z() < hi) banded[i] = true;
+                if (banded[i] && (!cross_descent || inverted_neighbours)) break;
+            }
+        }
+    if (std::any_of(banded.begin(), banded.end(), [](bool value) { return value; })) {
+        ExtrusionPaths sections;
+        for (size_t i = 0; i < courses.size(); ++i) {
+            ExtrusionPath &p = courses[i];
+            if (!banded[i]) {
+                sections.emplace_back(std::move(p));
+                continue;
+            }
+            Points3 section{p.first_point3()};
+            const coord_t last_z = p.last_point3().z();
+            coord_t cut_z = (section.front().z() / band + 1) * band;
+            for (const Line3 &line : p.polyline.lines()) {
+                while (cut_z <= line.b.z() && cut_z < last_z) {
+                    const double t = double(cut_z - line.a.z()) / double(line.b.z() - line.a.z());
+                    const Point xy = line.a.to_point() + Point(
+                        coord_t(std::llround((line.b.x() - line.a.x()) * t)),
+                        coord_t(std::llround((line.b.y() - line.a.y()) * t)));
+                    Point3 cut(xy, cut_z);
+                    cut_z += band;
+                    // Standard machine output rounds XY to microns. Never
+                    // introduce a sample that can round into a Z-only move,
+                    // regardless of the instance's sub-micron translation.
+                    const auto resolvable = [](const Point3 &a, const Point3 &b) {
+                        return (a.to_point() - b.to_point()).cwiseAbs().maxCoeff() >= scaled<coord_t>(.001);
+                    };
+                    // A densely sampled ramp can put several consecutive cuts
+                    // within a micron of existing vertices. Snap to that vertex
+                    // instead of skipping the height band and printing a crest
+                    // before its neighbour has reached the same height.
+                    if (!resolvable(cut, section.back()))
+                        cut = section.back();
+                    else if (!resolvable(cut, line.b))
+                        cut = line.b;
+                    if (cut != section.back()) section.push_back(cut);
+                    if (section.size() < 2) continue;
+                    sections.emplace_back(Polyline3(std::move(section)), p);
+                    section = {cut};
+                }
+                if (section.back() != line.b) section.push_back(line.b);
+            }
+            if (section.size() >= 2) sections.emplace_back(Polyline3(std::move(section)), p);
+        }
+        courses = std::move(sections);
+    } else if (!descends && !inverted_neighbours)
+        return {};
+    std::stable_sort(courses.begin(), courses.end(), low_first);
+
+    // Tiny height differences can alternate between opposite ends of a wall.
+    // Keep the uphill order of *every* pair within toolhead reach and choose
+    // the nearest ready course elsewhere. Fixed endpoints make each bounded
+    // window independent, including its incoming and outgoing travel.
+    constexpr size_t window = 256;
+    for (size_t first = 0; first + 3 < courses.size(); first += window) {
+        const size_t n = std::min(window, courses.size() - first);
+        auto *group = courses.data() + first;
+        bounds.clear();
+        std::array<size_t, window> pending{}, order{};
+        for (size_t i = 0; i < n; ++i) {
+            bounds.push_back(get_extents<true>(group[i].polyline.to_polyline().points));
+            bounds.back().offset(scaled<coord_t>(tip_reach + .5 * group[i].width + .002));
+            for (size_t j = 1; j < i; ++j)
+                if (bounds[j].overlap(bounds[i])) ++pending[i];
+        }
+        const auto travel = [&](size_t a, size_t b) {
+            return group[a].last_point().distance_to(group[b].first_point());
+        };
+        for (size_t k = 1; k + 1 < n; ++k) {
+            size_t next = n;
+            for (size_t i = 1; i + 1 < n; ++i)
+                if (pending[i] == 0 && (next == n || travel(order[k - 1], i) < travel(order[k - 1], next)))
+                    next = i;
+            // Edges only go forward, so at least the first unscheduled
+            // course is ready. Ties retain the original sorted order.
+            assert(next < n);
+            order[k] = next;
+            pending[next] = n;
+            for (size_t i = next + 1; i + 1 < n; ++i)
+                if (bounds[next].overlap(bounds[i])) --pending[i];
+        }
+        order[n - 1] = n - 1;
+        double before = 0., after = 0.;
+        for (size_t i = 1; i < n; ++i) {
+            before += travel(i - 1, i);
+            after += travel(order[i - 1], order[i]);
+        }
+        if (after >= before) continue;
+        ExtrusionPaths local;
+        local.reserve(n);
+        for (size_t i = 0; i < n; ++i) local.push_back(std::move(group[order[i]]));
+        std::move(local.begin(), local.end(), group);
+    }
+    return courses;
+}
+
 Flow LayerRegion::flow(FlowRole role) const
 {
     return this->flow(role, m_layer->height);
@@ -898,8 +1449,11 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
     else
         g.process_classic();
 
+    // Staggering splits paths and changes heights, not bead widths. The
+    // curved transition's radius probe only needs the unsplit widths. Its
+    // subsequent clearance test and the real print still generate every ramp.
     if (brick_perimeters_enabled(region_config) && this->layer()->lower_layer != nullptr &&
-        !spiral_mode) {
+        !spiral_mode && !nonplanar_width_probe(*this->layer())) {
         const double offset_ratio = region_config.staggered_perimeter_offset.get_abs_value(1.);
         const coord_t z_offset = scale_(this->layer()->height * offset_ratio);
         if (z_offset > 0) {
@@ -939,13 +1493,15 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
                     shrink_ex(union_ex(to_polygons(this->layer()->lower_layer->lower_layer
                         ->get_region(region_id)->slices.surfaces)), clearance));
             }
-            apply_staggered_perimeters(
-                this->perimeters, -1, z_offset,
-                region_config.staggered_perimeters_inner_only.value,
-                current_region_coverage,
-                upper_coverage,
-                lower_staggered_coverage, this->layer()->lower_layer->lower_layer == nullptr ?
-                    ExPolygons{} : lower_region_coverage);
+            const ExPolygons empty;
+            StaggerCoverage coverage{current_region_coverage, upper_coverage, lower_staggered_coverage,
+                this->layer()->lower_layer->lower_layer == nullptr ? empty : lower_region_coverage};
+            // Bound the extra worker-local offsets on highly detailed layers.
+            coverage.parallel_inner = !g.nonplanar_clearance_boundary.empty() &&
+                object_config.wall_generator.value == PerimeterGeneratorType::Arachne &&
+                region_config.staggered_perimeters_inner_only.value && count_points(upper_coverage) <= 32768;
+            apply_staggered_perimeters(this->perimeters, -1, z_offset,
+                                       region_config.staggered_perimeters_inner_only.value, coverage);
         }
     }
     if (region_config.perimeter_layering.value ==
@@ -978,8 +1534,7 @@ void LayerRegion::make_perimeters(const SurfaceCollection &slices, const LayerRe
             this->perimeters, -1, depth,
             region_config.interlocking_wall_wavelength.value,
             region_config.interlocking_wall_resolution.value,
-            int(this->layer()->id()), this->layer()->lslices,
-            this->layer()->upper_layer->lslices);
+            int(this->layer()->id()), this->layer()->upper_layer->lslices);
     }
 }
 

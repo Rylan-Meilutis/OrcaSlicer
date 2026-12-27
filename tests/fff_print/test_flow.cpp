@@ -8,6 +8,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <cstddef>
 #include <algorithm>
+#include <array>
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Point.hpp"
@@ -38,6 +39,7 @@
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/BrickCourseRamps.hpp"
+#include "libslic3r/SequentialGantryGeometry.hpp"
 #include "libslic3r/GCodeWriter.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintBase.hpp"
@@ -225,6 +227,556 @@ TEST_CASE("Nonflat brick fragments keep their legacy endpoint ramp instead of be
         paths[1].polyline.points.end());
     CHECK(paths[1].last_point3() == nonflat.last_point3());
     CHECK_THAT(paths[1].mm3_per_mm, Catch::Matchers::WithinAbs(nonflat.mm3_per_mm, 1e-12));
+}
+
+TEST_CASE("Buried brick exit ramps clear their own plateau without changing a bead", "[Flow][BrickCourseRamps][Regression]")
+{
+    // Measured on MAE339 layer 172: the nozzle moving from (189.253,78.024)
+    // toward (189.115,78.202) struck the plateau it had just finished.
+    ExtrusionPath ramp(erPerimeter, .08, .45f, .2f);
+    ramp.staggered_perimeter = ramp.z_contoured = true;
+    ramp.polyline.points = {Point3::new_scale(190.338, 76.659, .10),
+        Point3::new_scale(189.263, 78.010, .10), Point3::new_scale(189.253, 78.024, .10),
+        Point3::new_scale(189.115, 78.202, .05), Point3::new_scale(188.977, 78.380, 0.)};
+    ExtrusionPath ordinary(erPerimeter, .09, .46f, .2f);
+    ordinary.polyline.points = {ramp.last_point3(), Point3::new_scale(188., 80., 0.)};
+    const ExtrusionPaths original{ramp, ordinary};
+    SequentialGantryGeometry gantry;
+    gantry.set_nozzle_tip_diameter(.4);
+    const auto machine_points = [](const ExtrusionPath &p) {
+        std::vector<Vec3d> points;
+        for (const Point3 &point : p.polyline.points)
+            points.emplace_back(unscale_(point.x()), unscale_(point.y()), 34.6 + unscale_(point.z()));
+        return points;
+    };
+    REQUIRE(check_toolpath_self_clearance(machine_points(ramp), ramp.width, gantry, ramp.height));
+    const auto ordered = detail::uphill_brick_courses(original, gantry);
+    REQUIRE(ordered.size() == 3);
+    std::vector<PrintedToolpathObstacle> deposited;
+    for (const ExtrusionPath &path : ordered) {
+        const auto points = machine_points(path);
+        CHECK_FALSE(check_toolpath_self_clearance(points, path.width, gantry, path.height));
+        for (size_t i = 1; i < points.size(); ++i) {
+            CHECK_FALSE(check_nonplanar_deposition_clearance(points[i-1], points[i], gantry, deposited, path.height));
+            deposited.push_back(make_printed_toolpath_obstacle({points[i-1], points[i]}, path.width));
+        }
+    }
+    // Exact directed-edge reversal or reordering only, with the original
+    // material section on every segment. A global volume alone can hide a gap.
+    const auto beads = [](const ExtrusionPaths &paths) {
+        using Bead = std::pair<std::array<coord_t, 6>, std::array<double, 3>>;
+        std::multiset<Bead> result;
+        for (const ExtrusionPath &p : paths)
+            for (const Line3 &line : p.polyline.lines()) {
+                const std::array<coord_t, 3> a{line.a.x(), line.a.y(), line.a.z()}, b{line.b.x(), line.b.y(), line.b.z()};
+                const auto &lo = std::min(a, b), &hi = std::max(a, b);
+                result.insert({{lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]}, {p.width, p.height, p.mm3_per_mm}});
+            }
+        return result;
+    };
+    CHECK(beads(ordered) == beads(original));
+    CHECK(detail::uphill_brick_courses({ordinary}, gantry).empty());
+    ramp.contour_z_generated = true;
+    CHECK(detail::uphill_brick_courses({ramp, ordinary}, gantry).empty());
+}
+
+TEST_CASE("Nearby short brick ramps advance together without crossing the gap or losing extrusion",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    const int representation = GENERATE(0, 1, 2);
+    CAPTURE(representation);
+    // Layer 243: the two low starts are within one nozzle tip's diameter.
+    // Completing either ramp first leaves the neighbouring start below it.
+    const Point3 a = Point3::new_scale(175.111, 81.306, 0.);
+    const Point3 b = Point3::new_scale(175.154, 81.277, .05);
+    const Point3 c = Point3::new_scale(175.183, 81.257, .05);
+    const Point3 d = Point3::new_scale(175.206, 81.241, 0.);
+    const auto road = [](Points3 pts) {
+        ExtrusionPath p(erPerimeter, .08, .45f, .2f);
+        p.staggered_perimeter = p.z_contoured = true;
+        p.polyline = Polyline3(std::move(pts));
+        return p;
+    };
+    const ExtrusionPaths input = representation == 0 ? ExtrusionPaths{road({a, b, c, d})} :
+        ExtrusionPaths{road({a, b}), representation == 1 ? road({c, d}) : road({d, c})};
+    const auto machine = [](const Point3 &p) {
+        return Vec3d(GCodeFormatter::quantize_xyz(unscale_(p.x()), false),
+                     GCodeFormatter::quantize_xyz(unscale_(p.y()), false),
+                     GCodeFormatter::quantize_xyz(48.8 + unscale_(p.z()), false));
+    };
+    SequentialGantryGeometry gantry;
+    gantry.set_nozzle_tip_diameter(.4);
+    const std::vector<PrintedToolpathObstacle> first_ramp{
+        make_printed_toolpath_obstacle({machine(a), machine(b)}, .45)};
+    REQUIRE(check_nonplanar_deposition_clearance(machine(d), machine(c), gantry, first_ramp, .2));
+    const ExtrusionPaths ordered = detail::uphill_brick_courses(input, gantry);
+    REQUIRE(ordered.size() > input.size());
+    std::vector<PrintedToolpathObstacle> deposited;
+    Vec3d last;
+    double emitted_e = 0., expected_e = 0.;
+    const double filament_area = PI * 1.75 * 1.75 / 4.;
+    for (const auto &p : input)
+        expected_e += p.mm3_per_mm * unscale_(p.polyline.length()) / filament_area;
+    std::array<double, 3> covered{};
+    const std::array<Line, 3> original_xy{Line(a.to_point(), b.to_point()), Line(c.to_point(), d.to_point()),
+                                          Line(b.to_point(), c.to_point())};
+    for (const auto &p : ordered) {
+        const Vec3d start = machine(p.first_point3());
+        if (!deposited.empty() && (last - start).norm() > 1e-6) {
+            // The transition planner permits only a validated vertical
+            // departure/arrival at the endpoints; the crossing stays strict.
+            const Vec3d above_last(last.x(), last.y(), 49.), above_start(start.x(), start.y(), 49.);
+            CHECK_FALSE(check_nonplanar_departure_clearance(last, above_last, last, gantry, deposited, p.height));
+            CHECK_FALSE(check_toolpath_clearance({above_last, above_start}, gantry, deposited));
+            CHECK_FALSE(check_nonplanar_departure_clearance(start, above_start, start, gantry, deposited, p.height));
+        }
+        for (const Line3 &line : p.polyline.lines()) {
+            const Vec3d from = machine(line.a), to = machine(line.b);
+            CHECK_FALSE(check_nonplanar_deposition_clearance(from, to, gantry, deposited, p.height));
+            const double distance = (line.a.to_point() - line.b.to_point()).cast<double>().norm();
+            auto edge = std::find_if(original_xy.begin(), original_xy.end(), [&](const Line &source) {
+                return source.distance_to_squared(line.a.to_point()) <= 2. &&
+                       source.distance_to_squared(line.b.to_point()) <= 2.;
+            });
+            REQUIRE(edge != original_xy.end());
+            covered[size_t(edge - original_xy.begin())] += distance;
+            REQUIRE((from.head<2>() - to.head<2>()).norm() > 0.);
+            const double e = GCodeFormatter::quantize_e(p.mm3_per_mm * unscale_(line.length()) / filament_area, false);
+            REQUIRE(e > 0.);
+            emitted_e += e;
+            deposited.push_back(make_printed_toolpath_obstacle({from, to}, p.width));
+            last = to;
+        }
+    }
+    for (size_t i = 0; i < original_xy.size(); ++i)
+        CHECK_THAT(covered[i], Catch::Matchers::WithinAbs(i < 2 || representation == 0 ? original_xy[i].length() : 0., 2.));
+    CHECK_THAT(emitted_e, Catch::Matchers::WithinAbs(expected_e, .000005 * deposited.size()));
+}
+
+TEST_CASE("Brick ramp dependencies include the modeled toolhead bands reached during the climb",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    // The bead footprints (0.45mm) do not touch. A broad low toolhead band
+    // can still reach the first raised bead while the second starts at base Z.
+    ExtrusionPath a(erPerimeter, .08, .45f, .2f);
+    a.staggered_perimeter = a.z_contoured = true;
+    const double shift = GENERATE(0., -.0005, .0005);
+    a.polyline.points = {Point3::new_scale(0., 0., 0.)};
+    // A sample just before or after *every* 0.006 mm height boundary
+    // must not prevent neighbouring ramps from being interleaved.
+    if (shift != 0.)
+        for (int i = 1; i <= 8; ++i) {
+            const double x = .024 * i + shift;
+            a.polyline.points.push_back(Point3::new_scale(x, 0., .25 * x));
+        }
+    a.polyline.points.push_back(Point3::new_scale(.20, 0., .05));
+    ExtrusionPath b = a;
+    b.polyline.translate(0, scaled<coord_t>(.7));
+    SequentialGantryGeometry narrow;
+    narrow.set_nozzle_tip_diameter(.4);
+    CHECK(detail::uphill_brick_courses({a, b}, narrow).empty());
+    SequentialGantryGeometry wide;
+    wide.set_nozzle_tip_diameter(1.6);
+    wide.slices.front().height = .012;
+    wide.set_nozzle_tip_diameter(.4);
+    const auto xyz = [](const Point3 &p) {
+        return Vec3d(GCodeFormatter::quantize_xyz(unscale_(p.x()), false),
+            GCodeFormatter::quantize_xyz(unscale_(p.y()), false),
+            GCodeFormatter::quantize_xyz(52.4 + unscale_(p.z()), false));
+    };
+    std::vector<PrintedToolpathObstacle> printed{make_printed_toolpath_obstacle(
+        {xyz(a.first_point3()), xyz(a.last_point3())}, a.width)};
+    REQUIRE(check_nonplanar_deposition_clearance(xyz(b.first_point3()), xyz(b.last_point3()), wide, printed, b.height));
+    printed.clear();
+    const auto scheduled = detail::uphill_brick_courses({a, b}, wide);
+    REQUIRE(scheduled.size() > 2);
+    std::array<coord_t, 2> length{};
+    for (const auto &p : scheduled) {
+        REQUIRE(p.size() >= 2);
+        for (const Line3 &line : p.polyline.lines()) {
+            const Vec3d start = xyz(line.a), end = xyz(line.b);
+            CHECK(end.x() > start.x());
+            CHECK_FALSE(check_nonplanar_deposition_clearance(start, end, wide, printed, p.height));
+            printed.push_back(make_printed_toolpath_obstacle({start, end}, p.width));
+            length[line.a.y() == 0 ? 0 : 1] += line.b.x() - line.a.x();
+        }
+    }
+    for (coord_t dx : length)
+        CHECK(dx == scaled<coord_t>(.20));
+}
+
+TEST_CASE("Brick courses shorten travel only between independent toolhead sweeps",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    const bool broad_shoulder = GENERATE(false, true);
+    const auto road = [](double x, double z) {
+        ExtrusionPath p(erPerimeter, .08, .45f, .2f);
+        p.staggered_perimeter = p.z_contoured = true;
+        p.polyline.points = {Point3::new_scale(x, 0., z), Point3::new_scale(x + .2, 0., z)};
+        return p;
+    };
+    // A descending first ramp invokes the uphill planner. Height sorting
+    // alone then visits the far end of the wall twice.
+    ExtrusionPaths paths{road(0., 0.), road(6., .02), road(2., .04), road(6.2, .06)};
+    paths.front().polyline.points.back().z() = scaled<coord_t>(.004);
+    paths.front().reverse();
+    SequentialGantryGeometry gantry;
+    if (broad_shoulder) {
+        gantry.set_nozzle_tip_diameter(8.);
+        gantry.slices.front().height = .01;
+    }
+    gantry.set_nozzle_tip_diameter(.4);
+    const auto ordered = detail::uphill_brick_courses(paths, gantry);
+    paths.front().reverse();
+    REQUIRE(ordered.size() == paths.size());
+    const auto travel = [](const ExtrusionPaths &courses) {
+        double length = 0.;
+        for (size_t i = 1; i < courses.size(); ++i)
+            length += courses[i - 1].last_point().distance_to(courses[i].first_point());
+        return length;
+    };
+    if (!broad_shoulder) {
+        CHECK(travel(ordered) < travel(paths));
+        std::swap(paths[1], paths[2]);
+    }
+    for (size_t i = 0; i < paths.size(); ++i)
+        CHECK(ordered[i].polyline.points == paths[i].polyline.points);
+}
+
+TEST_CASE("Sub-bead brick cusps return to nominal with matching upper and lower course thickness",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    const auto road = [](const Points3 &points, bool raised, double height) {
+        ExtrusionPath path(erPerimeter, height * .4, .45f, float(height));
+        path.staggered_transition = path.z_contoured = true;
+        path.staggered_perimeter = raised;
+        path.polyline.points = points;
+        return path;
+    };
+    // A layer-261 cusp rises 30 microns for about one micron of XY.
+    const Point3 a = Point3::new_scale(0., 0., .02), b = Point3::new_scale(.001, -.001, .05);
+    ExtrusionEntityCollection entry, middle, exit;
+    entry.append(road({Point3::new_scale(-3., .15, .1), Point3::new_scale(3., .15, .1)}, true, .3));
+    middle.append(road({a, b}, true, .2));
+    exit.append(road({Point3::new_scale(-3., .15, 0.), Point3::new_scale(3., .15, 0.)}, false, .1));
+    detail::reconcile_short_brick_ramps({{.2, &entry}, {.2, &middle}, {.2, &exit}}, [] {});
+    const auto &was_cusp = dynamic_cast<const ExtrusionPath &>(*middle.entities.front());
+    CHECK(was_cusp.first_point3().z() == 0);
+    CHECK(was_cusp.last_point3().z() == 0);
+    CHECK(was_cusp.first_point() == a.to_point());
+    CHECK(was_cusp.last_point() == b.to_point());
+    const auto &upper = dynamic_cast<const ExtrusionMultiPath &>(*exit.entities.front()).paths;
+    const auto &lower = dynamic_cast<const ExtrusionMultiPath &>(*entry.entities.front()).paths;
+    REQUIRE(upper.size() == lower.size());
+    REQUIRE(upper.size() > 2);
+    bool nominal = false, intact = false;
+    for (size_t i = 0; i < upper.size(); ++i) {
+        const auto &up = upper[i], &down = lower[i];
+        CHECK(up.polyline.to_polyline().points == down.polyline.to_polyline().points);
+        CHECK_THAT(double(up.height) + down.height, Catch::Matchers::WithinAbs(.4, 5e-7));
+        CHECK_THAT(up.mm3_per_mm + down.mm3_per_mm, Catch::Matchers::WithinAbs(.16, 5e-7));
+        const double average_offset = .5 * unscale_(double(down.first_point3().z()) + down.last_point3().z());
+        CHECK_THAT(.2 + average_offset, Catch::Matchers::WithinAbs(down.height, 2e-6));
+        CHECK_THAT(.2 - average_offset, Catch::Matchers::WithinAbs(up.height, 2e-6));
+        nominal |= !down.staggered_perimeter && !up.staggered_transition;
+        intact |= down.first_point3().z() == scaled<coord_t>(.1) && down.last_point3().z() == scaled<coord_t>(.1);
+    }
+    CHECK(nominal);
+    CHECK(intact);
+}
+
+TEST_CASE("A native brick plateau does not precede the low closing bead of the same wall",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    const bool ascending_first = GENERATE(false, true);
+    ExtrusionPath high(erPerimeter, .12, .6352f, .2f);
+    high.staggered_perimeter = high.z_contoured = true;
+    high.polyline.points = {Point3::new_scale(228.602, 22.645, ascending_first ? 0. : .1),
+                            Point3::new_scale(228.323, 22.967, .1)};
+    ExtrusionPath low(erPerimeter, .04, .45f, .1f);
+    low.staggered_transition = low.z_contoured = true;
+    low.polyline.points = {Point3::new_scale(227.552, 23.584, 0.), Point3::new_scale(227.835, 23.278, 0.)};
+    SequentialGantryGeometry gantry;
+    gantry.set_nozzle_tip_diameter(1.4);
+    const auto ordered = detail::uphill_brick_courses({high, low}, gantry);
+    REQUIRE(ordered.size() == 2);
+    CHECK(ordered.front().polyline.points == low.polyline.points);
+    CHECK_THAT(ordered.front().height, Catch::Matchers::WithinAbs(low.height, 1e-12));
+    CHECK_THAT(ordered.front().mm3_per_mm, Catch::Matchers::WithinAbs(low.mm3_per_mm, 1e-12));
+    CHECK(ordered.back().polyline.points == high.polyline.points);
+    CHECK_THAT(ordered.back().height, Catch::Matchers::WithinAbs(high.height, 1e-12));
+    CHECK_THAT(ordered.back().mm3_per_mm, Catch::Matchers::WithinAbs(high.mm3_per_mm, 1e-12));
+    high.staggered_perimeter = false;
+    CHECK(detail::uphill_brick_courses({high, low}, gantry).empty());
+}
+
+TEST_CASE("Internal bridge clearance keeps the bridge and locally realigns the brick wall stack",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    // Same-layer slice witness: nozzle at Z34.8 passing a brick at Z34.9.
+    const auto a = Point3::new_scale(192.142, 74.333, .1), b = Point3::new_scale(192.475, 73.901, .1);
+    ExtrusionPath high(erPerimeter, .12, .45f, .3f);
+    high.z_contoured = high.staggered_perimeter = high.staggered_transition = true;
+    high.polyline.points = {a, b};
+    ExtrusionEntityCollection walls, closing;
+    walls.append(high);
+    ExtrusionPath distant = high;
+    distant.polyline.translate(Point3::new_scale(10., 0., 0.));
+    walls.append(distant);
+    ExtrusionPath cap = high;
+    cap.staggered_perimeter = false;
+    cap.height = .1f;
+    cap.mm3_per_mm = .04;
+    for (Point3 &point : cap.polyline.points) point.z() = 0;
+    closing.append(cap);
+    ExtrusionPath bridge(erInternalBridgeInfill, .12, .4f, .4f);
+    bridge.polyline.points = {Point3::new_scale(192.008, 73.570, 0.), Point3::new_scale(191.405, 73.944, 0.)};
+    const auto xyz = [](const Point3 &p) -> Vec3d { return p.cast<double>() * SCALING_FACTOR; };
+    SequentialGantryGeometry gantry;
+    gantry.set_nozzle_tip_diameter(1.4);
+    const auto blocked = [&](const ExtrusionPath &wall) {
+        const std::vector<PrintedToolpathObstacle> obstacle{
+            make_printed_toolpath_obstacle({xyz(wall.first_point3()), xyz(wall.last_point3())}, wall.width)};
+        return bool(check_nonplanar_deposition_clearance(xyz(bridge.first_point3()), xyz(bridge.last_point3()),
+            gantry, obstacle, bridge.height));
+    };
+    REQUIRE(blocked(high));
+    const std::vector<std::vector<const ExtrusionPath *>> bridges{{&bridge}, {}};
+    detail::reconcile_short_brick_ramps({{.2, &walls}, {.2, &closing}}, [] {}, &gantry, &bridges);
+    const auto &fixed = dynamic_cast<const ExtrusionPath &>(*walls.entities.front());
+    const auto &fixed_cap = dynamic_cast<const ExtrusionPath &>(*closing.entities.front());
+    CHECK_FALSE(blocked(fixed));
+    CHECK(fixed.first_point3().z() == 0);
+    CHECK(fixed.last_point3().z() == 0);
+    CHECK(fixed.first_point() == a.to_point());
+    CHECK(fixed.last_point() == b.to_point());
+    CHECK_THAT(fixed.height, Catch::Matchers::WithinAbs(.2, 1e-6));
+    CHECK_THAT(fixed_cap.height, Catch::Matchers::WithinAbs(.2, 1e-6));
+    CHECK_THAT(fixed.mm3_per_mm + fixed_cap.mm3_per_mm, Catch::Matchers::WithinAbs(.16, 1e-6));
+    CHECK(walls.entities.back()->first_point3() == distant.first_point3());
+}
+
+TEST_CASE("A bridge only realigns nearby brick courses and keeps their mating heights",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    const bool thin_layer = GENERATE(false, true);
+    std::array<ExtrusionEntityCollection, 9> walls;
+    std::vector<detail::BrickLayer> layers;
+    double input_volume = 0.;
+    for (size_t i = 0; i < walls.size(); ++i) {
+        const double h = thin_layer && i == 1 ? .16 : .2;
+        const double top = i == walls.size() - 1 ? 0. : .1;
+        const double height = h + top - (i == 0 ? 0. : .1);
+        ExtrusionPath p(erPerimeter, .4 * height, .45f, float(height));
+        p.z_contoured = true;
+        p.staggered_perimeter = top > 0.;
+        p.staggered_transition = i == 0 || top == 0.;
+        p.polyline.points = {Point3::new_scale(0., 0., top), Point3::new_scale(.2, 0., top)};
+        walls[i].append(p);
+        layers.push_back({h, &walls[i]});
+        input_volume += p.mm3_per_mm;
+    }
+    ExtrusionPath bridge(erInternalBridgeInfill, .08, .4f, .2f);
+    bridge.polyline.points = {Point3::new_scale(-.1, .45, 0.), Point3::new_scale(.3, .45, 0.)};
+    SequentialGantryGeometry gantry;
+    gantry.set_nozzle_tip_diameter(1.4);
+    std::vector<std::vector<const ExtrusionPath *>> bridges(walls.size());
+    bridges[4].push_back(&bridge);
+    detail::reconcile_short_brick_ramps(layers, [] {}, &gantry, &bridges);
+
+    double previous_top = 0., output_volume = 0.;
+    for (size_t i = 0; i < walls.size(); ++i) {
+        CAPTURE(i);
+        REQUIRE(walls[i].entities.size() == 1);
+        const auto &p = dynamic_cast<const ExtrusionPath &>(*walls[i].entities.front());
+        const double top = thin_layer || (i >= 3 && i <= 5) || i == walls.size() - 1 ? 0. : .1;
+        CHECK(p.first_point3().z() == scaled<coord_t>(top));
+        CHECK(p.last_point3().z() == scaled<coord_t>(top));
+        CHECK_THAT(p.height, Catch::Matchers::WithinAbs(layers[i].height + top - previous_top, 1e-6));
+        previous_top = top;
+        output_volume += p.mm3_per_mm;
+    }
+    CHECK_THAT(output_volume, Catch::Matchers::WithinAbs(input_volume, 1e-6));
+}
+
+TEST_CASE("A new arc-anchor clearance mask respects the brick taper on other layers",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    // An ordinary fill trapped after the arc anchors can just hit the first
+    // shoulder. Multiplying a preceding taper by this one both steepens the
+    // ramp and reweights the closing bead of a previously safe section.
+    ExtrusionPath wall(erPerimeter, .08, .45f, .2f);
+    wall.z_contoured = wall.staggered_perimeter = true;
+    wall.polyline.points = {Point3::new_scale(.65, -.02, .032), Point3::new_scale(.65, .02, .032)};
+    ExtrusionEntityCollection walls, entry, exit;
+    walls.append(wall);
+    ExtrusionPath fill(erSolidInfill, .08, .45f, .2f);
+    fill.polyline.points = {Point3::new_scale(-4., 0., 0.), Point3::new_scale(0., 0., 0.)};
+    const auto original = fill.polyline.points;
+    SequentialGantryGeometry gantry;
+    gantry.set_nozzle_tip_diameter(1.2);
+    gantry.slices.front().height = .025;
+    gantry.set_nozzle_tip_diameter(.4);
+    const std::vector<std::vector<const ExtrusionPath *>> anchors{{&fill}, {}, {}};
+    const auto add = [&](double x, double dz) {
+        auto bead = [&](double z, double height, bool up, ExtrusionEntityCollection &out) {
+            ExtrusionPath p(erPerimeter, height * .4, .45f, float(height));
+            p.z_contoured = p.staggered_transition = true;
+            p.staggered_perimeter = up;
+            p.polyline.points = {Point3::new_scale(x, -.02, z), Point3::new_scale(x, .02, z)};
+            out.append(p);
+        };
+        bead(dz, .2 + dz, true, entry);
+        bead(0., .2 - dz, false, exit);
+    };
+    add(.65, .1);
+    add(1.85, .1);
+    add(2.65, .02);
+    add(9., .1);
+    detail::reconcile_short_brick_ramps({{.2, &walls}, {.2, &entry}, {.2, &exit}}, [] {}, &gantry, &anchors);
+    CHECK(fill.polyline.points == original);
+    CHECK(walls.entities.front()->first_point3().z() == 0);
+    CHECK(entry.entities.front()->first_point3().z() == 0);
+    CHECK(entry.entities[1]->first_point3().z() > 0);
+    CHECK(entry.entities[1]->first_point3().z() < scaled<coord_t>(.025));
+    CHECK(entry.entities[2]->first_point3().z() == scaled<coord_t>(.02));
+    CHECK(entry.entities.back()->first_point3().z() == scaled<coord_t>(.1));
+    for (size_t i = 0; i != entry.entities.size(); ++i) {
+        const auto &base = dynamic_cast<const ExtrusionPath &>(*entry.entities[i]);
+        const auto &cap = dynamic_cast<const ExtrusionPath &>(*exit.entities[i]);
+        CHECK_THAT(base.height + cap.height, Catch::Matchers::WithinAbs(.4, 1e-6));
+        CHECK_THAT(base.mm3_per_mm + cap.mm3_per_mm, Catch::Matchers::WithinAbs(.16, 1e-6));
+    }
+}
+
+TEST_CASE("A regular bridge can clear the nozzle tip but hit a shallow brick at the shoulder",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    // Z40.4: a real bridge anchor beside a brick course in a taper.
+    const bool shoulder = GENERATE(false, true);
+    ExtrusionPath wall(erPerimeter, .08, .45f, .2f);
+    wall.z_contoured = wall.staggered_perimeter = true;
+    wall.polyline.points = {Point3::new_scale(212.173, 46.548, .027), Point3::new_scale(212.202, 46.502, .027)};
+    ExtrusionEntityCollection walls;
+    walls.append(wall);
+    ExtrusionPath bridge(erBridgeInfill, .12, .4f, .397607f);
+    bridge.polyline.points = {Point3::new_scale(211.521, 46.52, 0.), Point3::new_scale(203.434, 38.9, 0.)};
+    const auto original = bridge.polyline.points;
+    SequentialGantryGeometry gantry;
+    if (shoulder) {
+        gantry.set_nozzle_tip_diameter(1.2);
+        gantry.slices.front().height = .025;
+    }
+    gantry.set_nozzle_tip_diameter(.4);
+    const std::vector<std::vector<const ExtrusionPath *>> bridges{{&bridge}};
+    detail::reconcile_short_brick_ramps({{.2, &walls}}, [] {}, &gantry, &bridges);
+    CHECK(walls.entities.front()->first_point3().z() == (shoulder ? 0 : wall.first_point3().z()));
+    CHECK(walls.entities.front()->last_point3().z() == (shoulder ? 0 : wall.last_point3().z()));
+    CHECK(bridge.polyline.points == original);
+}
+
+TEST_CASE("A shared Arachne fork reconciles a colliding closing course without flattening distant walls",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    const bool joined = GENERATE(false, true);
+    ExtrusionEntityCollection walls;
+    ExtrusionPath high(erPerimeter, .08, .635f, .2f);
+    high.z_contoured = high.staggered_perimeter = true;
+    high.polyline.points = {Point3::new_scale(0., -4., .1), Point3::new_scale(0., 0., .1)};
+    walls.append(high);
+    ExtrusionPath low(erPerimeter, .04, .45f, .1f);
+    low.z_contoured = low.staggered_transition = true;
+    const double y = joined ? 0. : .08;
+    low.polyline.points = {Point3::new_scale(-4., y, 0.), Point3::new_scale(0., y, 0.)};
+    ExtrusionMultiPath turning(low);
+    ExtrusionPath back = high;
+    back.polyline.points = {Point3::new_scale(0., y, .1), Point3::new_scale(3., y + 1., .1)};
+    turning.paths.push_back(back);
+    walls.append(turning);
+    SequentialGantryGeometry gantry;
+    gantry.set_nozzle_tip_diameter(.4);
+    detail::reconcile_short_brick_ramps({{.2, &walls}}, [] {}, &gantry);
+    CHECK(walls.entities.front()->first_point3().z() == scaled<coord_t>(.1));
+    CHECK(walls.entities.front()->last_point3().z() == (joined ? 0 : scaled<coord_t>(.1)));
+    bool found_low_end = false;
+    for_each_extrusion_path(*walls.entities.back(), [&](const ExtrusionPath &p) {
+        if (p.last_point() != low.last_point()) return;
+        CHECK_THAT(p.height, Catch::Matchers::WithinAbs(joined ? .2 : .1, 1e-6));
+        found_low_end = true;
+    });
+    REQUIRE(found_low_end);
+    CHECK(walls.entities.back()->last_point3().z() == scaled<coord_t>(.1));
+}
+
+TEST_CASE("Fading brick repairs across layers leaves room for the nozzle shoulder",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    ExtrusionPath step(erPerimeter, .08, .45f, .2f);
+    step.staggered_perimeter = step.z_contoured = true;
+    step.polyline.points = {Point3::new_scale(0., 0., .1), Point3::new_scale(.1, 0., 0.)};
+    ExtrusionEntityCollection lower, walls;
+    lower.append(step);
+    // Two flat walls at a common height become a low and high bead when a
+    // local repair on another layer fades too abruptly across this layer.
+    for (double x : {1.3, .55, 9.}) {
+        ExtrusionPath wall = step;
+        wall.polyline.points = {Point3::new_scale(x, 0., .1), Point3::new_scale(x, .04, .1)};
+        walls.append(wall);
+    }
+    SequentialGantryGeometry gantry;
+    gantry.set_nozzle_tip_diameter(1.2);
+    gantry.slices.front().height = .025;
+    gantry.set_nozzle_tip_diameter(.4);
+    detail::reconcile_short_brick_ramps({{.2, &lower}, {.2, &walls}}, [] {}, &gantry);
+    const auto xyz = [](const Point3 &p) -> Vec3d { return p.cast<double>() * SCALING_FACTOR; };
+    const auto &high = *walls.entities.at(0);
+    const auto &low = *walls.entities.at(1);
+    const std::vector<PrintedToolpathObstacle> printed{
+        make_printed_toolpath_obstacle({xyz(high.first_point3()), xyz(high.last_point3())}, step.width)};
+    CHECK(high.first_point3().z() > 0);
+    CHECK_FALSE(check_nonplanar_deposition_clearance(xyz(low.first_point3()), xyz(low.last_point3()),
+        gantry, printed, step.height));
+    CHECK(walls.entities.at(2)->first_point3().z() == scaled<coord_t>(.1));
+}
+
+TEST_CASE("A brick ramp can hit another wall even when their centrelines never meet",
+          "[Flow][BrickCourseRamps][Regression]")
+{
+    const bool nearby_band = GENERATE(false, true);
+    // Same-layer witness from an Arachne brick ramp at Z54.2. These two
+    // unconnected walls cannot be interleaved by uphill_brick_courses.
+    ExtrusionPath high(erPerimeter, .08, .445828f, .2f);
+    high.staggered_perimeter = high.z_contoured = true;
+    high.polyline.points = {Point3::new_scale(226.254, 26.384, .052), Point3::new_scale(226.306, 26.323, .052)};
+    ExtrusionPath ramp = high;
+    ramp.polyline.points = {Point3::new_scale(225.437, 26.400, 0.), Point3::new_scale(225.512, 26.472, .001)};
+    ExtrusionPath remote = high;
+    remote.polyline.translate(Point3::new_scale(0., 8., 0.));
+    ExtrusionEntityCollection walls;
+    walls.append(high);
+    walls.append(ramp);
+    walls.append(remote);
+    SequentialGantryGeometry gantry;
+    if (nearby_band) {
+        gantry.set_nozzle_tip_diameter(1.6);
+        gantry.slices.front().height = .025;
+    }
+    gantry.set_nozzle_tip_diameter(.4);
+    const auto xyz = [](const Point3 &p) -> Vec3d { return p.cast<double>() * SCALING_FACTOR; };
+    const auto blocked = [&](const ExtrusionPath &obstacle, const ExtrusionPath &path) {
+        const std::vector<PrintedToolpathObstacle> printed{
+            make_printed_toolpath_obstacle({xyz(obstacle.first_point3()), xyz(obstacle.last_point3())}, obstacle.width)};
+        return bool(check_nonplanar_deposition_clearance(xyz(path.first_point3()), xyz(path.last_point3()),
+            gantry, printed, path.height));
+    };
+    REQUIRE(blocked(high, ramp) == nearby_band);
+    detail::reconcile_short_brick_ramps({{.2, &walls}}, [] {}, &gantry);
+    const auto &fixed = dynamic_cast<const ExtrusionPath &>(*walls.entities[0]);
+    const auto &next = dynamic_cast<const ExtrusionPath &>(*walls.entities[1]);
+    CHECK_FALSE(blocked(fixed, next));
+    CHECK(fixed.first_point3().z() == (nearby_band ? 0 : high.first_point3().z()));
+    CHECK(next.last_point3().z() == (nearby_band ? 0 : ramp.last_point3().z()));
+    CHECK(walls.entities.back()->first_point3() == remote.first_point3());
 }
 
 TEST_CASE("Feature flows use their selected tool nozzle diameters",

@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <cstddef>
 
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/ExPolygon.hpp"
@@ -96,6 +97,41 @@ TEST_CASE("Hollow tree beads grow shelves with continuous lateral course support
     }
     CHECK(opening_ex(diff_ex(ExPolygons{landing}, union_ex(offset(earlier, float(scale_(0.5 * flow.width()))))),
                      float(scale_(0.25 * flow.width()))).empty());
+}
+
+TEST_CASE("Arc shelves try a printable anchor when the smallest proposal has no runway", "[TreeSupportArcShelf]")
+{
+    const Flow flow(0.4, 0.2, 0.4);
+    const ExPolygon landing = shelf_rectangle(3., 0., 4., 2.);
+    const Polylines foundation = to_polylines(shelf_rectangle(0., -1., 2., 3.));
+    ExPolygons grounded = union_ex(offset(foundation, float(scale_(0.2))));
+    grounded.push_back(shelf_rectangle(2.5, 0.8, 2.71, 1.01));
+    const auto candidates = plan_tree_support_arc_shelf_candidates(landing, grounded, {}, 4., flow.width());
+    REQUIRE(candidates.size() > 1);
+    CHECK(generate_tree_support_arc_shelf_paths(candidates.front(), landing, flow, 0.025,
+                                               nullptr, foundation).empty());
+    bool printable = false;
+    double previous_area = 0.;
+    for (const auto &candidate : candidates) {
+        CHECK(candidate.footprint.area() >= previous_area);
+        previous_area = candidate.footprint.area();
+        const auto paths = generate_tree_support_arc_shelf_paths(candidate, landing, flow, 0.025,
+                                                                nullptr, foundation);
+        printable |= !paths.empty();
+    }
+    CHECK(printable);
+}
+
+TEST_CASE("Arc shelf alternative storage stays bounded on fragmented support", "[TreeSupportArcShelf]")
+{
+    ExPolygons grounded;
+    for (int i = 0; i < 40; ++i)
+        grounded.push_back(shelf_rectangle(0., -10. + 0.5 * i, 0.3, -9.7 + 0.5 * i));
+    const auto candidates = plan_tree_support_arc_shelf_candidates(
+        shelf_rectangle(3., 0., 4., 2.), grounded, {}, 20., 0.4);
+    CHECK(candidates.size() == 32);
+    for (size_t i = 1; i < candidates.size(); ++i)
+        CHECK(candidates[i - 1].footprint.area() <= candidates[i].footprint.area());
 }
 
 TEST_CASE("Arc shelf metadata survives path copies and clipping without changing support role", "[TreeSupportArcShelf]")

@@ -285,6 +285,26 @@ TEST_CASE("Custom tool templates replay expressions without rewriting literal co
     CHECK_THROWS_AS(replay_tool_mapped_template(snapshot, target, {2, 0}), std::runtime_error);
 }
 
+TEST_CASE("Dispatch checks device values after padding physical slots, not their project split counts", "[ToolMapping][Regression]")
+{
+    DynamicPrintConfig source;
+    source.set_key_value("filament_map", new ConfigOptionInts{1, 1, 3});
+    source.set_key_value("filament_dev_value_count", new ConfigOptionStrings{"filament_dev_ams_drying_temperature:1,1,1"});
+    source.set_key_value("filament_dev_ams_drying_temperature", new ConfigOptionFloats{60., 60., 50.});
+    DynamicPrintConfig target;
+    target.set_key_value("filament_map", new ConfigOptionInts{1, 2, 3, 4, 5, 6, 7, 8});
+    target.set_key_value("filament_dev_value_count", new ConfigOptionStrings{"filament_dev_ams_drying_temperature:1,1,1,1,1,1,1,1"});
+    target.set_key_value("filament_dev_ams_drying_temperature", new ConfigOptionFloats{50., 60., 60., 60., 60., 60., 60., 60.});
+    const std::vector<int> tools{1, 2, 0};
+    CHECK(equivalent_tool_mapping_config(source, target, tools));
+    auto &temperatures = target.option<ConfigOptionFloats>("filament_dev_ams_drying_temperature")->values;
+    temperatures[0] = 60.;
+    CHECK_FALSE(equivalent_tool_mapping_config(source, target, tools));
+    temperatures[0] = 50.;
+    temperatures.push_back(60.); // More than one value per slot needs a separate mapping.
+    CHECK_FALSE(equivalent_tool_mapping_config(source, target, tools));
+}
+
 TEST_CASE("Dispatch ignores unused derived nozzle groups only with explicit slice usage", "[ToolMapping]")
 {
     DynamicPrintConfig source;
@@ -354,6 +374,78 @@ TEST_CASE("Tool replay relocates first-layer lists and effective retract aliases
     auto snapshot = GCodeTemplateSnapshot::capture("machine_start_gcode", text, 0, parser, nullptr, outputs, context);
     snapshot.finish(parser.process(text, 0, nullptr, &outputs, &context), outputs, context);
     CHECK(replay_tool_mapped_template(snapshot, DynamicPrintConfig{}, {2, 4}) == "T4\nT2\nG1 E-0.7\n");
+}
+
+TEST_CASE("Bounded service dispatch remaps calibrated tools without changing native service commands", "[ToolMapping][Service]")
+{
+    const auto replay = [](const std::string &name, const std::string &text, bool service = true) {
+        PlaceholderParser parser;
+        parser.set("initial_tool", 0);
+        parser.set("first_tools", new ConfigOptionInts{0, 1});
+        DynamicConfig outputs;
+        PlaceholderParser::ContextData context;
+        context.global_config = std::make_unique<DynamicConfig>();
+        auto snapshot = GCodeTemplateSnapshot::capture(name, text, 0, parser, nullptr, outputs, context);
+        snapshot.finish(parser.process(text, 0, nullptr, &outputs, &context), outputs, context);
+        return replay_tool_mapped_template(snapshot, DynamicPrintConfig{}, {2, 4}, service);
+    };
+    const std::string startup = "G427 T{first_tools[0]},{first_tools[1]} R2 P3\nT{initial_tool} S1 L2 D0\n";
+    CHECK(replay("machine_start_gcode", startup) == "G427 T2,4 R2 P3\nT2 S1 L2 D0\n");
+    CHECK_THROWS_AS(replay("machine_start_gcode", "G427 T0,1 R2 P3\n"), std::runtime_error);
+    CHECK_THROWS_AS(replay("machine_start_gcode", startup + "M218 T0 Z1\n"), std::runtime_error);
+    CHECK(replay("change_filament_gcode", "T{initial_tool} S1 L0 D0\n") == "T2 S1 L0 D0\n");
+    CHECK_THROWS_AS(replay("change_filament_gcode", "T{initial_tool} S1 L{initial_tool} D0\n"), std::runtime_error);
+    CHECK_THROWS_AS(replay("change_filament_gcode", "T0 S1 L0 D0\n"), std::runtime_error);
+    CHECK_THROWS_AS(replay("filament_start_gcode", "M218 T{initial_tool} Z1\n"), std::runtime_error);
+    CHECK(replay("machine_start_gcode", "G28\nT{initial_tool}\n", false) == "G28\nT2\n");
+}
+
+TEST_CASE("Remapping above a completed curved roof preserves station commands without a startup calibration", "[ToolMapping][Service]")
+{
+    const auto replay = [](const std::string &text, bool checked = true) {
+        PlaceholderParser parser;
+        parser.set("next_extruder", 0);
+        DynamicConfig outputs;
+        PlaceholderParser::ContextData context;
+        context.global_config = std::make_unique<DynamicConfig>();
+        auto snapshot = GCodeTemplateSnapshot::capture("change_filament_gcode", text, 0, parser, nullptr, outputs, context);
+        snapshot.finish(parser.process(text, 0, nullptr, &outputs, &context), outputs, context);
+        snapshot.preserve_service_motion = checked;
+        return replay_tool_mapped_template(snapshot, DynamicPrintConfig{}, {2, 4});
+    };
+    const std::string park = "G27 W3 Z0.2 P2 R8 V45 A1\n";
+    const std::string restore = "G0 Z14.4\nM572 S0.02\nM142 S40\n";
+    CHECK(replay(park + "T{next_extruder} S1 L0 D0\n" + restore) == park + "T2 S1 L0 D0\n" + restore);
+    const std::string branch = park + "T{next_extruder} S1 L{next_extruder} D0\n" + restore;
+    CHECK_THROWS_AS(replay(branch), std::runtime_error);
+    CHECK_THROWS_AS(replay("T{next_extruder}\n{if next_extruder > 0}PARK_HEAD\n{endif}"), std::runtime_error);
+    CHECK(replay(branch, false) == park + "T2 S1 L2 D0\n" + restore);
+}
+
+TEST_CASE("Remapping a calibrated service station keeps the protected return Z", "[ToolMapping][Service]")
+{
+    PlaceholderParser parser;
+    parser.set("next_extruder", 1);
+    DynamicConfig outputs;
+    PlaceholderParser::ContextData context;
+    context.global_config = std::make_unique<DynamicConfig>();
+    const std::string text = "T{next_extruder} S1 L0 D0\nG0 Z2.4\n";
+    auto snapshot = GCodeTemplateSnapshot::capture("change_filament_gcode", text, 0, parser, nullptr, outputs, context);
+    snapshot.finish(parser.process(text, 0, nullptr, &outputs, &context), outputs, context);
+    GCodeDispatchData data;
+    data.uses_bounded_service = true;
+    data.templates.push_back(snapshot);
+    const std::string before = "G1 Z5.6\n; ORCA_DISPATCH_BEGIN 0\n";
+    const std::string after = "G1 Z5.6\n; ORCA_DISPATCH_END 0\nG1 X20 Y51\n";
+    const std::string original = before + "T1 S1 L0 D0\n" + after;
+    std::istringstream seal(original), preflight(original), source(original);
+    seal_gcode_dispatch(seal, data);
+    DynamicPrintConfig target;
+    target.set_key_value("gcode_flavor", new ConfigOptionEnum<GCodeFlavor>(gcfMarlinFirmware));
+    const auto plan = prepare_tool_mapped_gcode(preflight, data, target, {2, 4}, "");
+    std::ostringstream result;
+    apply_tool_mapped_gcode(source, result, plan);
+    CHECK(result.str() == before + "T4 S1 L0 D0\n" + after);
 }
 
 TEST_CASE("Custom tool replay rejects changes to surrounding extrusion state", "[ToolMapping]")

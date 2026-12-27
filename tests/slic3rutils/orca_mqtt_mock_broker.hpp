@@ -39,7 +39,13 @@
 #include <openssl/evp.h>
 #include <openssl/obj_mac.h>
 #include <openssl/pem.h>
+#include <openssl/opensslv.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
 #include <openssl/types.h>
+#else
+#include <openssl/ec.h>
+#include <openssl/ossl_typ.h>
+#endif
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
@@ -86,7 +92,17 @@ inline std::string pem_from_bio(BIO* bio)
 // `alt_names` is an OpenSSL subjectAltName list, for example "IP:127.0.0.1,DNS:localhost".
 inline TlsIdentity make_self_signed_identity(const std::string& alt_names)
 {
-    EVP_PKEY* key  = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256");
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    EVP_PKEY* key = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256");
+#else
+    // The 1.1 API used by older dependency bundles lacks EVP_PKEY_Q_keygen.
+    EVP_PKEY* key = nullptr;
+    auto* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr);
+    if (ctx && EVP_PKEY_keygen_init(ctx) > 0 &&
+        EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, NID_X9_62_prime256v1) > 0)
+        EVP_PKEY_keygen(ctx, &key);
+    EVP_PKEY_CTX_free(ctx);
+#endif
     X509*     cert = X509_new();
     if (!key || !cert)
         throw std::runtime_error("cannot create a test certificate");

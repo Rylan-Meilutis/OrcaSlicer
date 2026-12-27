@@ -1,10 +1,12 @@
 #include "GLGizmoFdmSupports.hpp"
+#include <atomic>
 #include <exception>
 #include <igl/Hit.h>
 #include <wx/string.h>
 
 #include "libslic3r/Model.hpp"
 #include "libslic3r/AABBTreeIndirect.hpp"
+#include "libslic3r/Support/AutomaticSupportPaint.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 //BBS
 #include "libslic3r/Layer.hpp"
@@ -13,6 +15,7 @@
 //#include "slic3r/GUI/3DScene.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/GUI_Colors.hpp"
 #include "slic3r/GUI/Shortcuts.hpp"
 #include "slic3r/GUI/ImGuiWrapper.hpp"
 #include "slic3r/GUI/Plater.hpp"
@@ -51,6 +54,7 @@
 #include "slic3r/GUI/GLModel.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "slic3r/GUI/3DScene.hpp"
+#include "slic3r/GUI/Camera.hpp"
 #include <wx/event.h>
 #include "libslic3r/Color.hpp"
 #include "libslic3r/Config.hpp"
@@ -67,16 +71,21 @@
 #include "slic3r/GUI/GUI_Utils.hpp"
 
 #include <limits>
+#include <Eigen/Core>
 
 namespace Slic3r::GUI {
 
 namespace {
 
-struct AutoPaintMesh
+// Indexed by the serialized EnforcerBlockerType. Default enforcers follow the actual
+// support type; explicit assignments keep their identity if the default changes.
+std::vector<ColorRGBA> support_paint_palette(SupportType type)
 {
-    indexed_triangle_set              triangles;
-    AABBTreeIndirect::Tree<3, float> tree;
-};
+    const ColorRGBA normal(0.25f, 0.7f, 1.f, 1.f), tree(1.f, 0.7f, 0.2f, 1.f), fin(0.8f, 0.35f, 1.f, 1.f);
+    return {GLVolume::NEUTRAL_COLOR,
+        type == stFinAuto ? ui_colors().enforcer : is_tree(type) ? tree : normal,
+        ui_colors().blocker, normal, tree, fin};
+}
 
 struct AutoPaintVolume
 {
@@ -85,34 +94,34 @@ struct AutoPaintVolume
     TriangleSelector::TriangleSplittingData existing_paint;
 };
 
-std::vector<Vec3f> support_spot_samples(const indexed_triangle_set &mesh, const stl_triangle_vertex_indices &face,
-                                        float spacing)
+template<class Visitor>
+bool visit_support_spots(const indexed_triangle_set &mesh, const stl_triangle_vertex_indices &face,
+                         const Transform3d &transform, float radius, const std::atomic<bool> &cancel, Visitor &&visit)
 {
     const Vec3f &a = mesh.vertices[face[0]];
     const Vec3f &b = mesh.vertices[face[1]];
     const Vec3f &c = mesh.vertices[face[2]];
-    const float max_edge = std::max({(a - b).norm(), (b - c).norm(), (c - a).norm()});
-    const int divisions = std::max(1, int(std::ceil(max_edge / spacing)));
+    const int divisions = support_paint_sample_divisions(a, b, c, transform, radius);
 
-    std::vector<Vec3f> samples;
-    samples.reserve(size_t(divisions * (divisions + 1) / 2));
+    bool visited = false;
     for (int i = 0; i < divisions; ++i) {
         for (int j = 0; j < divisions - i; ++j) {
+            if (cancel.load()) return false;
             // Sample cell centers rather than triangle edges. Edge samples are prone to
             // hitting both adjacent facets and produce duplicated paint islands.
             const float u = (float(i) + 1.f / 3.f) / float(divisions);
             const float v = (float(j) + 1.f / 3.f) / float(divisions);
             const float w = 1.f - u - v;
-            if (w >= 0.f)
-                samples.emplace_back(a * w + b * u + c * v);
+            if (w >= 0.f) {
+                visited = true;
+                if (!visit(Vec3f(a * w + b * u + c * v))) return false;
+            }
         }
     }
-    if (samples.empty())
-        samples.emplace_back((a + b + c) / 3.f);
-    return samples;
+    return !cancel.load() && (visited || visit(Vec3f((a + b + c) / 3.f)));
 }
 
-bool has_close_vertical_support(const Vec3f &point, const std::vector<AutoPaintMesh> &meshes, float max_gap)
+bool has_close_vertical_support(const Vec3f &point, const std::vector<SupportPaintMesh> &meshes, float max_gap)
 {
     if (point.z() <= max_gap)
         return true;
@@ -121,7 +130,7 @@ bool has_close_vertical_support(const Vec3f &point, const std::vector<AutoPaintM
     const Vec3d down(0., 0., -1.);
     float nearest = std::numeric_limits<float>::max();
     std::vector<igl::Hit<float>> hits;
-    for (const AutoPaintMesh &mesh : meshes) {
+    for (const SupportPaintMesh &mesh : meshes) {
         if (!AABBTreeIndirect::intersect_ray_all_hits(mesh.triangles.vertices, mesh.triangles.indices,
                                                        mesh.tree, origin, down, hits))
             continue;
@@ -164,6 +173,7 @@ void GLGizmoFdmSupports::on_shutdown()
     m_auto_paint_ready = false;
     m_auto_paint_failed = false;
     m_auto_paint_result.clear();
+    m_auto_paint_inputs.clear();
     m_auto_paint_object_id = ObjectID{};
 
     m_print_instance.print_object = NULL;
@@ -194,6 +204,7 @@ void GLGizmoFdmSupports::on_opening()
     m_auto_paint_ready = false;
     m_auto_paint_failed = false;
     m_auto_paint_result.clear();
+    m_auto_paint_inputs.clear();
     m_auto_paint_object_id = ObjectID{};
 }
 
@@ -209,7 +220,7 @@ bool GLGizmoFdmSupports::on_init()
 
     m_desc["perform"]            = _L("Apply");
     m_desc["autopaint"]          = _L("Automatic painting");
-    m_desc["autopaint_tooltip"]  = _L("Add localized support enforcers at or below the automatic painting angle where the model has no material underneath");
+    m_desc["autopaint_tooltip"]  = _L("Paint tree contacts inside cavities and normal contacts on exposed overhangs. With Fin (auto), mark only suitable exterior walls for breakaway fins. Existing paint and blockers are preserved.");
     m_desc["on_overhangs_only"]  = _L("On highlighted overhangs only");
     m_desc["remove_all"]         = _L("Erase all");
     m_desc["highlight_by_angle"] = _L("Automatic painting angle");
@@ -264,6 +275,8 @@ void GLGizmoFdmSupports::render_painter_gizmo()
     glsafe(::glEnable(GL_BLEND));
     glsafe(::glEnable(GL_DEPTH_TEST));
 
+    for (const auto &selector : m_triangle_selectors)
+        static_cast<TriangleSelectorPatch &>(*selector).highlight_unpainted_slopes(m_parent.is_using_slope());
     render_triangles(selection);
     //BBS: draw support volumes
     if (m_volume_ready && m_support_volume && (m_edit_state != state_generating))
@@ -294,6 +307,7 @@ bool GLGizmoFdmSupports::on_tool_shortcut(Shortcut shortcut)
 
 void GLGizmoFdmSupports::on_set_state()
 {
+    m_fin_stroke_points.clear();
     GLGizmoPainterBase::on_set_state();
 
     if (get_state() == On) {
@@ -305,12 +319,119 @@ void GLGizmoFdmSupports::on_set_state()
     }
 }
 
+namespace {
+
+std::array<Vec2d, 25> fin_curve_points(const Vec2d &first, const Vec2d &through, const Vec2d &last)
+{
+    const Vec2d control = 2. * through - 0.5 * (first + last);
+    std::array<Vec2d, 25> points;
+    for (size_t i = 0; i < points.size(); ++i) {
+        const double t = double(i) / (points.size() - 1), s = 1. - t;
+        points[i] = s * s * first + 2. * s * t * control + t * t * last;
+    }
+    return points;
+}
+
+} // namespace
+
+bool GLGizmoFdmSupports::gizmo_event(SLAGizmoEventType action, const Vec2d &mouse,
+    bool shift_down, bool alt_down, bool control_down)
+{
+    const auto pass = [&] { return GLGizmoPainterBase::gizmo_event(action, mouse, shift_down, alt_down, control_down); };
+    if (m_support_paint_type != EnforcerBlockerType::FIN_SUPPORT || m_fin_stroke == FinStroke::Brush ||
+        m_tool_type != ToolType::BRUSH || m_auto_paint_running) {
+        m_fin_stroke_points.clear();
+        return pass();
+    }
+    const Camera &camera = wxGetApp().plater()->get_camera();
+    if (!m_fin_stroke_points.empty() && (!camera.get_view_matrix().isApprox(m_fin_stroke_view) ||
+        camera.get_zoom() != m_fin_stroke_zoom))
+        m_fin_stroke_points.clear();
+    if ((action == SLAGizmoEventType::RightDown || action == SLAGizmoEventType::Escape) && !m_fin_stroke_points.empty()) {
+        m_fin_stroke_points.clear();
+        m_parent.set_as_dirty();
+        return true;
+    }
+    if (shift_down || alt_down || control_down || is_painting()) {
+        m_fin_stroke_points.clear();
+        return pass();
+    }
+    if (action == SLAGizmoEventType::Moving && !m_fin_stroke_points.empty())
+        m_parent.set_as_dirty();
+    if (action == SLAGizmoEventType::Dragging) return !m_fin_stroke_points.empty();
+    if (action != SLAGizmoEventType::LeftDown) return pass();
+    const auto stamp = [&](SLAGizmoEventType type, const Vec2d &point) {
+        GLGizmoPainterBase::gizmo_event(type, point, false, false, false);
+    };
+    if (m_fin_stroke_points.empty()) {
+        m_fin_stroke_view = camera.get_view_matrix();
+        m_fin_stroke_zoom = camera.get_zoom();
+    }
+    m_fin_stroke_points.push_back(mouse);
+    m_parent.set_as_dirty();
+    if (m_fin_stroke_points.size() < (m_fin_stroke == FinStroke::Curve ? 3u : 2u))
+        return true;
+    const Vec2d first = m_fin_stroke_points.front(), last = m_fin_stroke_points.back();
+    stamp(SLAGizmoEventType::LeftDown, first);
+    if (m_fin_stroke == FinStroke::Curve) {
+        const auto points = fin_curve_points(first, m_fin_stroke_points[1], last);
+        for (size_t i = 1; i < points.size(); ++i)
+            stamp(SLAGizmoEventType::Dragging, points[i]);
+    } else if (m_fin_stroke == FinStroke::DottedLine) {
+        const double spacing = std::max(12., std::max(3. * m_cursor_radius,
+            selected_support_config().opt_float("support_fin_tab_spacing")) * camera.get_zoom());
+        const int divisions = std::clamp(int(std::floor((last - first).norm() / spacing)), 1, 128);
+        for (int i = 1; i <= divisions; ++i) {
+            break_brush_connector();
+            stamp(is_painting() ? SLAGizmoEventType::Dragging : SLAGizmoEventType::LeftDown,
+                first + (last - first) * (double(i) / divisions));
+        }
+    } else {
+        stamp(SLAGizmoEventType::Dragging, last);
+    }
+    stamp(SLAGizmoEventType::LeftUp, last);
+    m_fin_stroke_points.clear();
+    return true;
+}
+
 void GLGizmoFdmSupports::on_render_input_window(float x, float y, float bottom_limit)
 {
     init_print_instance();
     if (! m_c->selection_info()->model_object())
         return;
     apply_auto_paint_result();
+
+    if (m_support_paint_type == EnforcerBlockerType::FIN_SUPPORT && m_fin_stroke != FinStroke::Brush &&
+        m_tool_type == ToolType::BRUSH && !m_auto_paint_running && !m_fin_stroke_points.empty()) {
+        const Camera &camera = wxGetApp().plater()->get_camera();
+        const ImGuiIO &io = ImGui::GetIO();
+        const ImVec2 mouse = ImGui::GetMousePos();
+        if (camera.get_view_matrix().isApprox(m_fin_stroke_view) && camera.get_zoom() == m_fin_stroke_zoom &&
+            !io.WantCaptureMouse && mouse.x >= 0.f && mouse.y >= 0.f &&
+            mouse.x < io.DisplaySize.x && mouse.y < io.DisplaySize.y) {
+            // Both the paint event and the ImGui frame use physical canvas
+            // pixels. Keep the guide screen-space until the last click.
+            const auto to_screen = [](const Vec2d &p) { return ImVec2(float(p.x()), float(p.y())); };
+            const Vec2d end(mouse.x, mouse.y);
+            ImDrawList *draw = ImGui::GetForegroundDrawList();
+            const float scale = m_parent.get_scale();
+            const auto segment = [&](const ImVec2 &a, const ImVec2 &b) {
+                draw->AddLine(a, b, IM_COL32(16, 24, 32, 215), 4.f * scale);
+                draw->AddLine(a, b, IM_COL32(126, 255, 219, 255), 2.f * scale);
+            };
+            if (m_fin_stroke == FinStroke::Curve && m_fin_stroke_points.size() == 2) {
+                const auto points = fin_curve_points(m_fin_stroke_points.front(), m_fin_stroke_points[1], end);
+                for (size_t i = 1; i < points.size(); ++i)
+                    segment(to_screen(points[i - 1]), to_screen(points[i]));
+            } else {
+                segment(to_screen(m_fin_stroke_points.front()), mouse);
+            }
+            for (const Vec2d &point : m_fin_stroke_points) {
+                draw->AddCircleFilled(to_screen(point), 4.5f * scale, IM_COL32(16, 24, 32, 245));
+                draw->AddCircleFilled(to_screen(point), 3.f * scale, IM_COL32(126, 255, 219, 255));
+            }
+        }
+    }
 
     float  scale       = m_parent.get_scale();
     #ifdef WIN32
@@ -440,6 +561,7 @@ void GLGizmoFdmSupports::on_render_input_window(float x, float y, float bottom_l
                 _L("The default choice enforces supports using the effective object, project or profile settings, including vertical-face point supports. The other choice overrides the support type on painted downward-facing contact regions.") +
                 "\n\n" + _L("Painted types apply only to the marked contact regions. Unpainted regions use the configured support type. Tree branches may extend outside the painted area to reach a stable base.") +
                 "\n\n" + _L("Normal columns cannot currently be combined with Organic tree supports. Choose a different support style to mix normal columns and tree branches.") +
+                "\n\n" + _L("Fin paint requests breakaway stabilizing fins on outside walls without enabling normal or tree supports. The painted area must cover each attachment tab. If no fin can reach a painted area from the build plate, slicing reports a warning. Erase the fin paint to remove painted fins. The process setting controls automatic fin placement on objects without fin paint.") +
                 "\n\n" + _L("Left-click paints the selected type. Right-click blocks supports; Shift+left-click erases.");
             MessageDialog dialog(nullptr, message, _L("Paint support type"), wxOK | wxICON_INFORMATION);
             dialog.ShowModal();
@@ -447,25 +569,73 @@ void GLGizmoFdmSupports::on_render_input_window(float x, float y, float bottom_l
     }
     if (ImGui::IsItemHovered())
         m_imgui->tooltip(_L("Information"), max_tooltip_width);
-    const bool typed_available = typed_support_paint_available();
     const DynamicPrintConfig support_config = selected_support_config();
+    const bool typed_available = support_config.opt_bool("enable_support");
     const auto support_type = support_config.option<ConfigOptionEnum<SupportType>>("support_type")->value;
     const auto support_style = support_config.option<ConfigOptionEnum<SupportMaterialStyle>>("support_style")->value;
     const bool tree_default = is_tree(support_type);
+    const bool fin_only = support_type == stFinAuto;
+    if (m_palette_type != support_type || m_paint_palette.empty() ||
+        m_paint_palette[size_t(EnforcerBlockerType::BLOCKER)] != ui_colors().blocker ||
+        (fin_only && m_paint_palette[size_t(EnforcerBlockerType::ENFORCER)] != ui_colors().enforcer)) {
+        m_palette_type = support_type;
+        m_paint_palette = support_paint_palette(support_type);
+        for (const auto &selector : m_triangle_selectors)
+            static_cast<TriangleSelectorPatch &>(*selector).set_ebt_colors(m_paint_palette);
+        m_parent.set_as_dirty();
+    }
+    const auto swatch = [this](EnforcerBlockerType state) {
+        const auto &color = m_paint_palette[size_t(state)];
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(color.r(), color.g(), color.b(), color.a()));
+        ImGui::Bullet();
+        ImGui::PopStyleColor();
+    };
     const auto other_type = tree_default ? EnforcerBlockerType::NORMAL_SUPPORT : EnforcerBlockerType::TREE_SUPPORT;
     const bool organic = tree_default && support_style != smsTreeSlim &&
         support_style != smsTreeStrong && support_style != smsTreeHybrid;
-    if (!typed_available || (m_support_paint_type != EnforcerBlockerType::ENFORCER && m_support_paint_type != other_type) ||
-        (organic && m_support_paint_type == EnforcerBlockerType::NORMAL_SUPPORT))
+    if (m_support_paint_type != EnforcerBlockerType::FIN_SUPPORT &&
+        (!typed_available || (m_support_paint_type != EnforcerBlockerType::ENFORCER && m_support_paint_type != other_type) ||
+         (organic && m_support_paint_type == EnforcerBlockerType::NORMAL_SUPPORT)))
         m_support_paint_type = EnforcerBlockerType::ENFORCER;
-    m_imgui->disabled_begin(m_auto_paint_running);
-    if (m_imgui->radio_button(tree_default ? _L("Tree (default)") : _L("Normal (default)"),
+    if (fin_only)
+        m_support_paint_type = EnforcerBlockerType::FIN_SUPPORT;
+    m_imgui->disabled_begin(m_auto_paint_running || fin_only);
+    swatch(tree_default ? EnforcerBlockerType::TREE_SUPPORT : EnforcerBlockerType::NORMAL_SUPPORT);
+    if (m_imgui->radio_button(tree_default ? _L("Tree (default)") : fin_only ? _L("Normal") : _L("Normal (default)"),
                               m_support_paint_type == EnforcerBlockerType::ENFORCER))
         m_support_paint_type = EnforcerBlockerType::ENFORCER;
     m_imgui->disabled_end();
-    m_imgui->disabled_begin(!typed_available || organic || m_auto_paint_running);
+    m_imgui->disabled_begin(!typed_available || organic || m_auto_paint_running || fin_only);
+    swatch(other_type);
     if (m_imgui->radio_button(tree_default ? _L("Normal") : _L("Tree"), m_support_paint_type == other_type))
         m_support_paint_type = other_type;
+    m_imgui->disabled_end();
+    m_imgui->disabled_begin(m_auto_paint_running);
+    swatch(EnforcerBlockerType::FIN_SUPPORT);
+    if (m_imgui->radio_button(fin_only ? _L("Fin (default)") : _L_CONTEXT("Fin", "Support painting"), m_support_paint_type == EnforcerBlockerType::FIN_SUPPORT))
+        m_support_paint_type = EnforcerBlockerType::FIN_SUPPORT;
+    if (ImGui::IsItemHovered())
+        m_imgui->tooltip(_L("Paint breakaway fin attachments on outside walls. This does not require automatic fins and does not enforce normal or tree supports."), max_tooltip_width);
+    if (m_support_paint_type == EnforcerBlockerType::FIN_SUPPORT && m_tool_type == ToolType::BRUSH) {
+        const auto show_mode = [&](FinStroke mode, const wxString &label) {
+            if (m_imgui->radio_button(label, m_fin_stroke == mode)) {
+                m_fin_stroke = mode;
+                m_fin_stroke_points.clear();
+            }
+        };
+        show_mode(FinStroke::Brush, _L_CONTEXT("Brush", "Fin paint stroke"));
+        ImGui::SameLine();
+        show_mode(FinStroke::Line, _L_CONTEXT("Line", "Fin paint stroke"));
+        ImGui::SameLine();
+        show_mode(FinStroke::Curve, _L_CONTEXT("Curve", "Fin paint stroke"));
+        show_mode(FinStroke::DottedLine, _L("Dotted line"));
+        if (m_fin_stroke == FinStroke::Curve)
+            m_imgui->text_wrapped(_u8L("Click the start, a point on the curve, and the end."), ImGui::GetContentRegionAvail().x);
+        else if (m_fin_stroke != FinStroke::Brush)
+            m_imgui->text_wrapped(_u8L("Click the start and end of the line."), ImGui::GetContentRegionAvail().x);
+        if (!m_fin_stroke_points.empty() && m_imgui->button(_L("Cancel stroke")))
+            m_fin_stroke_points.clear();
+    }
     m_imgui->disabled_end();
     if (!typed_available) {
         m_imgui->disabled_begin(m_auto_paint_running);
@@ -716,7 +886,7 @@ void GLGizmoFdmSupports::select_facets_by_angle(float threshold_deg, bool block)
         for (const stl_triangle_vertex_indices &face : its.indices) {
             if (its_face_normal(its, face).dot(down) >= dot_limit - 1e-6f) {
                 m_triangle_selectors[mesh_id]->set_facet(idx, block ? EnforcerBlockerType::BLOCKER : get_left_button_state_type());
-                m_triangle_selectors.back()->request_update_render_data();
+                m_triangle_selectors[mesh_id]->request_update_render_data();
             }
             ++ idx;
         }
@@ -735,6 +905,23 @@ void GLGizmoFdmSupports::auto_generate()
     if (mo == nullptr)
         return;
 
+    const DynamicPrintConfig support_config = selected_support_config();
+    const auto support_type = support_config.option<ConfigOptionEnum<SupportType>>("support_type")->value;
+    const auto support_style = support_config.option<ConfigOptionEnum<SupportMaterialStyle>>("support_style")->value;
+    if (is_tree(support_type) && support_style != smsTreeSlim &&
+        support_style != smsTreeStrong && support_style != smsTreeHybrid) {
+        // The button is evaluated inside the canvas render pass. Defer the
+        // modal without retaining the gizmo, which may close before it runs.
+        wxGetApp().CallAfter([] {
+            if (wxGetApp().is_closing()) return;
+            MessageDialog dialog(nullptr,
+                _L("Automatic painting combines tree supports inside cavities with normal supports on exposed overhangs. The effective support style for this object is Organic, which cannot mix these types. Choose Normal supports or the Slim, Strong, or Hybrid tree style in the project or object support settings, then try again. Existing paint and presets have not been changed."),
+                _L("Automatic painting"), wxOK | wxICON_INFORMATION);
+            dialog.ShowModal();
+        });
+        return;
+    }
+
     const Selection &selection = m_parent.get_selection();
     const int instance_idx = selection.get_instance_idx();
     if (instance_idx < 0 || instance_idx >= int(mo->instances.size()) || !mo->instances[instance_idx]->is_printable()) {
@@ -749,16 +936,20 @@ void GLGizmoFdmSupports::auto_generate()
 
     const ModelInstance *instance = mo->instances[selection.get_instance_idx()];
     std::vector<AutoPaintVolume> volumes;
-    std::vector<AutoPaintMesh> meshes;
+    std::vector<SupportPaintMesh> meshes;
     volumes.reserve(mo->volumes.size());
     meshes.reserve(mo->volumes.size());
+    m_auto_paint_inputs.clear();
     for (const ModelVolume *volume : mo->volumes) {
         if (!volume->is_model_part())
             continue;
-        const Transform3d transform = instance->get_matrix_no_offset() * volume->get_matrix_no_offset();
-        volumes.push_back({volume->mesh().its, transform, volume->supported_facets.get_data()});
+        const Transform3d transform = instance->get_matrix() * volume->get_matrix();
+        if (volumes.size() >= m_triangle_selectors.size()) return;
+        auto paint = m_triangle_selectors[volumes.size()]->serialize();
+        m_auto_paint_inputs.push_back({volume->id(), volume->supported_facets.timestamp(), volume->mesh_ptr(), transform, paint});
+        volumes.push_back({volume->mesh().its, transform, std::move(paint)});
 
-        AutoPaintMesh data;
+        SupportPaintMesh data;
         data.triangles = volume->mesh().its;
         its_transform(data.triangles, transform, true);
         data.tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(data.triangles.vertices,
@@ -779,10 +970,14 @@ void GLGizmoFdmSupports::auto_generate()
 
     const float threshold_rad = float(M_PI) / 180.f * threshold;
     const float spot_radius = 1.5f;
-    const float spot_spacing = 6.f;
     const float layer_height = m_print_instance.print_object != nullptr ?
         float(m_print_instance.print_object->config().layer_height.value) : 0.2f;
     const float supported_gap = std::max(0.5f, 2.f * layer_height);
+    const bool fin_only = support_type == stFinAuto;
+    const double fin_reach = (fin_only || support_config.opt_bool("support_stabilizing_fins")) ?
+        support_config.opt_float("support_fin_length") + support_config.opt_float("support_fin_gap") +
+            support_config.opt_float("support_fin_thickness") : 0.;
+    const double fin_spacing = support_config.opt_float("support_fin_spacing");
 
     if (m_thread.joinable()) {
         m_cancel = true;
@@ -793,25 +988,24 @@ void GLGizmoFdmSupports::auto_generate()
     m_auto_paint_failed = false;
     m_auto_paint_running = true;
     m_auto_paint_object_id = mo->id();
-    const EnforcerBlockerType paint_type = get_left_button_state_type();
-    m_thread = create_thread([this, volumes = std::move(volumes), meshes = std::move(meshes), threshold_rad, paint_type,
-                              spot_radius, spot_spacing, supported_gap]() mutable {
+    m_thread = create_thread([this, volumes = std::move(volumes), meshes = std::move(meshes), threshold_rad,
+                              spot_radius, supported_gap, fin_reach, fin_spacing, fin_only]() mutable {
         try {
             std::vector<TriangleSelector::TriangleSplittingData> result;
             result.reserve(volumes.size());
+            std::vector<Vec2f> fin_anchors;
             for (const AutoPaintVolume &volume : volumes) {
                 if (m_cancel)
                     return;
 
                 TriangleMesh local_triangle_mesh(volume.triangles);
                 TriangleSelector selector(local_triangle_mesh);
-                selector.deserialize(volume.existing_paint, false, EnforcerBlockerType::TREE_SUPPORT);
+                auto fins = fin_reach > 0. ? std::make_unique<TriangleSelector>(local_triangle_mesh) : nullptr;
                 Transform3d transform_no_translate = volume.transform;
                 transform_no_translate.translation() = Vec3d::Zero();
                 const Vec3f down = (volume.transform.linear().inverse() * (-Vec3d::UnitZ())).cast<float>().normalized();
-                const Vec3f limit = (volume.transform.linear().inverse() *
-                    Vec3d(std::sin(threshold_rad), 0., -std::cos(threshold_rad))).cast<float>().normalized();
-                const float dot_limit = limit.dot(down);
+                const Eigen::Matrix3d normal_transform = volume.transform.linear().inverse().transpose();
+                const float dot_limit = std::cos(threshold_rad);
 
                 for (size_t face_idx = 0; face_idx < volume.triangles.indices.size(); ++face_idx) {
                     if (m_cancel)
@@ -821,24 +1015,50 @@ void GLGizmoFdmSupports::auto_generate()
                     // facets (for example a 15 degree overhang with a 15 degree
                     // painter threshold) must not disappear due to strict comparison
                     // or floating-point rounding.
-                    if (its_face_normal(volume.triangles, face).dot(down) < dot_limit - 1e-6f)
+                    const Vec3d normal = (normal_transform * its_face_normal(volume.triangles, face).cast<double>()).normalized();
+                    if (fins && fin_anchors.size() < 64 && std::abs(normal.z()) <= 1e-5 &&
+                        !visit_support_spots(volume.triangles, face, volume.transform, spot_radius, m_cancel, [&](const Vec3f &local_point) {
+                            if (fin_anchors.size() >= 64) return true;
+                            const Vec3f point = (volume.transform * local_point.cast<double>()).cast<float>();
+                            if (std::any_of(fin_anchors.begin(), fin_anchors.end(), [&](const Vec2f &anchor) {
+                                    return (point.head<2>() - anchor).squaredNorm() < fin_spacing * fin_spacing;
+                                }) || !support_fin_paint_candidate(point, normal, fin_reach, meshes, m_cancel)) return true;
+                            const Vec3f view = (volume.transform.linear().inverse() * normal).cast<float>().normalized();
+                            auto cursor = std::make_unique<TriangleSelector::Sphere>(local_point, local_point + view,
+                                spot_radius, volume.transform, TriangleSelector::ClippingPlane{});
+                            fins->select_patch(int(face_idx), std::move(cursor), EnforcerBlockerType::FIN_SUPPORT,
+                                transform_no_translate, true, 0.1f, -normal.cast<float>());
+                            fin_anchors.emplace_back(point.head<2>());
+                            return true;
+                        })) return;
+                    if (fin_only || normal.dot(-Vec3d::UnitZ()) < dot_limit - 1e-6f)
                         continue;
 
-                    for (const Vec3f &local_point : support_spot_samples(volume.triangles, face, spot_spacing)) {
+                    if (!visit_support_spots(volume.triangles, face, volume.transform, spot_radius, m_cancel, [&](const Vec3f &local_point) {
                         if (m_cancel)
-                            return;
+                            return false;
                         const Vec3f world_point = (volume.transform * local_point.cast<double>()).cast<float>();
                         if (has_close_vertical_support(world_point, meshes, supported_gap))
-                            continue;
+                            return true;
 
+                        const auto paint_type = support_contact_is_interior(world_point, meshes, m_cancel) ?
+                            EnforcerBlockerType::TREE_SUPPORT : EnforcerBlockerType::NORMAL_SUPPORT;
+                        if (m_cancel)
+                            return false;
                         auto cursor = std::make_unique<TriangleSelector::Sphere>(
                             local_point, local_point - down, spot_radius, volume.transform,
                             TriangleSelector::ClippingPlane{});
                         selector.select_patch(int(face_idx), std::move(cursor), paint_type,
                             transform_no_translate, true, 89.99f);
-                    }
+                        return true;
+                    })) return;
                 }
-                result.emplace_back(selector.serialize());
+                // Overhang contacts take precedence over automatic stabilizing
+                // fins; both yield to all existing manual paint and blockers.
+                if (fins) retain_existing_support_paint(*fins, selector.serialize());
+                auto &combined = fins ? *fins : selector;
+                retain_existing_support_paint(combined, volume.existing_paint);
+                result.emplace_back(combined.serialize());
             }
 
             if (m_cancel)
@@ -889,8 +1109,29 @@ void GLGizmoFdmSupports::apply_auto_paint_result()
         return;
     }
 
+    const int instance_idx = m_parent.get_selection().get_instance_idx();
+    if (instance_idx < 0 || instance_idx >= int(mo->instances.size())) return;
+    size_t input_idx = 0;
+    for (const ModelVolume *volume : mo->volumes) {
+        if (!volume->is_model_part()) continue;
+        if (input_idx >= m_auto_paint_inputs.size() || input_idx >= m_triangle_selectors.size()) return;
+        const AutoPaintInput &input = m_auto_paint_inputs[input_idx];
+        const Transform3d transform = mo->instances[instance_idx]->get_matrix() * volume->get_matrix();
+        if (volume->id() != input.volume_id || volume->mesh_ptr() != input.mesh ||
+            volume->supported_facets.timestamp() != input.paint_timestamp ||
+            !transform.matrix().isApprox(input.transform.matrix(), 0.) ||
+            m_triangle_selectors[input_idx]->serialize() != input.paint) {
+            BOOST_LOG_TRIVIAL(info) << "Automatic support painting result discarded because the model or paint changed during analysis";
+            m_auto_paint_inputs.clear();
+            return;
+        }
+        ++input_idx;
+    }
+    if (input_idx != m_auto_paint_inputs.size()) return;
+    m_auto_paint_inputs.clear();
+
     for (size_t i = 0; i < result.size(); ++i) {
-        m_triangle_selectors[i]->deserialize(result[i], true, EnforcerBlockerType::TREE_SUPPORT);
+        m_triangle_selectors[i]->deserialize(result[i], true, EnforcerBlockerType::FIN_SUPPORT);
         m_triangle_selectors[i]->request_update_render_data(true);
     }
     update_model_object();
@@ -924,6 +1165,7 @@ void GLGizmoFdmSupports::update_model_object()
 //BBS
 void GLGizmoFdmSupports::update_from_model_object(bool first_update)
 {
+    m_fin_stroke_points.clear();
     wxBusyCursor wait;
 
     const ModelObject* mo = m_c->selection_info()->model_object();
@@ -932,6 +1174,8 @@ void GLGizmoFdmSupports::update_from_model_object(bool first_update)
     m_volume_timestamps.clear();
 
     int volume_id = -1;
+    m_palette_type = selected_support_config().opt_enum<SupportType>("support_type");
+    m_paint_palette = support_paint_palette(m_palette_type);
     for (const ModelVolume* mv : mo->volumes) {
         if (! mv->is_model_part())
             continue;
@@ -940,9 +1184,9 @@ void GLGizmoFdmSupports::update_from_model_object(bool first_update)
 
         // This mesh does not account for the possible Z up SLA offset.
         const TriangleMesh* mesh = &mv->mesh();
-        m_triangle_selectors.emplace_back(std::make_unique<TriangleSelectorPatch>(*mesh));
+        m_triangle_selectors.emplace_back(std::make_unique<TriangleSelectorPatch>(*mesh, m_paint_palette));
         // Reset of TriangleSelector is done inside TriangleSelectorGUI's constructor, so we don't need it to perform it again in deserialize().
-        m_triangle_selectors.back()->deserialize(mv->supported_facets.get_data(), false, EnforcerBlockerType::TREE_SUPPORT);
+        m_triangle_selectors.back()->deserialize(mv->supported_facets.get_data(), false, EnforcerBlockerType::FIN_SUPPORT);
         m_triangle_selectors.back()->request_update_render_data();
 
         //BBS: add timestamp logic
@@ -958,17 +1202,11 @@ PainterGizmoType GLGizmoFdmSupports::get_painter_type() const
     return PainterGizmoType::FDM_SUPPORTS;
 }
 
-bool GLGizmoFdmSupports::typed_support_paint_available() const
-{
-    const ModelObject *object = m_c->selection_info()->model_object();
-    if (!object) return false;
-    const DynamicPrintConfig config = selected_support_config();
-    return config.opt_bool("enable_support");
-}
-
 DynamicPrintConfig GLGizmoFdmSupports::selected_support_config() const
 {
-    static const t_config_option_keys keys{"enable_support", "support_type", "support_style"};
+    static const t_config_option_keys keys{"enable_support", "support_type", "support_style",
+        "support_stabilizing_fins", "support_fin_length", "support_fin_gap", "support_fin_thickness", "support_fin_spacing",
+        "support_fin_tab_spacing"};
     DynamicPrintConfig config;
     config.apply_only(wxGetApp().preset_bundle->prints.get_edited_preset().config, keys);
     const ModelObject *object = m_c->selection_info()->model_object();
@@ -1017,7 +1255,8 @@ wxString GLGizmoFdmSupports::handle_snapshot_action_name(bool shift_down, GLGizm
     else {
         if (button_down == Button::Left)
             action_name = m_support_paint_type == EnforcerBlockerType::NORMAL_SUPPORT ? _L("Paint normal support columns") :
-                m_support_paint_type == EnforcerBlockerType::TREE_SUPPORT ? _L("Paint tree support branches") : _L("Enforce supports");
+                m_support_paint_type == EnforcerBlockerType::TREE_SUPPORT ? _L("Paint tree support branches") :
+                m_support_paint_type == EnforcerBlockerType::FIN_SUPPORT ? _L("Paint stabilizing fin attachments") : _L("Enforce supports");
         else
             action_name = ("Block supports");
     }

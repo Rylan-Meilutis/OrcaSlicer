@@ -12,6 +12,7 @@
 #include "libslic3r/GCode/DepositionSection.hpp"
 #include "libslic3r/GCode/DepositionProvenance.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Layer.hpp"
@@ -97,6 +98,9 @@ TEST_CASE("Only authenticated vertical brick deposition retains material without
         DepositionCommandSection::Transform::BrickCourse;
     const auto id = sections->add(command);
     GCodeProcessor processor, baseline;
+    // Both readers must recognize the non-Bambu role tag in this synthetic stream.
+    processor.set_machine(Machine::from_bambu_flag(false));
+    baseline.set_machine(Machine::from_bambu_flag(false));
     FullPrintConfig config;
     config.gcode_flavor.value = gcfKlipper;
     processor.apply_config(config);
@@ -107,7 +111,7 @@ TEST_CASE("Only authenticated vertical brick deposition retains material without
     SectionStreamAccess::GCodeOutputStream stream(boost::nowide::fopen(output.string().c_str(), "wb"), processor);
     REQUIRE(stream.is_open());
     stream.enable_provenance(sources->generation());
-    const std::string header = "G90\nM83\n;" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role) +
+    const std::string header = "G90\nM83\n;" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role, false) +
         (invalid == 8 ? "Sparse infill" : "Brick wall") + "\nG1 X1 Y2 Z0.4 F600\n";
     const std::string vertical = std::string("G1 X1 Y2 Z") + (invalid == 4 ? "0.45" : "0.5") +
         " E" + (invalid == 6 ? "0" : invalid == 7 ? "-0.01" : "0.01") + "\n";
@@ -410,6 +414,25 @@ TEST_CASE("Planar overhang command evidence retains scheduled bridge dimensions 
     Test::init_print({mesh}, print, model, config);
     print.set_status_silent();
     print.process();
+    // Rectilinear fill narrows the strands to fit a whole number across this
+    // bridge. Only the overhang walls retain the configured 0.4 mm width.
+    double bridge_width = 0.;
+    for (const auto* object : print.objects())
+        for (const auto* layer : object->layers())
+            for (const auto* region : layer->regions())
+                for_each_extrusion_path(region->fills, [&](const ExtrusionPath& path) {
+                    if (path.role() != erBridgeInfill) return;
+                    if (bridge_width == 0.) bridge_width = path.width;
+                    CHECK_THAT(path.width, Catch::Matchers::WithinAbs(bridge_width, 1e-6));
+                    // A thick bridge is round; a thin strand retains layer height
+                    // and a flattened cross-section. This fixture uses unity flow.
+                    const double height = thick ? bridge_width : .2;
+                    CHECK_THAT(path.height, Catch::Matchers::WithinAbs(height, 1e-6));
+                    const double area = height * (bridge_width - height * (1. - PI / 4.));
+                    CHECK_THAT(path.mm3_per_mm, Catch::Matchers::WithinAbs(area, 1e-6));
+                });
+    REQUIRE(bridge_width > .4 * .8);
+    REQUIRE(bridge_width < .4);
     ScopedTemporaryFile plain(".gcode"), tracked(".gcode");
     GCode normal, authenticated;
     GCodeProcessorResult result;
@@ -435,10 +458,10 @@ TEST_CASE("Planar overhang command evidence retains scheduled bridge dimensions 
         CHECK(parent->purpose == DepositionCommandSection::Purpose::Model);
         CHECK(parent->transform == DepositionCommandSection::Transform::Ordinary);
         CHECK_THAT(parent->start[2], Catch::Matchers::WithinAbs(parent->end[2], 1e-12));
-        CHECK_THAT(parent->width, Catch::Matchers::WithinAbs(.4, 1e-6));
-        // Thick bridge height is its configured thread diameter, not the
-        // owning 0.2mm layer height. Thin bridges retain the layer height.
-        const double height = thick ? .4 : .2;
+        const double width = move.extrusion_role == erBridgeInfill ? bridge_width : .4;
+        const double height = thick ? width : .2;
+        CHECK_THAT(parent->width, Catch::Matchers::WithinAbs(width, 1e-6));
+        CHECK_THAT(*move.deposition_design_width, Catch::Matchers::WithinAbs(width, 1e-6));
         CHECK_THAT(parent->start_height, Catch::Matchers::WithinAbs(height, 1e-6));
         CHECK_THAT(parent->end_height, Catch::Matchers::WithinAbs(height, 1e-6));
         CHECK_THAT((*move.deposition_design_heights)[0], Catch::Matchers::WithinAbs(height, 1e-6));
@@ -766,13 +789,14 @@ TEST_CASE("Private section scopes publish nominal child heights without leaking 
     auto sections = std::make_shared<DepositionSections>(42);
     const auto id = sections->add({{.123, .321, .2}, {10.123, .321, .2}, .4, .2, 0., 0});
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     if (offset) processor.set_xy_offset(100., 200.);
     ScopedTemporaryFile output(".gcode");
     SectionStreamAccess::GCodeOutputStream stream(boost::nowide::fopen(output.string().c_str(), "wb"), processor);
     REQUIRE(stream.is_open());
     stream.enable_provenance(42);
-    const std::string header = "G90\nM83\n;" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role) +
+    const std::string header = "G90\nM83\n;" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role, false) +
         "Outer wall\nG1 X0.123 Y0.321 Z0.2 F600\n";
     stream.write(header);
     // A quantized stationary scarf command remains in the file and processor
@@ -813,6 +837,7 @@ TEST_CASE("A straight section following an arc uses the same parser coordinate f
     const auto id = sections->add({{coordinate(126.854), coordinate(46.654), coordinate(.2)},
         {coordinate(126.844), coordinate(46.936), coordinate(.2)}, .4, .2, .2, 0});
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     FullPrintConfig config;
     config.gcode_flavor.value = flavor;
     processor.apply_config(config);
@@ -820,7 +845,7 @@ TEST_CASE("A straight section following an arc uses the same parser coordinate f
     SectionStreamAccess::GCodeOutputStream stream(boost::nowide::fopen(output.string().c_str(), "wb"), processor);
     REQUIRE(stream.is_open());
     stream.enable_provenance(42);
-    stream.write("G90\nM83\n;" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role) +
+    stream.write("G90\nM83\n;" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role, false) +
         "Outer wall\nG1 X125.854 Y46.654 Z0.2 F600\nG2 X126.854 Y46.654 I0.5 J0 E0.1\n");
     stream.write(sections->marker(id));
     stream.write(displaced ? "G1 X126.9 Y46.936 E0.01\n" : "G1 X126.844 Y46.936 E0.01\n");
@@ -853,6 +878,7 @@ TEST_CASE("Anchored Z evidence preserves zero-height starts beyond float preview
     auto sections = std::make_shared<DepositionSections>(42);
     const auto id = sections->add(parent);
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     // G92 synchronizes pending timing blocks, whose first real move needs the
     // same initial sentinel vertex that live export initializes.
     processor.initialize_result_moves();
@@ -864,7 +890,7 @@ TEST_CASE("Anchored Z evidence preserves zero-height starts beyond float preview
     SectionStreamAccess::GCodeOutputStream stream(boost::nowide::fopen(output.string().c_str(), "wb"), processor);
     REQUIRE(stream.is_open());
     stream.enable_provenance(42);
-    std::string header = "G90\nM83\n;" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role) +
+    std::string header = "G90\nM83\n;" + GCodeProcessor::reserved_tag(GCodeProcessor::ETags::Role, false) +
         "Outer wall\nG1 X1 Y0 Z" + std::to_string(base) + " F600\nG1 X2 Y0\n";
     if (relative) header += "G92 Z0\nG91\n";
     stream.write(header);

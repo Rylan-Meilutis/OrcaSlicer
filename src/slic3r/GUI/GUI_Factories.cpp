@@ -248,9 +248,7 @@ std::vector<std::string> SettingsFactory::get_fff_options(const bool is_part)
     PrintRegionConfig reg_config;
     auto options = reg_config.keys();
     if (!is_part) {
-        options.erase(std::remove_if(options.begin(), options.end(), [](const std::string &key) {
-            return key == "layer_rotation_b" || key == "layer_rotation_c";
-        }), options.end());
+        options.erase(std::remove_if(options.begin(), options.end(), is_part_only_option), options.end());
         PrintObjectConfig obj_config;
         std::vector<std::string> obj_options = obj_config.keys();
         options.insert(options.end(), obj_options.begin(), obj_options.end());
@@ -348,7 +346,8 @@ SettingsFactory::Bundle SettingsFactory::get_bundle(const DynamicPrintConfig* co
     if (is_layer_settings)
         full_current_opts.push_back("layer_height");
     for (int i = opt_keys.size() - 1; i >= 0; --i)
-        if (find(full_current_opts.begin(), full_current_opts.end(), opt_keys[i]) == full_current_opts.end())
+        if ((is_layer_settings && is_part_only_option(opt_keys[i])) ||
+            find(full_current_opts.begin(), full_current_opts.end(), opt_keys[i]) == full_current_opts.end())
             opt_keys.erase(opt_keys.begin() + i);
 
     if (opt_keys.empty())
@@ -473,7 +472,7 @@ static void show_shortcut_key(wxWindow* parent, wxMenuItem* item, Shortcut short
 
 //				  category ->		vector 			 ( option	;  label )
 typedef std::map< std::string, std::vector< std::pair<std::string, std::string> > > FullSettingsHierarchy;
-static void get_full_settings_hierarchy(FullSettingsHierarchy& settings_menu, const bool is_part)
+static void get_full_settings_hierarchy(FullSettingsHierarchy& settings_menu, const bool is_part, const bool is_layer)
 {
     auto options = SettingsFactory::get_options(is_part);
 
@@ -482,6 +481,8 @@ static void get_full_settings_hierarchy(FullSettingsHierarchy& settings_menu, co
     DynamicPrintConfig config;
     for (auto& option : options)
     {
+        if (is_layer && SettingsFactory::is_part_only_option(option))
+            continue;
         auto const opt = config.def()->get(option);
         auto category = opt->category;
         if (SettingsFactory::is_improper_category(category, filaments_cnt, !is_part))
@@ -502,7 +503,7 @@ static wxMenu* create_settings_popupmenu(wxMenu* parent_menu, const bool is_obje
     wxMenu* menu = new wxMenu;
 
     FullSettingsHierarchy categories;
-    get_full_settings_hierarchy(categories, !is_object_settings);
+    get_full_settings_hierarchy(categories, !is_object_settings, list_model()->GetItemType(item) == itLayer);
 
     auto get_selected_options_for_category = [categories, item](const wxString& category_name) {
         wxArrayString names;

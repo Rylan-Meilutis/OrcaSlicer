@@ -2,6 +2,7 @@
 #define ARRANGE_HPP
 
 #include "ExPolygon.hpp"
+#include "BoundingBox.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
 #include "PrintConfig.hpp"
@@ -84,6 +85,11 @@ struct ArrangePolygon {
     double    z_min{ 0 };          // lowest occupied Z coordinate
     double    z_max{ 0 };          // highest occupied Z coordinate
     bool      has_z_range{ false }; // whether z_min / z_max are authoritative
+    // Approximate range of nozzle heights on shallow, non-horizontal roofs.
+    // Zero depth leaves ordinary parts as obstacles, never clearance sources.
+    double    curved_depth{0.};
+    double    curved_floor{0.};
+    Polygon   curved_footprint; // Eligible upper faces, in the same frame as poly.
     bool      is_bed_exclusion{ false }; // conditional bed-exclusion obstacle
     // Physical nozzle ids used only for per-nozzle exclusion checks. These are
     // deliberately separate from extrude_ids, which contains logical filament
@@ -125,6 +131,11 @@ struct ArrangePolygon {
 
 using ArrangePolygons = std::vector<ArrangePolygon>;
 
+struct CurvedArrangeBand {
+    double      height;
+    BoundingBox reach; // Cumulative nozzle-relative XY limits, in machine axes.
+};
+
 struct ArrangeParams {
 
     /// The minimum distance which is allowed for any
@@ -154,6 +165,7 @@ struct ArrangeParams {
     float clearance_height_to_lid = 0;
     float clearance_radius = 0;
     Vec2d gantry_clearance = Vec2d::Zero(); // Machine-space X/Y gap; zero uses legacy radius.
+    std::vector<CurvedArrangeBand> curved_bands;
     float object_skirt_offset = 0;
     float nozzle_height = 0;
     float printable_height = 256.0;
@@ -219,6 +231,8 @@ void update_arrange_params(ArrangeParams& params, const DynamicPrintConfig* prin
 
 // Runs update_arrange_params() and the item updates below in the order they depend on.
 void update_arrange_items(ArrangePolygons& selected, ArrangePolygons& unselected, const DynamicPrintConfig* print_cfg, ArrangeParams& params);
+void update_curved_bands(ArrangeParams &params, const ArrangePolygons &selected, const ArrangePolygons &fixed,
+                         const DynamicPrintConfig &config);
 
 // Call after update_selected_items_axis_align(), since it measures each item as it is turned.
 void update_selected_items_inflation(ArrangePolygons& selected, const DynamicPrintConfig* print_cfg, ArrangeParams& params);
@@ -234,6 +248,10 @@ void update_selected_items_axis_align(ArrangePolygons& selected, const DynamicPr
 
 bool has_bed_exclusion_regions(const ArrangePolygons& polygons);
 bool bed_exclusion_applies(const ArrangePolygon& item, const ArrangePolygon& fixed_item);
+
+// Improve a by-layer packing with room to spare. Never changes plate IDs,
+// rotations, fixed objects, or the result of a planar arrangement.
+void space_curved_roofs(ArrangePolygons &items, const ArrangePolygons &fixed, const Points &bed, const ArrangeParams &params);
 
 Points get_shrink_bedpts(const DynamicPrintConfig* print_cfg, const ArrangeParams& params);
 

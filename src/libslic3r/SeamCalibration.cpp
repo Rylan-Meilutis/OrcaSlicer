@@ -127,6 +127,8 @@ void make_seam_calibration(Model &model, const DynamicPrintConfig &process, cons
                 {"seam_slope_entire_loop", false}, {"seam_slope_inner_walls", false},
                 {"seam_start_on_inner_wall", inner && row == 1}, {"wall_sequence", "inner wall/outer wall"},
                 {"perimeter_layering", "standard"}, {"arc_overhang_enabled", false},
+                {"nonplanar_layers", false}, {"nonplanar_top_surface", false}, {"zaa_enabled", false},
+                {"top_surface_z_mode", "disabled"},
                 {"enable_support", false}, {"alternate_extra_wall", false}, {"overhang_reverse", false}});
             cfg.set_key_value("layer_height", new ConfigOptionFloat(p.nozzle / 2.));
             object->config.assign_config(std::move(cfg));

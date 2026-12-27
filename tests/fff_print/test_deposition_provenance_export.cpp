@@ -2,6 +2,7 @@
 #include <catch2/catch_message.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/GCode/DepositionProvenance.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Config.hpp"
@@ -43,7 +44,7 @@ public:
 
 std::string tag(GCodeProcessor::ETags type, const std::string &value)
 {
-    return ";" + GCodeProcessor::reserved_tag(type) + value + "\n";
+    return ";" + GCodeProcessor::reserved_tag(type, false) + value + "\n";
 }
 
 std::string planar_header()
@@ -59,6 +60,7 @@ TEST_CASE("Export stream strips fragmented source controls without changing publ
     auto registry = std::make_shared<DepositionProvenance>();
     const auto id = registry->add({});
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     ScopedTemporaryFile output(".gcode");
     ProvenanceStreamAccess::GCodeOutputStream stream(boost::nowide::fopen(output.string().c_str(),"wb"),processor);
@@ -83,6 +85,7 @@ TEST_CASE("Export stream strips fragmented source controls without changing publ
     const std::string expected = header+"G1 X2 Y1 E0.04\n; unterminated ordinary tail";
     CHECK(actual == expected);
     GCodeProcessor baseline;
+    baseline.set_machine(Machine::from_bambu_flag(false));
     baseline.apply_config(FullPrintConfig{});
     baseline.process_buffer(expected);
     REQUIRE(processor.get_result().moves.size() == baseline.get_result().moves.size());
@@ -109,6 +112,7 @@ TEST_CASE("Processor source IDs require a sealed matching logical filament regis
     const auto id = registry->add(source);
     if (invalid != 3) registry->seal();
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     processor.process_buffer(planar_header() + ";_ORCA_INTERNAL_SOURCE:1:1\nG1 X2 Y1 E0.04\n");
     // Imported comments cannot activate tracking.

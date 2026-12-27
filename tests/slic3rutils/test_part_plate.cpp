@@ -185,6 +185,35 @@ TEST_CASE("A print-wide filament past the last filament slot resolves as the app
     CHECK(on_plate.plate.get_extruders_under_cli(false, config) == clamped_by_slicer);
 }
 
+TEST_CASE("Plate mapping distinguishes single-material fins from ordinary support", "[PartPlate][SupportFin]")
+{
+    ObjectOnPlate on_plate;
+    DynamicPrintConfig config = config_with_object_filaments_only();
+    config.set("support_interface_filament", 2);
+    config.set("support_fin_filament", -1);
+    config.set_key_value("project_filament_bindings", new ConfigOptionInts{0, 0, 0, 0, 0, 0, 0, 0, 3});
+    const auto check = [&](const std::vector<int> &expected) {
+        CHECK(on_plate.plate.get_extruders(false, config, config) == expected);
+        CHECK(on_plate.plate.get_extruders_under_cli(false, config) == expected);
+    };
+    check({1});
+    TriangleSelector selector(on_plate.part->mesh());
+    selector.set_facet(0, EnforcerBlockerType::FIN_SUPPORT);
+    REQUIRE(on_plate.part->supported_facets.set(selector));
+    check({1, 3});
+    config.set("enable_support", true);
+    check({1, 2, 3});
+    config.set_key_value("support_type", new ConfigOptionEnum<SupportType>(stFinAuto));
+    check({1, 3});
+    on_plate.object->config.set("support_fin_filament", 1);
+    check({1});
+    on_plate.object->config.set("support_fin_filament", 0);
+    config.set("support_filament", 3);
+    check({1, 3});
+    config.set_key_value("support_type", new ConfigOptionEnum<SupportType>(stNormalAuto));
+    check({1, 2, 3});
+}
+
 TEST_CASE("A volume's feature filament is a filament the plate uses only when the volume makes print regions", "[PartPlate]")
 {
     const auto [type, expected] = GENERATE(table<ModelVolumeType, std::vector<int>>({

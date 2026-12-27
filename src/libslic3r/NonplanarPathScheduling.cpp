@@ -6,10 +6,12 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <utility>
 #include <vector>
 
+#include "BoundingBox.hpp"
 #include "ExtrusionEntity.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
@@ -131,9 +133,133 @@ static std::optional<NonplanarBandSchedule> schedule_whole_paths(
     return result;
 }
 
-std::optional<NonplanarBandSchedule> schedule_nonplanar_course_bands(
+// A height band can intersect each loop at both ends of a long swept
+// surface. Visiting the fragments in source order then traverses the
+// whole span for every loop. Chain nearby starts without reversing beads,
+// changing role or band order, or moving the course's entry and exit.
+// This is only a candidate order: the caller checks all new connections.
+static void shorten_band_travel(std::vector<NonplanarScheduledPath> &paths, const std::vector<int64_t> &bands,
+                                const std::function<void()> &throw_if_canceled)
+{
+    const auto distance2 = [&](size_t a, size_t b) {
+        const Point3 &end = paths[a].path.polyline.points.back(), &start = paths[b].path.polyline.points.front();
+        return (start.head<2>().cast<double>() - end.head<2>().cast<double>()).squaredNorm();
+    };
+    // Use a sliding lookahead so the start of the next window cannot
+    // force an extra crossing in the middle of a nearly level band.
+    constexpr size_t lookahead = 128;
+    std::vector<size_t> order;
+    std::vector<NonplanarScheduledPath> moved;
+    for (size_t first = 1; first + 1 < paths.size();) {
+        if (throw_if_canceled) throw_if_canceled();
+        size_t last = first + 1;
+        while (last + 1 < paths.size() && bands[last] == bands[first] &&
+               paths[last].path.role() == paths[first].path.role())
+            ++last;
+        const size_t n = last - first;
+        if (n > 1) {
+            order.resize(n);
+            std::iota(order.begin(), order.end(), first);
+            size_t prev = first - 1;
+            double original = 0., candidate = 0.;
+            for (size_t i = 0; i < n; ++i) {
+                if (throw_if_canceled && i % lookahead == 0) throw_if_canceled();
+                size_t best = i;
+                double nearest = distance2(prev, order[i]);
+                for (size_t j = i + 1; j < std::min(n, i + lookahead); ++j) {
+                    const double d = distance2(prev, order[j]);
+                    if (d < nearest) { best = j; nearest = d; }
+                }
+                std::rotate(order.begin() + i, order.begin() + best, order.begin() + best + 1);
+                prev = order[i];
+                candidate += std::sqrt(nearest);
+                original += std::sqrt(distance2(first + i - 1, first + i));
+            }
+            candidate += std::sqrt(distance2(prev, last));
+            original += std::sqrt(distance2(last - 1, last));
+            if (candidate + SCALED_EPSILON < original) {
+                moved.clear();
+                moved.reserve(n);
+                for (size_t index : order) moved.push_back(std::move(paths[index]));
+                std::move(moved.begin(), moved.end(), paths.begin() + first);
+            }
+        }
+        first = last;
+    }
+}
+
+// A long crest can have two distant ends in every band. Only let one
+// fragment pass another if their deposited beads and the full toolhead
+// reach over this course are disjoint. No local dependency is inverted.
+static void chain_distant_bands(std::vector<NonplanarScheduledPath> &paths,
+                               const SequentialGantryGeometry &gantry, double quantum,
+                               const std::function<void()> &cancel)
+{
+    if (paths.size() < 4) return;
+    coord_t low = paths.front().path.polyline.points.front().z(), high = low;
+    std::vector<BoundingBoxf> boxes(paths.size());
+    for (size_t i = 0; i < paths.size(); ++i) {
+        for (const Point3 &p : paths[i].path.polyline.points) {
+            low = std::min(low, p.z());
+            high = std::max(high, p.z());
+            boxes[i].merge(Vec2d(unscale<double>(p.x()), unscale<double>(p.y())));
+        }
+    }
+    const double reach = gantry.maximum_xy_reach(unscale<double>(high) - unscale<double>(low) + 2. * quantum + EPSILON);
+    for (size_t i = 0; i < paths.size(); ++i)
+        boxes[i].offset(.5 * (reach + paths[i].path.width) + 2. * quantum + EPSILON);
+    const auto gap = [&](size_t a, size_t b) {
+        const auto &p = paths[a].path.polyline.points.back(), &q = paths[b].path.polyline.points.front();
+        return unscale_((p.cast<double>() - q.cast<double>()).norm());
+    };
+    size_t budget = 4000000;
+    std::vector<size_t> order(paths.size());
+    std::iota(order.begin(), order.end(), 0);
+    constexpr size_t lookahead = 1024;
+    std::vector<std::pair<double, size_t>> options;
+    options.reserve(lookahead);
+    double original = 0., candidate = 0.;
+    for (size_t i = 1; i < paths.size(); ++i) {
+        if (cancel) cancel();
+        const size_t prev = order[i - 1];
+        original += gap(i - 1, i);
+        size_t best = i;
+        double shortest = gap(prev, order[i]);
+        if (budget && shortest > paths[prev].path.width) {
+            // Repeatedly checking every progressively closer end can spend
+            // the budget before reaching even the middle of a long crest.
+            // Try nearest first. On exhaustion keep the validated prefix,
+            // append the remaining order unchanged and compare total travel.
+            options.clear();
+            for (size_t j = i + 1; j < std::min(paths.size() - 1, i + lookahead); ++j) {
+                const double length = gap(prev, order[j]);
+                if (length < shortest) options.emplace_back(length, j);
+            }
+            std::sort(options.begin(), options.end());
+            for (const auto &[length, j] : options) {
+                size_t k = j;
+                while (k > i && budget) {
+                    --budget;
+                    if (boxes[order[k - 1]].overlap(boxes[order[j]])) break;
+                    --k;
+                }
+                if (k == i) { best = j; shortest = length; break; }
+                if (!budget) break;
+            }
+        }
+        std::rotate(order.begin() + i, order.begin() + best, order.begin() + best + 1);
+        candidate += shortest;
+    }
+    if (candidate + EPSILON >= original) return;
+    std::vector<NonplanarScheduledPath> moved;
+    moved.reserve(paths.size());
+    for (const size_t i : order) moved.push_back(std::move(paths[i]));
+    paths.swap(moved);
+}
+
+static std::optional<NonplanarBandSchedule> split_course(
     const std::vector<const ExtrusionPath *> &paths, double owner_z,
-    const SequentialGantryGeometry &gantry, double z_quantum, size_t max_fragments,
+    const SequentialGantryGeometry &gantry, double z_quantum, size_t max_fragments, bool foundation,
     const std::function<void()> &throw_if_canceled)
 {
     if (paths.empty() || paths.size() > max_fragments || !std::isfinite(owner_z) ||
@@ -165,26 +291,32 @@ std::optional<NonplanarBandSchedule> schedule_nonplanar_course_bands(
             if (point.cast<double>().cwiseAbs().maxCoeff() >= coordinate_limit) return std::nullopt;
         minimum_height = std::min(minimum_height, double(path->height));
     }
-    // Prefer an exactly checked ordering of intact paths to adding many
-    // retractions at band boundaries. This is only a same-course candidate:
-    // serialized coordinates, previous courses and travels are still checked
-    // by the caller. Failure or budget exhaustion retains the band fallback.
-    if (auto ordered = schedule_whole_paths(paths, owner_z, gantry, max_fragments, throw_if_canceled))
-        return ordered;
-    double threshold = std::numeric_limits<double>::max();
-    for (const auto &slice : gantry.slices) {
-        const double epsilon = slice.height <= EPSILON ? std::max(1e-4, std::min(0.04, minimum_height)) : 1e-4;
-        threshold = std::min(threshold, slice.height + epsilon);
+    // For a foundation split z_quantum is a half-layer, aligned with the bed.
+    // Subdivide for metering without turning each sample into a retraction.
+    const int samples = foundation ? 8 : 1;
+    double band_height = z_quantum / samples;
+    if (!foundation) {
+        // Prefer an exactly checked ordering of intact paths to adding many
+        // retractions at band boundaries. This is only a same-course candidate:
+        // serialized coordinates, previous courses and travels are still checked
+        // by the caller. Failure or budget exhaustion retains the band fallback.
+        if (auto ordered = schedule_whole_paths(paths, owner_z, gantry, max_fragments, throw_if_canceled))
+            return ordered;
+        double threshold = std::numeric_limits<double>::max();
+        for (const auto &slice : gantry.slices) {
+            const double epsilon = slice.height <= EPSILON ? std::max(1e-4, std::min(0.04, minimum_height)) : 1e-4;
+            threshold = std::min(threshold, slice.height + epsilon);
+        }
+        // Two writer quanta cover a fractional global Z offset and endpoint
+        // rounding. Integer interpolation has its own independent safety margin.
+        const double margin = 2. * z_quantum + 8. * SCALING_FACTOR;
+        double steps = std::floor((threshold - margin) / z_quantum);
+        if (!std::isfinite(steps) || steps < 1.) return std::nullopt;
+        if (steps * z_quantum + margin >= threshold) --steps;
+        if (steps < 1.) return std::nullopt;
+        band_height = steps * z_quantum;
+        if (!(band_height + margin < threshold)) return std::nullopt;
     }
-    // Two writer quanta cover a fractional global Z offset and endpoint
-    // rounding. Integer interpolation has its own independent safety margin.
-    const double margin = 2. * z_quantum + 8. * SCALING_FACTOR;
-    double steps = std::floor((threshold - margin) / z_quantum);
-    if (!std::isfinite(steps) || steps < 1.) return std::nullopt;
-    if (steps * z_quantum + margin >= threshold) --steps;
-    if (steps < 1.) return std::nullopt;
-    const double band_height = steps * z_quantum;
-    if (!(band_height + margin < threshold)) return std::nullopt;
 
     struct Piece {
         Point3 first, last;
@@ -238,13 +370,16 @@ std::optional<NonplanarBandSchedule> schedule_nonplanar_course_bands(
                 const double length = (finish.head<2>().cast<double>() - start.head<2>().cast<double>()).norm();
                 if (length <= 0.) return std::nullopt;
                 const double midpoint_z = z0 + (z1 - z0) * (0.5 * (parameters[i - 1] + parameters[i]));
-                const int64_t band = int64_t(std::floor(midpoint_z / band_height));
+                // Exact horizontal native layers can land one floating-point
+                // ulp below their boundary. Stay below half an integer Z unit.
+                const double roundoff = foundation ? .25 * SCALING_FACTOR : 0.;
+                const int64_t band = int64_t(std::floor((midpoint_z + roundoff) / band_height));
                 const double bottom = double(band) * band_height;
                 const double start_z = owner_z + unscale<double>(start.z());
                 const double finish_z = owner_z + unscale<double>(finish.z());
                 if (std::min(start_z, finish_z) < bottom - 2. * SCALING_FACTOR ||
                     std::max(start_z, finish_z) > bottom + band_height + 2. * SCALING_FACTOR) return std::nullopt;
-                pieces.push_back({start, finish, band, source, 1.f});
+                pieces.push_back({start, finish, band / samples, source, 1.f});
                 rounded_length += length;
             }
             if (rounded_length <= 0.) return std::nullopt;
@@ -264,7 +399,8 @@ std::optional<NonplanarBandSchedule> schedule_nonplanar_course_bands(
     }
     std::stable_sort(pieces.begin(), pieces.end(), [](const Piece &a, const Piece &b) { return a.band < b.band; });
     NonplanarBandSchedule result;
-    result.band_height = band_height;
+    result.band_height = band_height * samples;
+    std::vector<int64_t> bands;
     int64_t previous_band = 0;
     for (const Piece &piece : pieces) {
         if (throw_if_canceled) throw_if_canceled();
@@ -278,11 +414,33 @@ std::optional<NonplanarBandSchedule> schedule_nonplanar_course_bands(
             path.polyline = Polyline3(Points3{piece.first, piece.last});
             path.np_flow = {piece.flow};
             result.paths.push_back({std::move(path), piece.source});
+            if (!foundation) bands.push_back(piece.band);
         }
         previous_band = piece.band;
     }
     if (result.paths.empty()) return std::nullopt;
+    if (!foundation) {
+        shorten_band_travel(result.paths, bands, throw_if_canceled);
+        if (bands.back() - bands.front() >= 2)
+            chain_distant_bands(result.paths, gantry, z_quantum, throw_if_canceled);
+    }
     return result;
+}
+
+std::optional<NonplanarBandSchedule> schedule_nonplanar_course_bands(
+    const std::vector<const ExtrusionPath *> &paths, double owner_z,
+    const SequentialGantryGeometry &gantry, double z_quantum, size_t max_fragments,
+    const std::function<void()> &throw_if_canceled)
+{
+    return split_course(paths, owner_z, gantry, z_quantum, max_fragments, false, throw_if_canceled);
+}
+
+std::optional<NonplanarBandSchedule> split_nonplanar_foundation_bands(
+    const std::vector<const ExtrusionPath *> &paths, double owner_z,
+    const SequentialGantryGeometry &gantry, double layer_height, size_t max_fragments,
+    const std::function<void()> &throw_if_canceled)
+{
+    return split_course(paths, owner_z, gantry, .5 * layer_height, max_fragments, true, throw_if_canceled);
 }
 
 } // namespace Slic3r

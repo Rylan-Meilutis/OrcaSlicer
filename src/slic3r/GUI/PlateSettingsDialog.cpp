@@ -1,4 +1,12 @@
 #include "PlateSettingsDialog.hpp"
+#include "BedSurfaceDialog.hpp"
+#include "libslic3r/BedSurface.hpp"
+#include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/PrintConfig.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/PartPlate.hpp"
+#include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/I18N.hpp"
 #include "MsgDialog.hpp"
 #include "Widgets/DialogButtons.hpp"
 #include <climits>
@@ -410,16 +418,9 @@ PlateSettingsDialog::PlateSettingsDialog(wxWindow* parent, const wxString& title
     top_sizer->Add(m_ti_plate_name, 0, wxALIGN_CENTER_VERTICAL | wxALIGN_RIGHT | wxTOP | wxBOTTOM, FromDIP(5));
 
     m_bed_type_choice = new ComboBox( this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(FromDIP(240),-1), 0, NULL, wxCB_READONLY );
-    m_bed_type_choice->AppendString(to_bed_type_name(btDefault));
-    m_cur_combox_bed_types = wxGetApp().plater()->sidebar().get_cur_combox_bed_types();
-    for (BedType bed_type : m_cur_combox_bed_types)
-        m_bed_type_choice->AppendString(to_bed_type_name(bed_type));
-
-    auto &preset_bundle = *wxGetApp().preset_bundle;
-    const auto &printer_config = preset_bundle.printers.get_edited_preset().config;
-    m_bed_type_choice->Enable(preset_bundle.is_bbl_vendor() || printer_config.opt_bool("support_multi_bed_types"));
-
-    wxStaticText* m_bed_type_txt = new wxStaticText(this, wxID_ANY, _L("Bed type"));
+    m_bed_type_choice->GetDropDown().SetUseContentWidth(true);
+    m_bed_type_choice->SetToolTip(_L("Manage build surfaces and material offsets in Project Settings."));
+    wxStaticText* m_bed_type_txt = new wxStaticText(this, wxID_ANY, _L("Build surface"));
     m_bed_type_txt->SetFont(Label::Body_14);
     top_sizer->Add(m_bed_type_txt, 0, wxALIGN_CENTER_VERTICAL | wxALIGN_LEFT | wxTOP | wxBOTTOM, FromDIP(5));
     top_sizer->Add(m_bed_type_choice, 0, wxALIGN_CENTER_VERTICAL | wxALIGN_RIGHT | wxTOP | wxBOTTOM, FromDIP(5));
@@ -559,17 +560,23 @@ PlateSettingsDialog::~PlateSettingsDialog()
 
 }
 
-void PlateSettingsDialog::sync_bed_type(BedType type)
+void PlateSettingsDialog::sync_bed_type(PartPlate &plate)
 {
-    if (m_bed_type_choice != nullptr) {
-        for (int i = 0; i < m_cur_combox_bed_types.size(); i++) {
-            if (m_cur_combox_bed_types[i] == type) {
-                m_bed_type_choice->SetSelection(i + 1);//+1 because same as global
-                return;
-            }
-        }
-        m_bed_type_choice->SetSelection(0);
+    auto &bundle = *wxGetApp().preset_bundle;
+    const auto &printer = bundle.printers.get_edited_preset().config;
+    std::vector<BedType> bases;
+    if (bundle.is_bbl_vendor() || printer.opt_bool("support_multi_bed_types"))
+        bases = wxGetApp().plater()->sidebar().get_cur_combox_bed_types();
+    const auto snapshot = bed_surface_snapshot(*plate.config());
+    m_bed_surfaces = bed_surface_choices(bases, bed_surface_printer(printer), bundle.project_config.opt_enum<BedType>("curr_bed_type"),
+                                         plate.get_bed_type(), snapshot);
+    m_bed_type_choice->Clear();
+    for (const auto &surface : m_bed_surfaces) {
+        const int i = m_bed_type_choice->Append(surface.label);
+        if (surface.base == plate.get_bed_type() && surface.snapshot == snapshot)
+            m_bed_type_choice->SetSelection(i);
     }
+    m_bed_type_choice->Enable(m_bed_surfaces.size() > 1);
 }
 
 void PlateSettingsDialog::sync_print_seq(int print_seq)
@@ -625,18 +632,6 @@ void PlateSettingsDialog::sync_spiral_mode(bool spiral_mode, bool as_global)
     }
 }
 
-wxString PlateSettingsDialog::to_bed_type_name(BedType bed_type) {
-    switch (bed_type) {
-    case btDefault:
-        return _L("Same as Global Plate Type");
-    default: {
-        const ConfigOptionDef *bed_type_def = print_config_def.get("curr_bed_type");
-        return _(bed_type_def->enum_labels[size_t(bed_type) - 1]);
-        }
-    }
-    return _L("Same as Global Plate Type");
-}
-
 wxString PlateSettingsDialog::to_print_sequence_name(PrintSequence print_seq) {
     switch (print_seq) {
     case PrintSequence::ByLayer:
@@ -659,16 +654,10 @@ wxString PlateSettingsDialog::get_plate_name() const {
 
 void PlateSettingsDialog::set_plate_name(const wxString &name) { m_ti_plate_name->GetTextCtrl()->SetValue(name); }
 
-BedType PlateSettingsDialog::get_bed_type_choice()
+const BedSurfaceChoice &PlateSettingsDialog::get_bed_type_choice() const
 {
-    if (m_bed_type_choice != nullptr) {
-        int choice = m_bed_type_choice->GetSelection();
-        if (choice > 0) {
-            return m_cur_combox_bed_types[choice - 1];//-1 because same as globlal
-        }
-    }
-    return BedType::btDefault;
-};
+    return m_bed_surfaces.at(m_bed_type_choice->GetSelection());
+}
 
 std::vector<int> PlateSettingsDialog::get_first_layer_print_seq()
 {

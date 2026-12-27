@@ -69,6 +69,7 @@ class GCodeViewer
 {
 public:
     enum class EViewType : unsigned char;
+    enum class ThermalUnit { Stress, Force, Curvature };
     struct SequentialView
     {
 #if ENABLE_ACTUAL_SPEED_DEBUG
@@ -150,7 +151,7 @@ public:
             void set_color(const ColorRGBA& color) { m_model.set_color(color); }
 
             void render(int canvas_width, int canvas_height, const libvgcode::EViewType& view_type);
-            void render_position_window(const libvgcode::Viewer* viewer, int canvas_width, int canvas_height, const libvgcode::EViewType& view_type);
+            void render_position_window(const libvgcode::Viewer* viewer, int canvas_width, int canvas_height, const libvgcode::EViewType& view_type, ThermalUnit unit);
             void on_change_color_mode(bool is_dark) { m_is_dark = is_dark; }
         };
 
@@ -189,7 +190,8 @@ public:
 
             //BBS: GUI refactor: add canvas size
             //void render(float top, float bottom, uint64_t curr_line_id) const;
-            void render(float top, float bottom, float right, uint64_t curr_line_id) const;
+            // Available space to the left of the panel, or zero when hidden.
+            float render(float top, float bottom, float right, uint64_t curr_line_id) const;
             void on_change_color_mode(bool is_dark) { m_is_dark = is_dark; }
 
             void stop_mapping_file();
@@ -203,7 +205,7 @@ public:
         // The tool marker at the current move, drawn in 3D.
         void render_marker(const bool has_render_path, int canvas_width, int canvas_height, const libvgcode::EViewType& view_type);
         // The marker's position window and the G-code window, both ImGui.
-        void render_overlay(const bool has_render_path, float legend_height, const libvgcode::Viewer* viewer, uint32_t gcode_id, int canvas_width, int canvas_height, int right_margin, const libvgcode::EViewType& view_type);
+        void render_overlay(const bool has_render_path, float legend_height, const libvgcode::Viewer* viewer, uint32_t gcode_id, int canvas_width, int canvas_height, int right_margin, const libvgcode::EViewType& view_type, ThermalUnit unit);
     };
     struct ExtruderFilament
     {
@@ -244,6 +246,31 @@ private:
     //BBS: save m_gcode_result as well
     const GCodeProcessorResult* m_gcode_result{ nullptr };
     GCodeProcessorResult::ThermalAnalysis m_thermal_analysis;
+    enum class ThermalField { Static, LayerStress, PeakStress, PrintingCurl, CoolingCurl, SupportCurl, LayerPull, CoolingPull };
+    ThermalField m_thermal_field = ThermalField::Static;
+    enum class ThermalRequest { Idle, Pending, Canceled, Failed };
+    ThermalRequest m_thermal_request = ThermalRequest::Idle;
+    struct CoolingComparison {
+        float air_c = 0.f;
+        float bed_half_minutes = 0.f;
+        float chamber_half_minutes = 0.f;
+        bool match_final_temperatures = false;
+        float matched_cooldown_minutes = 0.f;
+        bool ignore_part_fan = false;
+        bool ignore_enclosure_fans = false;
+        bool hold_chamber_after_print = false;
+        bool reveal_result = false;
+        std::shared_ptr<const ThermalCurl::Result> trace;
+    } m_cooling_comparison;
+    void request_thermal_preview(bool compare = false);
+    void render_cooling_comparison();
+    std::vector<float> m_static_thermal_stress;
+    bool showing_pull() const { return m_thermal_field == ThermalField::LayerPull || m_thermal_field == ThermalField::CoolingPull; }
+    bool showing_curvature() const
+    {
+        return m_thermal_field == ThermalField::PrintingCurl || m_thermal_field == ThermalField::CoolingCurl ||
+               m_thermal_field == ThermalField::SupportCurl;
+    }
     // Keep solver implementation headers out of this widely included GUI header.
     std::unique_ptr<Thermoelastic::SectionLayerPreview> m_section_layer_analysis;
     std::string m_analysis_source_filename;
@@ -254,6 +281,13 @@ private:
     std::array<unsigned int, static_cast<size_t>(EMoveType::Count)> m_move_type_counts{};
     std::array<std::array<float, static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count)>, static_cast<size_t>(EMoveType::Count)> m_move_type_times{};
     std::array<float, static_cast<size_t>(EMoveType::Count)> m_move_type_distances{};
+    struct TopPaths {
+        std::string name;
+        int instance = -1;
+        double curved = 0.;
+        double contoured = 0.;
+    };
+    std::vector<TopPaths> m_top_paths;
     //BBS: add only gcode mode
     bool m_only_gcode_in_preview {false};
     // Captured from the Print that generated the currently loaded G-code.
@@ -612,18 +646,6 @@ public:
     static bool view_type_from_config_name(const std::string& name, libvgcode::EViewType& type);
     // ORCA: (config value, English label marked for translation) pairs for the "preview_default_view_type" preference
     static std::vector<std::pair<std::string, std::string>> default_view_type_choices();
-    void reset_visible(libvgcode::EViewType type) {
-        if (type == libvgcode::EViewType::FeatureType) {
-            auto roles = m_viewer.get_extrusion_roles();
-            for (size_t i = 0; i < roles.size(); ++i) {
-                auto role = roles[i];
-                if (!m_viewer.is_extrusion_role_visible(role)) {
-                    m_viewer.toggle_extrusion_role_visibility(role);
-                }
-            }
-        }
-    }
-
     libvgcode::EViewType get_view_type() const { return m_viewer.get_view_type(); }
     // What the legend draws from (time mode, visible feature types and options, colour ranges), for reads.
     const libvgcode::Viewer& get_viewer() const { return m_viewer; }

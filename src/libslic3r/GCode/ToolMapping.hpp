@@ -48,6 +48,7 @@ struct GCodeTemplateSnapshot {
     std::string name, rendered;
     std::shared_ptr<const std::string> text;
     unsigned current_tool = 0;
+    bool preserve_service_motion = false;
     std::shared_ptr<const GCodeTemplateEnvironment> environment;
     std::shared_ptr<const GCodeTemplateParserState> parser_state;
     std::shared_ptr<const DynamicConfig> overrides;
@@ -74,6 +75,7 @@ struct GCodeDispatchData {
     std::size_t memory_bytes = 0;
     bool valid = true;
     bool sealed = false;
+    bool uses_bounded_service = false;
     std::uint64_t source_bytes = 0;
     std::uint64_t source_fingerprint = 0;
 };
@@ -107,7 +109,7 @@ void apply_tool_mapped_gcode(std::istream &source, std::ostream &target, const G
 // then evaluates with relocated runtime tool IDs and physical-slot arrays.
 // Rejects state changes which would require regenerating surrounding motion.
 std::string replay_tool_mapped_template(const GCodeTemplateSnapshot &snapshot,
-    const DynamicPrintConfig &target, const std::vector<int> &tools);
+    const DynamicPrintConfig &target, const std::vector<int> &tools, bool uses_bounded_service = false);
 
 // A binding is emitted by the generator, never inferred by searching for "T".
 // It can refer to a zero-based firmware tool or a one-based metadata slot.

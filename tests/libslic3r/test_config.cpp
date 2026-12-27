@@ -3,6 +3,7 @@
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
 #include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/BedSurface.hpp"
 #include "libslic3r/libslic3r.h"
 
 #include <algorithm>
@@ -82,6 +83,82 @@ TEST_CASE("Arc support shelves are opt in and retain object override settings", 
     CHECK(config.opt_float("support_tree_arc_shelf_max_span") > 0.);
     for (const char *key : {"support_tree_arc_shelves", "support_tree_arc_shelf_max_span"}) {
         CAPTURE(key);
+        CHECK(Slic3r::PrintObjectConfig().has(key));
+        const auto &keys = Slic3r::Preset::print_options();
+        CHECK(std::find(keys.begin(), keys.end(), key) != keys.end());
+        Slic3r::DynamicPrintConfig restored;
+        restored.set_deserialize_strict(key, config.option(key)->serialize());
+        CHECK(*restored.option(key) == *config.option(key));
+    }
+}
+
+TEST_CASE("Satin PEI inherits smooth temperatures per filament and preserves unsupported slots", "[Config][BedType]")
+{
+    using namespace Slic3r;
+    DynamicPrintConfig config;
+    config.set_deserialize_strict({{"hot_plate_temp", "56,87,110"}, {"hot_plate_temp_initial_layer", "60,90,115"}});
+    CHECK(bed_temperatures(config, btSatin, false).values == std::vector<int>{56, 87, 110});
+    config.set_deserialize_strict({{"satin_plate_temp", "55,-1,0"}, {"satin_plate_temp_initial_layer", "-1,92,0"}});
+    CHECK(bed_temperatures(config, btSatin, false).values == std::vector<int>{55, 87, 0});
+    CHECK(bed_temperatures(config, btSatin, true).values == std::vector<int>{60, 92, 0});
+    CHECK(bed_temperatures(config, btPEI, true).values == std::vector<int>{60, 90, 115});
+    CHECK(config.opt_int("satin_plate_temp", 1) == -1);
+}
+
+TEST_CASE("Surface profiles are portable and offset only matching supported materials", "[Config][BedType]")
+{
+    using namespace Slic3r;
+    BedSurface sheet;
+    sheet.name = "Cold sheet";
+    sheet.reference = WarpSurface::BiquGlacier;
+    sheet.printers = {"CORE One", "MK4"};
+    sheet.materials["PLA"] = {-20, 35.};
+    sheet.materials["PETG"] = {5, 0.};
+    const auto library = BedSurface::library(BedSurface::serialize_library({sheet}));
+    REQUIRE(library.size() == 1);
+    CHECK(library.front().supports("MK4"));
+    CHECK_FALSE(library.front().supports("MK4S"));
+    CHECK(library.front().material("PLA").adhesion_j_m2 == 35.);
+    CHECK(library.front().material("ABS").adhesion_j_m2 == 0.);
+    DynamicPrintConfig config;
+    config.set_deserialize_strict({{"curr_bed_type", "High Temp Plate"}, {"printer_model", "CORE One"},
+                                   {"filament_type", "PLA;PETG;ASA;PETG"},
+                                   {"hot_plate_temp_initial_layer", "60,80,110,0"}, {"hot_plate_temp", "55,75,105,0"}});
+    config.set_key_value(bed_surface_key, new ConfigOptionString(sheet.serialize()));
+    auto copy = config;
+    REQUIRE(resolve_bed_surface(copy));
+    REQUIRE(resolve_bed_surface(copy));
+    CHECK(copy.opt_enum<WarpSurface>("warp_surface_reference") == WarpSurface::BiquGlacier);
+    CHECK(bed_temperatures(copy, btPEI, true).values == std::vector<int>{40, 85, 110, 0});
+    CHECK(bed_temperatures(copy, btPEI, false).values == std::vector<int>{35, 80, 105, 0});
+    config.set_deserialize_strict("printer_model", "MK4S");
+    CHECK_FALSE(resolve_bed_surface(config));
+    config.set_deserialize_strict("printer_model", "MK4");
+    config.set_deserialize_strict("hot_plate_temp", "15,75,105,0");
+    CHECK_FALSE(resolve_bed_surface(config));
+    CHECK(config.opt_int("hot_plate_temp_initial_layer", 0) == 60);
+    CHECK(bed_surface_snapshot(config) == sheet.serialize());
+    CHECK_FALSE(BedSurface::parse("{broken"));
+}
+
+TEST_CASE("Stabilizing fins are opt in and retain object overrides", "[Config][SupportFin]")
+{
+    const auto config = Slic3r::DynamicPrintConfig::full_print_config();
+    CHECK_FALSE(config.opt_bool("support_stabilizing_fins"));
+    const auto *type = Slic3r::print_config_def.get("support_type");
+    REQUIRE(type != nullptr);
+    CHECK(type->has_enum_value("fin(auto)"));
+    CHECK(type->mode == Slic3r::comSimple);
+    CHECK(Slic3r::support_style_matches_type(Slic3r::stFinAuto, Slic3r::smsDefault));
+    CHECK_FALSE(Slic3r::support_style_matches_type(Slic3r::stFinAuto, Slic3r::smsGrid));
+    CHECK_FALSE(Slic3r::support_style_matches_type(Slic3r::stFinAuto, Slic3r::smsTreeSlim));
+    CHECK(config.opt_int("support_fin_filament") == -1);
+    for (const char *key : {"support_stabilizing_fins", "support_fin_filament", "support_fin_thickness", "support_fin_length",
+                           "support_fin_base_width", "support_fin_bridge_height", "support_fin_bridge_gap", "support_fin_bridge_length",
+                           "support_fin_spacing", "support_fin_gap", "support_fin_tab_width",
+                           "support_fin_tab_height", "support_fin_tab_spacing"}) {
+        CAPTURE(key);
+        REQUIRE(config.has(key));
         CHECK(Slic3r::PrintObjectConfig().has(key));
         const auto &keys = Slic3r::Preset::print_options();
         CHECK(std::find(keys.begin(), keys.end(), key) != keys.end());
@@ -179,17 +256,23 @@ TEST_CASE("Unqualified nonplanar modes are not offered by settings selectors", "
     CHECK(wall->enum_keys_map->count("interlocking_walls") == 1);
 }
 
-TEST_CASE("Curved angle selector offers automatic and editable manual limits", "[Config][Nonplanar][Regression]")
+TEST_CASE("Curved angle input preserves automatic and manual limits in one setting", "[Config][Nonplanar][Regression]")
 {
     const auto *angle = print_config_def.get("nonplanar_max_angle");
     REQUIRE(angle);
-    CHECK(angle->gui_type == ConfigOptionDef::GUIType::f_enum_open);
-    CHECK(angle->enum_values == std::vector<std::string>{"0", "5", "10", "15", "20", "25", "30"});
-    CHECK(angle->enum_labels.size() == angle->enum_values.size());
+    CHECK(angle->gui_type == ConfigOptionDef::GUIType::f_auto);
+    CHECK(angle->enum_values.empty());
+    CHECK(angle->enum_labels.empty());
     DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
     CHECK_THAT(config.opt_float("nonplanar_max_angle"), Catch::Matchers::WithinAbs(0., EPSILON));
     config.set_deserialize_strict("nonplanar_max_angle", "12.5");
     CHECK_THAT(config.opt_float("nonplanar_max_angle"), Catch::Matchers::WithinAbs(12.5, EPSILON));
+    PrintRegionConfig region;
+    region.apply(config, true);
+    CHECK_THAT(region.nonplanar_max_angle.value, Catch::Matchers::WithinAbs(12.5, EPSILON));
+    config.set_deserialize_strict("nonplanar_max_angle", "0");
+    region.apply(config, true);
+    CHECK_THAT(region.nonplanar_max_angle.value, Catch::Matchers::WithinAbs(0., EPSILON));
 }
 
 TEST_CASE("Per-print filament roles preserve profile intent and project slots",
@@ -218,7 +301,11 @@ TEST_CASE("Per-print filament roles preserve profile intent and project slots",
     project.set_key_value("project_filament_bindings", new ConfigOptionInts{3, 0, 2, 1, 99, -2, 0, 3});
     capture_project_filament_roles(project);
     resolve_project_filament_bindings(project, 2);
-    const std::vector<int> expected{3, 2, 2, 1, 2, 2, 2, 3};
+    // A project saved with eight bindings has no fin slot. Its existing
+    // assignments stay in place and the whole fin uses the primary filament.
+    const std::vector<int> expected{3, 2, 2, 1, 2, 2, 2, 3, 2};
+    REQUIRE(roles.size() == expected.size());
+    REQUIRE(roles.back() == "support_fin_filament");
     for (size_t i = 0; i < roles.size(); ++i)
         CHECK(project.opt_int(roles[i]) == expected[i]);
     DynamicPrintConfig restored;
@@ -229,11 +316,14 @@ TEST_CASE("Per-print filament roles preserve profile intent and project slots",
     restore_project_filament_roles(restored);
     for (const std::string &key : roles)
         CHECK(restored.opt_int(key) == -1);
+    restored.option<ConfigOptionInts>("project_filament_bindings")->values.push_back(1);
     // A new profile with explicit choices must not inherit stale role metadata.
     restored.set_key_value(roles.front(), new ConfigOptionInt(1));
     capture_project_filament_roles(restored);
     resolve_project_filament_bindings(restored, 2);
     CHECK(restored.opt_int(roles.front()) == 1);
+    CHECK(restored.opt_int("support_fin_filament") == 1);
+    CHECK(restored.opt_int("support_interface_filament") == 2);
     // Removing a slot falls back to automatic, not a dangling extruder index.
     restored.set_deserialize_strict("filament_colour", "#ffffff");
     resolve_project_filament_bindings(restored, 2);
@@ -447,6 +537,8 @@ TEST_CASE("New strength and overhang options preserve existing print defaults", 
                Catch::Matchers::WithinAbs(0., EPSILON));
     CHECK(config.opt_enum<LocalizedShrinkageStrategy>("localized_shrinkage_strategy") ==
           LocalizedShrinkageStrategy::Custom);
+    CHECK(config.opt_bool("strength_solid_direction"));
+    CHECK(config.opt_bool("strength_solid_zones"));
     CHECK_THAT(config.opt_float("localized_shrinkage_infill_wall_gap"),
                Catch::Matchers::WithinAbs(0., EPSILON));
     CHECK_THAT(config.opt_float("localized_shrinkage_section_width"),
@@ -541,6 +633,7 @@ TEST_CASE("New strength and overhang options preserve existing print defaults", 
                             "support_ironing_nonplanar_max_angle",
                             "support_ironing_nonplanar_resolution",
                             "localized_shrinkage_strategy",
+                            "strength_solid_direction", "strength_solid_zones",
                             "localized_shrinkage_infill_wall_gap",
                             "localized_shrinkage_section_width",
                             "localized_shrinkage_section_spacing",
@@ -1490,6 +1583,7 @@ TEST_CASE("nonplanar and perimeter layering settings survive process preset JSON
         "nonplanar_infill_resolution", "support_ironing_nonplanar",
         "support_ironing_nonplanar_max_angle",
         "support_ironing_nonplanar_resolution", "localized_shrinkage_strategy",
+        "strength_solid_direction", "strength_solid_zones",
         "localized_shrinkage_infill_wall_gap",
         "localized_shrinkage_section_width",
         "localized_shrinkage_section_spacing",
@@ -1523,6 +1617,8 @@ TEST_CASE("nonplanar and perimeter layering settings survive process preset JSON
     config.set_key_value("nonplanar_infill_amplitude", new ConfigOptionFloat(0.07));
     config.set_key_value("nonplanar_infill_wavelength", new ConfigOptionFloat(5.));
     config.set_key_value("nonplanar_infill_resolution", new ConfigOptionFloat(0.75));
+    config.set_deserialize_strict({{"localized_shrinkage_strategy", "strength_preserving"},
+                                    {"strength_solid_direction", false}, {"strength_solid_zones", false}});
     config.save_to_json(tmp.string(), "nonplanar_process", "User", "1.0.0.0");
 
     nlohmann::json json;
@@ -1539,6 +1635,10 @@ TEST_CASE("nonplanar and perimeter layering settings survive process preset JSON
     std::string reason;
     REQUIRE(reloaded.load_from_json(tmp.string(), substitutions, true, key_values, reason) == 0);
     CHECK(reason.empty());
+    CHECK(reloaded.opt_enum<LocalizedShrinkageStrategy>("localized_shrinkage_strategy") ==
+          LocalizedShrinkageStrategy::StrengthPreserving);
+    CHECK_FALSE(reloaded.opt_bool("strength_solid_direction"));
+    CHECK_FALSE(reloaded.opt_bool("strength_solid_zones"));
     CHECK(reloaded.opt_enum<PerimeterLayeringMode>("perimeter_layering") ==
           PerimeterLayeringMode::Brick);
     CHECK(reloaded.opt_enum<TopSurfaceZMode>("top_surface_z_mode") ==
@@ -1558,7 +1658,7 @@ TEST_CASE("nonplanar clearance settings survive printer preset JSON", "[Config][
 {
     ScopedTemporaryFile tmp(".json");
     const std::vector<std::string> keys = {
-        "nonplanar_toolhead_clearance_angle", "sequential_print_gantry_geometry",
+        "nonplanar_toolhead_clearance_angle", "nonplanar_service_z_drop", "sequential_print_gantry_geometry",
         "sequential_print_gantry_model"
     };
     for (const std::string &key : keys)
@@ -1571,6 +1671,8 @@ TEST_CASE("nonplanar clearance settings survive printer preset JSON", "[Config][
     DynamicPrintConfig config = std::move(*config_ptr);
     config.set_key_value("nonplanar_toolhead_clearance_angle",
                          new ConfigOptionFloat(42.));
+    CHECK(config.opt_float("nonplanar_service_z_drop") == -1.);
+    config.set_key_value("nonplanar_service_z_drop", new ConfigOptionFloat(2.75));
     config.save_to_json(tmp.string(), "nonplanar_printer", "User", "1.0.0.0");
 
     nlohmann::json json;
@@ -1591,6 +1693,7 @@ TEST_CASE("nonplanar clearance settings survive printer preset JSON", "[Config][
     CHECK(reason.empty());
     CHECK_THAT(reloaded.opt_float("nonplanar_toolhead_clearance_angle"),
                Catch::Matchers::WithinAbs(42., EPSILON));
+    CHECK(reloaded.opt_float("nonplanar_service_z_drop") == 2.75);
 }
 
 TEST_CASE("load_from_json hands a preset's include list to the caller instead of the config", "[Config]") {

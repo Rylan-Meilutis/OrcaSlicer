@@ -412,6 +412,34 @@ TEST_CASE("Reloaded moves name their lines in G-code a script rewrote in place",
     CHECK(difference.first == exported_moves.end());
 }
 
+TEST_CASE("Reloading heater and fan edits updates thermal inputs even when motion is unchanged", "[GCodeProcessor][ThermalCurl]")
+{
+    Print print;
+    Model model;
+    Test::init_print({ Test::cube(10) }, print, model);
+    GCodeProcessorResult result;
+    std::string edited = Test::gcode(print, &result);
+    const size_t count = result.moves.size();
+    REQUIRE(count > 2);
+    const auto line = result.moves[count / 2].gcode_id;
+    REQUIRE(line > 1);
+    REQUIRE(line <= result.lines_ends.size());
+    edited.insert(result.lines_ends[line - 2], "M140 S77\nM141 S47\nM106 P6 S128\n");
+    ScopedTemporaryFile temp(".gcode");
+    save_string_file(temp.path(), edited);
+    result.filename = temp.string();
+    print.reload_gcode_moves(&result);
+
+    REQUIRE(result.moves.size() == count);
+    const auto &move = result.moves[count / 2];
+    CHECK(move.gcode_id == line + 3);
+    const auto *targets = result.temperature_targets_at(move.gcode_id);
+    REQUIRE(targets);
+    CHECK(targets->bed == 77.f);
+    CHECK(targets->chamber == 47.f);
+    CHECK(targets->fan_p6 == 128.f / 255.f);
+}
+
 TEST_CASE("Rewritten G-code that cannot be re-read keeps the moves and hides the G-code window", "[GCodeProcessor]")
 {
     Print print;

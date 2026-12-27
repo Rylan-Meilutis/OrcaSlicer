@@ -72,8 +72,11 @@ public:
         SlicingGcodeOverlap,
         SlicingExclusionVolumeToolpath,
         SlicingPreciseSeamWarning,
-        SlicingNonplanarFallback
+        SlicingNonplanarFallback,
+        SlicingNonplanarPartial
     };
+
+    static bool is_nonplanar_notice(int id) { return id == SlicingNonplanarFallback || id == SlicingNonplanarPartial; }
 
     typedef size_t TimeStamp;
 

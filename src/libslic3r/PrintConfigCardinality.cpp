@@ -73,6 +73,15 @@ static const std::set<std::string> custom_keys = {
     "wiping_volumes_extruders",
 
     // Compatibility and preset / profile bookkeeping.
+    // Host mappings are keyed records. Project bindings are indexed by
+    // semantic role, not by the number of loaded spools or extruders.
+    "octoprint_material_profile_mappings",
+    "octoprint_spool_profile_mappings",
+    "project_filament_bindings",
+    "project_filament_roles",
+    // Derived for the current plate only. Never duplicate a measured bond
+    // into a new filament slot by extending a previously resolved vector.
+    "plate_surface_work",
     "compatible_prints",
     "compatible_printers",
     "compatible_machine_expression_group",

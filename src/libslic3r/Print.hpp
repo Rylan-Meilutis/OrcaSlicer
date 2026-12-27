@@ -42,6 +42,7 @@
 #include <cstddef>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <atomic>
 #include <memory>
@@ -66,6 +67,7 @@ class Layer;
 class ModelObject;
 class Print;
 class PrintObject;
+struct LayerGenerationProgress;
 class SupportLayer;
 // BBS
 class TreeSupportData;
@@ -450,6 +452,7 @@ public:
     unsigned int                 belt_brim_filament() const;
     // Explicit 1-based object/project brim material, or zero for automatic selection.
     unsigned int                 selected_brim_filament() const;
+    int                          selected_fin_filament() const;
     const std::vector<ExtrusionEntityCollection>& belt_brim_by_layer()       const { return m_belt_brim_by_layer; }
     const std::vector<BeltBrimBand>&              belt_brim_prologue()       const { return m_belt_brim_prologue; }
     void                         clear_belt_brim();
@@ -520,12 +523,13 @@ public:
     std::vector<std::reference_wrapper<const PrintRegion>> all_regions() const;
     const PrintObjectRegions*   shared_regions() const throw() { return m_shared_regions; }
 
-    static bool                 has_support(const PrintObjectConfig &config)          { return config.enable_support || config.enforce_support_layers > 0; }
+    static bool                 has_support(const PrintObjectConfig &config)          { return config.support_type.value != stFinAuto && (config.enable_support || config.enforce_support_layers > 0); }
+    static bool                 has_auto_fins(const PrintObjectConfig &config)        { return config.support_type.value == stFinAuto ? config.enable_support.value : config.support_stabilizing_fins.value; }
     static bool                 has_raft(const PrintObjectConfig &config)             { return config.raft_layers > 0; }
-    static bool                 has_support_material(const PrintObjectConfig &config) { return has_support(config) || has_raft(config); }
+    static bool                 has_support_material(const PrintObjectConfig &config) { return has_support(config) || has_raft(config) || has_auto_fins(config); }
     bool                        has_support()           const { return has_support(m_config); }
     bool                        has_raft()              const { return has_raft(m_config); }
-    bool                        has_support_material()  const { return has_support_material(m_config); }
+    bool                        has_support_material()  const;
     // Checks if the model object is painted using the multi-material painting gizmo.
     bool                        is_mm_painted()         const { return this->model_object()->is_mm_painted(); }
     // Checks if the model object is painted using the fuzzy skin painting gizmo.
@@ -593,12 +597,12 @@ public:
     static PrintObjectConfig object_config_from_model_object(const PrintObjectConfig &default_object_config, const ModelObject &object, size_t num_extruders, std::vector<int>& variant_index);
 
 private:
-    void make_perimeters();
-    void prepare_infill();
-    void infill();
+    void make_perimeters(LayerGenerationProgress *progress = nullptr);
+    void prepare_infill(LayerGenerationProgress *progress = nullptr);
+    void infill(LayerGenerationProgress *progress = nullptr);
     void ironing();
     bool need_z_contouring() const;
-    void contour_z();
+    void contour_z(size_t prior_layers = 0, size_t total_layers = 0);
     // with_belt_brim = false leaves the belt brim to generate_belt_brim(), for a
     // caller that runs the support step of several objects in parallel.
     void generate_support_material(bool with_belt_brim = true);
@@ -1235,6 +1239,7 @@ public:
     // it on wipe_tower_certain_before_slicing() would keep precise Z there, but a plate whose support
     // does need the tower would then be refused after slicing.
     bool                        precise_z_height_overridden() const { return m_precise_z_height_overridden; }
+    double                      nonplanar_support_tool_floor() const { return m_nonplanar_support_tool_floor.load(std::memory_order_relaxed); }
     const WipeTowerData&        wipe_tower_data(size_t filaments_cnt = 0) const;
     const ToolOrdering& 		tool_ordering() const { return m_tool_ordering; }
 
@@ -1668,6 +1673,7 @@ private:
     PrintStatistics                         m_print_statistics;
     bool                                    m_support_used {false};
     bool                                    m_precise_z_height_overridden {false};
+    std::atomic<double>                     m_nonplanar_support_tool_floor {0.};
     StatisticsByExtruderCount               m_statistics_by_extruder_count;
 
     std::vector<unsigned int> m_slice_used_filaments;

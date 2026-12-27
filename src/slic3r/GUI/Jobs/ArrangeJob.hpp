@@ -12,16 +12,26 @@
 #include "libslic3r/Arrange.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/IMEXArrange.hpp"
+#include "libslic3r/PrintConfig.hpp"
 
 namespace Slic3r {
 
 class ModelInstance;
 class ModelObject;
+class Model;
 
 namespace GUI {
 
 class Plater;
 class PartPlate;
+class PartPlateList;
+
+enum class ArrangeScope { AllPlates, CurrentPlate, FillBed };
+
+// Snapshot applicable plate overrides, including for flat neighbours.
+// Fill Bed also needs the roof flag to run its own spacing pass.
+bool resolve_curved_arrange_config(DynamicPrintConfig &config, const Model &model, PartPlateList &plates,
+                                   ArrangeScope scope, const arrangement::ArrangeParams &params);
 
 void set_arrange_polygon_bed_exclusion_extruders(arrangement::ArrangePolygon &polygon,
                                                   const ModelObject &object,
@@ -77,8 +87,6 @@ class ArrangeJob : public Job
     void prepare_wipe_tower();
     void prepare_belt_regions(int num_plates);
     void prepare_imex_zones();
-
-    ArrangePolygon prepare_arrange_polygon(void *instance, const PartPlate *mapping_plate = nullptr);
 
 protected:
 

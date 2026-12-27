@@ -565,6 +565,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/PhysicalPrinterDialog.hpp
     GUI/Plater.cpp
     GUI/Plater.hpp
+    GUI/BedSurfaceDialog.cpp
+    GUI/BedSurfaceDialog.hpp
     GUI/PlateSettingsDialog.cpp
     GUI/PlateSettingsDialog.hpp
     GUI/PrebuildQueue.hpp
@@ -1045,6 +1047,7 @@ endif ()
 
 if (APPLE)
     list(APPEND SLIC3R_GUI_SOURCES
+            GUI/BackgroundSlicingProcessMac.mm
             GUI/MacUpdater.mm
             GUI/MacUpdater.hpp
             Utils/RetinaHelperImpl.mm

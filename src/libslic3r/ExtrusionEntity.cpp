@@ -779,6 +779,9 @@ std::string ExtrusionEntity::role_to_string(ExtrusionRole role)
         case erSmoothOuterWall              : return L("Smooth outer wall");
         case erNonplanarInterlockingWall    : return L("Interlocking inner wall");
         case erShrinkageCompensation        : return L("Shrinkage compensation");
+        case erLSeam                        : return L("L-seam");
+        case erScarfSeam                    : return L("Scarf seam");
+        case erZContouredTop                : return L("Z-contoured top surface");
         case erGapFill                      : return L("Gap infill");
         case erSkirt                        : return L("Skirt");
         case erBrim                         : return L("Brim");
@@ -833,6 +836,12 @@ ExtrusionRole ExtrusionEntity::string_to_role(const std::string_view role)
         return erNonplanarInterlockingWall;
     else if (role == L("Shrinkage compensation"))
         return erShrinkageCompensation;
+    else if (role == L("L-seam"))
+        return erLSeam;
+    else if (role == L("Scarf seam"))
+        return erScarfSeam;
+    else if (role == L("Z-contoured top surface"))
+        return erZContouredTop;
     else if (role == L("Gap infill"))
         return erGapFill;
     else if (role == ("Skirt"))

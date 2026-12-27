@@ -41,4 +41,13 @@ std::optional<NonplanarBandSchedule> schedule_nonplanar_course_bands(
     const SequentialGantryGeometry &gantry, double z_quantum, size_t max_fragments,
     const std::function<void()> &throw_if_canceled = {});
 
+// Split a single finishing course at the midpoints and boundaries of
+// uniform native layers. Subdivide the individual segments to meter the
+// change of gap over a flat foundation. No bearing, placement or clearance
+// is inferred here: the caller must check all three for the new hosts.
+std::optional<NonplanarBandSchedule> split_nonplanar_foundation_bands(
+    const std::vector<const ExtrusionPath *> &paths, double owner_z,
+    const SequentialGantryGeometry &gantry, double layer_height, size_t max_fragments,
+    const std::function<void()> &throw_if_canceled = {});
+
 } // namespace Slic3r

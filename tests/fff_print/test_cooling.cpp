@@ -15,6 +15,7 @@
 #include "libslic3r/GCodeReader.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include "libslic3r/PrintConfig.hpp"
@@ -26,6 +27,7 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/libslic3r.h"
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -228,6 +230,448 @@ TEST_CASE("Tool boundaries restore incoming cooling after selecting the tool", "
     }
     if (continuing_feature && !first_layer)
         CHECK(output.find("M106 S204", tpu) < output.find("G1 X1"));
+}
+
+namespace {
+FullPrintConfig warp_fan_profile()
+{
+    FullPrintConfig config;
+    config.apply(multifilament_config(1, {
+        {"filament_type", "ASA"}, {"warp_long_layer_fan_limit", "20%"},
+        {"fan_min_speed", "40"}, {"fan_max_speed", "80"}, {"reduce_fan_stop_start_freq", "1"},
+        {"fan_speedup_time", "0"}, {"fan_kickstart", "0"},
+        {"fan_cooling_layer_time", "16"}, {"slow_down_layer_time", "4"}, {"slow_down_for_layer_cooling", "0"},
+        {"auxiliary_fan", "1"}, {"additional_cooling_fan_speed", "60"}, {"part_cooling_fan_min_pwm", "0"},
+        {"close_fan_the_first_x_layers", "0"}, {"initial_layer_fan_speed", "-1"}, {"full_fan_speed_layer", "0"},
+        {"gcode_flavor", "marlin2"}}), true);
+    return config;
+}
+
+// Part/aux duty at each extrusion; -1 means Orca never addressed that fan.
+using FanTargets = std::vector<std::array<int, 2>>;
+FanTargets fan_targets(const PrintConfig &config, std::string input, size_t layer = 3, bool logical_tools = false)
+{
+    GCode generator;
+    generator.apply_print_config(config);
+    std::vector<unsigned> tools;
+    for (unsigned i = 0; i < config.filament_type.values.size(); ++i) tools.push_back(i);
+    generator.writer().set_extruders(tools);
+    CoolingBuffer cooling(generator, logical_tools);
+    // A layer with no extrusion-speed marker is deliberately untimed.
+    const auto output = cooling.process_layer("G1 F60 ;_EXTRUDE_SET_SPEED\n" + input + ";_EXTRUDE_END\n", layer, true);
+    CHECK(output.find("_FAN_") == std::string::npos);
+    FanTargets targets;
+    int part = -1, aux = -1;
+    GCodeReader reader;
+    reader.parse_buffer(output, [&](GCodeReader &, const GCodeReader::GCodeLine &line) {
+        if (line.cmd_is("M106")) {
+            float port = 0.f, pwm = 0.f;
+            REQUIRE(line.has_value('S', pwm));
+            if (line.has_value('P', port)) REQUIRE(int(port) == 2);
+            (port > 0 ? aux : part) = int(std::round(pwm * 100. / 255.));
+        } else if (line.cmd_is("G1") && line.has(E))
+            targets.push_back({part, aux});
+    });
+    return targets;
+}
+} // namespace
+
+TEST_CASE("Warp cooling blends by layer duration without starting an idle fan", "[Cooling][WarpFan]")
+{
+    auto config = warp_fan_profile();
+    config.fan_min_speed.values = {0.};
+    // At 1 mm/s: below 4 s, just below the 10 s midpoint to allow for
+    // acceleration before integer fan-speed truncation, and beyond 16 s.
+    CHECK(fan_targets(config, "G1 X2 E1\n") == FanTargets{{80, 60}});
+    CHECK(fan_targets(config, "G1 X9.95 E1\n") == FanTargets{{30, 40}});
+    CHECK(fan_targets(config, "G1 X20 E1\n") == FanTargets{{0, 20}});
+    config.auxiliary_fan.value = false;
+    CHECK(fan_targets(config, "G1 X20 E1\n") == FanTargets{{0, -1}});
+}
+
+TEST_CASE("Warp cooling follows the active material and its layer times", "[Cooling][WarpFan][Toolchange]")
+{
+    auto config = warp_fan_profile();
+    config.filament_type.values = {"ABS", "TPU", "ASA"};
+    config.slow_down_layer_time.values = {4., 4., 30.};
+    config.fan_cooling_layer_time.values = {16., 16., 40.};
+    const std::string input = "G1 X17 E1\n;_EXTRUDE_END\nT1\nG1 X18 E2\nT2\nG1 X19 E3\nT0\nG1 X20 E4\n";
+    CHECK(fan_targets(config, input) == FanTargets{{20, 20}, {40, 60}, {80, 60}, {20, 20}});
+    config.warp_long_layer_fan_limit.value = 100.;
+    CHECK(fan_targets(config, input) == FanTargets{{40, 60}, {40, 60}, {80, 60}, {40, 60}});
+}
+
+TEST_CASE("Warp cooling respects initial layers and the printer's nonzero PWM floor", "[Cooling][WarpFan]")
+{
+    auto config = warp_fan_profile();
+    const std::string input = "G1 X20 E1\n";
+    config.initial_layer_fan_speed.values = {70};
+    CHECK(fan_targets(config, input, 0) == FanTargets{{70, 60}});
+    config.close_fan_the_first_x_layers.values = {2};
+    CHECK(fan_targets(config, input, 1) == FanTargets{{0, 0}});
+    config.part_cooling_fan_min_pwm.value = 30;
+    CHECK(fan_targets(config, input) == FanTargets{{30, 20}});
+    config.warp_long_layer_fan_limit.value = 0.;
+    CHECK(fan_targets(config, input) == FanTargets{{0, 0}});
+}
+
+TEST_CASE("Warp cooling restores full feature requests and returns to the limited fan", "[Cooling][WarpFan]")
+{
+    auto config = warp_fan_profile();
+    config.enable_overhang_bridge_fan.values = {true};
+    config.overhang_fan_speed.values = {80};
+    config.internal_bridge_fan_speed.values = {85};
+    config.support_material_interface_fan_speed.values = {90};
+    config.ironing_fan_speed.values = {65};
+    config.arc_overhang_enabled.value = true;
+    config.arc_overhang_cooling.values = {95.};
+    const std::string input = "G1 X20 E1\n;_OVERHANG_FAN_START\nG1 X21 E2\n;_OVERHANG_FAN_END\n"
+        ";_INTERNAL_BRIDGE_FAN_START\nG1 X22 E3\n;_INTERNAL_BRIDGE_FAN_END\n"
+        ";_SUPP_INTERFACE_FAN_START\nG1 X23 E4\n;_SUPP_INTERFACE_FAN_END\n"
+        ";_IRONING_FAN_START\nG1 X24 E5\n;_IRONING_FAN_END\n"
+        ";_ARC_OVERHANG_FAN_START\nM106 S0\n;_FORCE_RESUME_FAN_SPEED\nG1 X25 E6\n;_ARC_OVERHANG_FAN_END\nG1 X26 E7\n";
+    CHECK(fan_targets(config, input) == FanTargets{{20, 20}, {80, 60}, {85, 60}, {90, 60}, {65, 60}, {95, 60}, {20, 20}});
+    // Overhang cooling below the original 40% base inherits that base.
+    config.overhang_fan_speed.values = {30};
+    CHECK(fan_targets(config, "G1 X20 E1\n;_OVERHANG_FAN_START\nG1 X21 E2\n;_OVERHANG_FAN_END\nG1 X22 E3\n") ==
+          FanTargets{{20, 20}, {40, 60}, {20, 20}});
+}
+
+TEST_CASE("Storage box cooling changes only structural paths near an opted-in floor", "[Cooling][WarpFan][HullLine]")
+{
+    constexpr int floor_layer = 15, top_layers = 4;
+    constexpr double height = 0.2, floor_z = floor_layer * height;
+    TriangleMesh box = make_cube(24., 24., floor_z);
+    for (double offset : {0., 22.}) {
+        TriangleMesh wall = make_cube(2., 24., 2.);
+        wall.translate(offset, 0., floor_z);
+        box.merge(wall);
+        wall = make_cube(20., 2., 2.);
+        wall.translate(2., offset, floor_z);
+        box.merge(wall);
+    }
+    enum class Mode { Enabled, CoolingOff, OtherStrategy };
+    const auto mode = GENERATE(Mode::Enabled, Mode::CoolingOff, Mode::OtherStrategy);
+    auto config = multifilament_config(1, {
+        {"localized_shrinkage_strategy", mode == Mode::OtherStrategy ? "disabled" : "strength_preserving"},
+        {"strength_deck_cooling", mode != Mode::CoolingOff}, {"strength_deck_density", false}, {"strength_wall_timing", false},
+        {"strength_bridge_span", 0.}, {"hull_line_extra_perimeters", 0}, {"wall_loops", 2}, {"wall_generator", "classic"},
+        {"layer_height", height}, {"initial_layer_print_height", height}, {"top_shell_layers", top_layers},
+        {"top_shell_thickness", 0.}, {"bottom_shell_layers", 2}, {"bottom_shell_thickness", 0.},
+        {"outer_wall_speed", 20.}, {"inner_wall_speed", 20.}, {"sparse_infill_density", "100%"},
+        {"filament_type", "ASA"}, {"warp_long_layer_fan_limit", "100%"}, {"reduce_fan_stop_start_freq", true},
+        {"fan_min_speed", "20"}, {"fan_max_speed", "25"}, {"fan_cooling_layer_time", "2"}, {"slow_down_layer_time", "1"},
+        {"close_fan_the_first_x_layers", "0"}, {"initial_layer_fan_speed", "-1"}, {"full_fan_speed_layer", "0"},
+        {"enable_overhang_bridge_fan", "0"}, {"fan_speedup_time", "3"}, {"fan_kickstart", "0"},
+        {"part_cooling_fan_min_pwm", "0"}, {"auxiliary_fan", false}, {"gcode_flavor", "marlin2"}});
+    Print print;
+    Model model;
+    init_print({box}, print, model, config);
+    GCodeProcessorResult result;
+    const auto output = gcode(print, &result);
+    CHECK(output.find(";_DECK_WALL_FAN") == std::string::npos);
+    CHECK(output.find(FanMover::deck_restore_marker) == std::string::npos);
+    std::set<int> limited_walls, limited_solid;
+    bool ordinary_top = false;
+    for (const auto &move : result.moves) {
+        if (move.type != EMoveType::Extrude) continue;
+        const int layer = int(std::lround(move.position.z() / height));
+        const bool wall = move.extrusion_role == erPerimeter || move.extrusion_role == erExternalPerimeter;
+        if (move.fan_speed < 1.f) {
+            if (wall)
+                limited_walls.insert(layer);
+            else {
+                REQUIRE(move.extrusion_role == erSolidInfill);
+                limited_solid.insert(layer);
+            }
+        } else if (layer == floor_layer && move.extrusion_role == erTopSolidInfill)
+            ordinary_top = true;
+    }
+    REQUIRE(ordinary_top);
+    std::set<int> expected_walls;
+    if (mode == Mode::Enabled) {
+        for (int layer = floor_layer - top_layers; layer <= floor_layer + 1; ++layer)
+            expected_walls.insert(layer);
+        REQUIRE_FALSE(limited_solid.empty());
+    }
+    CHECK(limited_walls == expected_walls);
+    CHECK(std::includes(expected_walls.begin(), expected_walls.end(), limited_solid.begin(), limited_solid.end()));
+}
+
+TEST_CASE("Deck cooling suppresses only the long-layer part fan baseline inside the marked path", "[Cooling][WarpFan]")
+{
+    auto config = warp_fan_profile();
+    config.warp_long_layer_fan_limit.value = 100.;
+    const std::string path = "G1 X1 E1\n;_DECK_WALL_FAN_START\nG1 X2 E2\n"
+                             ";_EXTRUDE_END\nG1 F60 ;_EXTRUDE_SET_SPEED\nG1 X19 E3\n"
+                             ";_DECK_WALL_FAN_END\nG1 X20 E4\n";
+    // Pressure equalization can introduce an extra speed block within one path.
+    CHECK(fan_targets(config, path) == FanTargets{{40, 60}, {0, 60}, {0, 60}, {40, 60}});
+    config.filament_type.values = {"ABS"};
+    config.part_cooling_fan_min_pwm.value = 50;
+    CHECK(fan_targets(config, path) == FanTargets{{50, 60}, {0, 60}, {0, 60}, {50, 60}});
+    config.filament_type.values = {"PLA"};
+    CHECK(fan_targets(config, path) == FanTargets{{50, 60}, {50, 60}, {50, 60}, {50, 60}});
+}
+
+TEST_CASE("Deck cooling adapts to the active profile without a material allowlist", "[Cooling][WarpFan][HullLine]")
+{
+    auto config = warp_fan_profile();
+    config.filament_type.values = {GENERATE("PLA", "PETG", "TPU", "PC", "PA-CF", "Other")};
+    config.fan_min_speed.values = {70};
+    config.fan_max_speed.values = {100};
+    config.enable_overhang_bridge_fan.values = {true};
+    config.overhang_fan_speed.values = {100};
+    config.internal_bridge_fan_speed.values = {-1};
+    const std::string path = "G1 X1 E1\n;_DECK_WALL_FAN_START\nG1 X2 E2\n;_DECK_WALL_FAN_END\n"
+        ";_INTERNAL_BRIDGE_FAN_START_SUPPORTED\nG1 X18 E3\n;_INTERNAL_BRIDGE_FAN_START\nG1 X20 E4\n"
+        ";_INTERNAL_BRIDGE_FAN_END\nG1 X21 E5\n";
+    CHECK(fan_targets(config, path) == FanTargets{{70, 60}, {56, 60}, {85, 60}, {100, 60}, {70, 60}});
+    config.internal_bridge_fan_speed.values = {90};
+    CHECK(fan_targets(config, path) == FanTargets{{70, 60}, {56, 60}, {90, 60}, {90, 60}, {70, 60}});
+    config.fan_max_speed.values = {70};
+    CHECK(fan_targets(config, path) == FanTargets{{70, 60}, {70, 60}, {90, 60}, {90, 60}, {70, 60}});
+}
+
+TEST_CASE("A tool change requires fresh bearing evidence for inherited bridge cooling", "[Cooling][WarpFan][Toolchange]")
+{
+    auto config = warp_fan_profile();
+    config.filament_type.values = {"ASA", "PETG"};
+    config.fan_min_speed.values = {0, 40};
+    config.fan_max_speed.values = {25, 80};
+    config.enable_overhang_bridge_fan.values = {true, true};
+    config.overhang_fan_speed.values = {25, 80};
+    config.internal_bridge_fan_speed.values = {-1, -1};
+    const std::string tool = GENERATE("T1", ";VT1 H0", "M1020 S1 H-1 ; change extruder");
+    const std::string path = ";_INTERNAL_BRIDGE_FAN_START_SUPPORTED\nG1 X20 E1\n;_EXTRUDE_END\n" + tool + "\nG1 X21 E2\n"
+        ";_INTERNAL_BRIDGE_FAN_START_SUPPORTED\nG1 X41 E3\n;_INTERNAL_BRIDGE_FAN_END\nG1 X42 E4\n";
+    CHECK(fan_targets(config, path, 3, true) == FanTargets{{13, 60}, {80, 60}, {60, 60}, {40, 60}});
+    if (tool != "T1") {
+        // Without logical tracking the original ASA profile stays active,
+        // including its 20% long-layer auxiliary fan limit after the bridge.
+        CHECK(fan_targets(config, path) == FanTargets{{13, 60}, {13, 60}, {13, 60}, {0, 20}});
+    }
+}
+
+TEST_CASE("Logical fan boundaries require an Orca tool and nozzle pair", "[Cooling][FanMover][Toolchange]")
+{
+    CHECK(FanMover::logical_tool_id(";VT5 H-1") == "5");
+    CHECK(FanMover::logical_tool_id("M1020 S10 H0 ; change extruder") == "10");
+    for (const char *line : {";VT1", ";VT3 H", ";VT3 H0text", ";VT256 H0", ";VT-1 H0", "M1020 S2", "M1020 S1 H-"})
+        CHECK(FanMover::logical_tool_id(line).empty());
+}
+
+TEST_CASE("Deck cooling leaves startup and time-based cooling requests unchanged", "[Cooling][WarpFan]")
+{
+    auto config = warp_fan_profile();
+    config.warp_long_layer_fan_limit.value = 100.;
+    const auto marked = [](const std::string &move) { return ";_DECK_WALL_FAN_START\n" + move + ";_DECK_WALL_FAN_END\n"; };
+    CHECK(fan_targets(config, marked("G1 X2 E1\n")) == FanTargets{{80, 60}});
+    CHECK(fan_targets(config, marked("G1 X10 E1\n")) == fan_targets(config, "G1 X10 E1\n"));
+    config.full_fan_speed_layer.values = {6};
+    CHECK(fan_targets(config, marked("G1 X20 E1\n"), 2) == FanTargets{{20, 60}});
+    config.initial_layer_fan_speed.values = {70};
+    CHECK(fan_targets(config, marked("G1 X20 E1\n"), 0) == FanTargets{{70, 60}});
+    config.close_fan_the_first_x_layers.values = {2};
+    CHECK(fan_targets(config, marked("G1 X20 E1\n"), 1) == FanTargets{{0, 0}});
+}
+
+TEST_CASE("Adjacent deck paths do not restart the fan across plain travel", "[Cooling][WarpFan]")
+{
+    auto config = warp_fan_profile();
+    config.auxiliary_fan.value = false;
+    GCode generator;
+    generator.apply_print_config(config);
+    generator.writer().set_extruders({0});
+    CoolingBuffer cooling(generator);
+    const bool custom = GENERATE(false, true);
+    std::string path = ";_DECK_WALL_FAN_START\nG1 F60 ;_EXTRUDE_SET_SPEED\nG1 X20 E1\n"
+                       ";_EXTRUDE_END\n;_DECK_WALL_FAN_END\nG1 X21 F600\n";
+    if (custom)
+        path += "M400\n";
+    path += ";_DECK_WALL_FAN_START\nG1 F60 ;_EXTRUDE_SET_SPEED\nG1 X30 E2\n"
+            ";_EXTRUDE_END\n;_DECK_WALL_FAN_END\n";
+    const auto output = cooling.process_layer(std::move(path), 3, true);
+    CHECK(output.find("_FAN_") == std::string::npos);
+    GCodeReader reader;
+    std::vector<int> speeds;
+    reader.parse_buffer(output, [&](GCodeReader &, const GCodeReader::GCodeLine &line) {
+        float pwm = 0.f;
+        if (line.cmd_is("M106") && line.has_value('S', pwm))
+            speeds.emplace_back(int(std::round(pwm * 100. / 255.)));
+    });
+    if (custom)
+        CHECK(speeds == std::vector<int>{20, 0, 20, 0, 20});
+    else
+        CHECK(speeds == std::vector<int>{20, 0, 20});
+}
+
+TEST_CASE("A deck path starting on an overhang does not pulse the fan off", "[Cooling][WarpFan]")
+{
+    auto config = warp_fan_profile();
+    config.enable_overhang_bridge_fan.values = {true};
+    config.overhang_fan_speed.values = {80};
+    GCode generator;
+    generator.apply_print_config(config);
+    generator.writer().set_extruders({0});
+    CoolingBuffer cooling(generator);
+    const auto output = cooling.process_layer(
+        ";_DECK_WALL_FAN_START\nG1 F60 ;_EXTRUDE_SET_SPEED\n;_OVERHANG_FAN_START\nG1 X20 E1\n"
+        ";_EXTRUDE_END\n;_DECK_WALL_FAN_END\n;_OVERHANG_FAN_END\n", 3, true);
+    CHECK(output.find("M106 S0") == std::string::npos);
+    CHECK(output.find("M106 S204") < output.find("G1 X20"));
+}
+
+TEST_CASE("Deck paths retain explicit and inherited feature cooling across mixed materials", "[Cooling][WarpFan][Toolchange]")
+{
+    auto config = warp_fan_profile();
+    config.filament_type.values = {"ASA", "TPU", "ABS"};
+    config.enable_overhang_bridge_fan.values = {true};
+    config.overhang_fan_speed.values = {30};
+    config.internal_bridge_fan_speed.values = {85};
+    config.support_material_interface_fan_speed.values = {90};
+    const std::string path = ";_DECK_WALL_FAN_START\nG1 X20 E1\n;_OVERHANG_FAN_START\nG1 X21 E2\n;_OVERHANG_FAN_END\n"
+                             ";_INTERNAL_BRIDGE_FAN_START\nG1 X22 E3\n;_INTERNAL_BRIDGE_FAN_END\n"
+                             ";_SUPP_INTERFACE_FAN_START\nG1 X23 E4\n;_SUPP_INTERFACE_FAN_END\n"
+                             "G1 X24 E5\n;_DECK_WALL_FAN_END\nG1 X25 E6\n;_EXTRUDE_END\n"
+                             "T1\n;_DECK_WALL_FAN_START\nG1 X26 E7\n;_DECK_WALL_FAN_END\n"
+                             "T2\n;_DECK_WALL_FAN_START\nG1 X27 E8\n;_DECK_WALL_FAN_END\nG1 X28 E9\n";
+    CHECK(fan_targets(config, path) ==
+          FanTargets{{0, 20}, {40, 60}, {85, 60}, {90, 60}, {0, 20}, {20, 20}, {32, 60}, {0, 20}, {20, 20}});
+}
+
+TEST_CASE("Ordinary fan restoration waits for the deck wall but a nearby feature keeps its spin-up", "[Cooling][WarpFan][FanMover]")
+{
+    enum class Request { Ordinary, Kickstart, Feature };
+    const auto request = GENERATE(Request::Ordinary, Request::Kickstart, Request::Feature);
+    const bool feature = request == Request::Feature;
+    auto config = warp_fan_profile();
+    config.warp_long_layer_fan_limit.value = 100.;
+    config.use_relative_e_distances.value = true;
+    config.fan_speedup_time.value = 3.;
+    config.fan_kickstart.value = request == Request::Kickstart ? 1. : 0.;
+    config.auxiliary_fan.value = false;
+    config.enable_overhang_bridge_fan.values = {true};
+    config.overhang_fan_speed.values = {80};
+    GCode generator;
+    generator.apply_print_config(config);
+    generator.writer().set_extruders({0});
+    CoolingBuffer cooling(generator);
+    std::string path = "G1 F60 ;_EXTRUDE_SET_SPEED\nG1 X2 E1\n;_DECK_WALL_FAN_START\n"
+                       "G1 X22 E1\n;_DECK_WALL_FAN_END\nG1 X22.5 E1\n";
+    if (feature)
+        path += ";_OVERHANG_FAN_START\n";
+    path += "G1 X23 E1\n;_EXTRUDE_END\n";
+    FanMover mover(generator.writer(), float(config.fan_speedup_time.value), true, true, false, float(config.fan_kickstart.value));
+    const auto output = mover.process_gcode(cooling.process_layer(std::move(path), 3, true), true);
+    INFO(output);
+    CHECK(output.find("_FAN_") == std::string::npos);
+    GCodeReader reader;
+    double restart_x = -1., extrusion = 0.;
+    bool stopped = false;
+    float pwm = 0.f;
+    reader.parse_buffer(output, [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+        if (line.cmd_is("M106") && line.has_value('S', pwm)) {
+            if (pwm < 1.f)
+                stopped = true;
+            else if (stopped && restart_x < 0.) {
+                restart_x = state.x();
+                if (request == Request::Kickstart) CHECK(int(pwm) == 255);
+            }
+        }
+        if (line.cmd_is("G1") && line.has(E))
+            extrusion += line.e();
+    });
+    // At 1 mm/s the feature needs the last 2.5 mm of the wall for spin-up.
+    CHECK_THAT(restart_x, Catch::Matchers::WithinAbs(feature ? 22.5 - config.fan_speedup_time.value : 22., 0.001));
+    CHECK(int(pwm) == (feature ? 204 : 102));
+    CHECK_THAT(extrusion, Catch::Matchers::WithinAbs(4., 0.0001));
+}
+
+TEST_CASE("Warp feature lead only advances marked requests on long ABS and ASA layers", "[Cooling][WarpFan][FanMover]")
+{
+    auto config = warp_fan_profile();
+    config.use_relative_e_distances.value = true;
+    config.fan_speedup_time.value = 3.;
+    config.fan_kickstart.value = 0.;
+    config.auxiliary_fan.value = false;
+    config.fan_min_speed.values = config.fan_max_speed.values = {0.};
+    config.enable_overhang_bridge_fan.values = {true};
+    config.overhang_fan_speed.values = {80};
+    const auto check = [&](double expected_lead, bool marked = true) {
+        GCode generator;
+        generator.apply_print_config(config);
+        generator.writer().set_extruders({0});
+        CoolingBuffer cooling(generator);
+        std::string path = "G1 F60 ;_EXTRUDE_SET_SPEED\nG1 X20 E1\n;_EXTRUDE_END\n";
+        path += marked ? ";_OVERHANG_FAN_START\n" : "M106 S204\n";
+        path += "G1 X21 E1\n;_OVERHANG_FAN_END\nG1 X22 E1\n";
+        FanMover mover(generator.writer(), 3.f, true, true, false, float(config.fan_kickstart.value));
+        const auto output = mover.process_gcode(cooling.process_layer(std::move(path), 3, true), true);
+        INFO(output);
+        CHECK(output.find(FanMover::feature_lead_marker) == std::string::npos);
+        GCodeReader reader;
+        double lead = -1., extrusion = 0.;
+        float pwm = 0.;
+        reader.parse_buffer(output, [&](GCodeReader &state, const GCodeReader::GCodeLine &line) {
+            if (line.cmd_is("M106") && line.has_value('S', pwm) && pwm > 0.f && lead < 0.)
+                lead = 20. - state.x(); // 1 mm/s before the feature at X=20
+            if (line.cmd_is("G1") && line.has(E)) {
+                extrusion += line.e();
+                if (line.new_X(state) > 20. && line.new_X(state) <= 21.) CHECK(int(pwm) == 204);
+            }
+        });
+        CHECK_THAT(lead, Catch::Matchers::WithinAbs(expected_lead, 0.002));
+        CHECK_THAT(extrusion, Catch::Matchers::WithinAbs(3., 0.0001));
+    };
+    check(3.); // default: preserve configured lead
+    config.warp_fan_feature_lead_time.value = 0.;
+    check(0.);
+    config.warp_fan_feature_lead_time.value = 0.5;
+    check(0.5);
+    config.fan_kickstart.value = 1.;
+    check(1.);
+    config.fan_kickstart.value = 0.;
+    check(3., false);
+    config.filament_type.values = {"TPU"};
+    check(3.);
+    config.filament_type.values = {"ABS"};
+    check(0.5);
+    config.warp_long_layer_fan_limit.value = 100.;
+    check(3.);
+    config.warp_long_layer_fan_limit.value = 20.;
+    config.fan_cooling_layer_time.values = {40.};
+    check(3.);
+}
+
+TEST_CASE("Shortened feature lead cannot start before a tool change", "[Cooling][WarpFan][FanMover][Toolchange]")
+{
+    const std::string selector = GENERATE("T1", ";VT1 H0", "M1020 S1 H1");
+    auto config = warp_fan_profile();
+    config.filament_type.values = {"TPU", "ASA"};
+    config.use_relative_e_distances.value = true;
+    config.fan_speedup_time.value = 3.;
+    config.warp_fan_feature_lead_time.value = .5;
+    config.auxiliary_fan.value = false;
+    config.fan_min_speed.values = config.fan_max_speed.values = {0.};
+    config.enable_overhang_bridge_fan.values = {true};
+    config.overhang_fan_speed.values = {80};
+    GCode generator;
+    generator.apply_print_config(config);
+    generator.writer().set_extruders({0, 1});
+    CoolingBuffer cooling(generator, true);
+    const auto cooled = cooling.process_layer(
+        "G1 F60 ;_EXTRUDE_SET_SPEED\nG1 X20 E1\n;_EXTRUDE_END\n" + selector + "\nG1 X20.25 E1\n"
+        ";_OVERHANG_FAN_START\nG1 X21 E1\n;_OVERHANG_FAN_END\nG1 X22 E1\n", 3, true);
+    REQUIRE(cooled.find(FanMover::feature_lead_marker) != std::string::npos);
+    FanMover mover(generator.writer(), 3.f, true, true, false, 0.f, true);
+    const auto output = mover.process_gcode(cooled, true);
+    INFO(output);
+    CHECK(output.find(FanMover::feature_lead_marker) == std::string::npos);
+    const auto feature = output.find("M106 S204");
+    REQUIRE(feature != std::string::npos);
+    CHECK(output.find(selector + "\n") < feature);
+    CHECK(feature < output.find("G1 X20.25"));
 }
 
 TEST_CASE("Fan look-ahead and kickstarts stay on their side of tool changes", "[Cooling][FanMover][Toolchange]")

@@ -445,6 +445,33 @@ const char* stable_after_dev_release_json()
 
 } // namespace
 
+TEST_CASE("RME release checks preserve numbered stable tags and skip drafts", "[UpdateChannel][AppUpdate]")
+{
+    const std::string releases = R"([
+        {"tag_name":"v2.6.0-rme.10","html_url":"https://example.invalid/10","assets":[{
+            "name":"OrcaSlicer_Mac_universal_V2.6.0-rme.10.dmg","digest":"sha256:0123456789","size":200,
+            "browser_download_url":"https://github.com/Rylan-Meilutis/OrcaSlicer/releases/download/v2.6.0-rme.10/OrcaSlicer_Mac_universal_V2.6.0-rme.10.dmg"
+        }]},
+        {"tag_name":"v2.6.0-rme.2","html_url":"https://example.invalid/2"},
+        {"tag_name":"v2.6.0-rme.11","html_url":"https://example.invalid/11","prerelease":true},
+        {"tag_name":"v2.6.0-rme.12","html_url":"https://example.invalid/12","draft":true},
+        {"tag_name":"v2.6.1-rme.1-rc","html_url":"https://example.invalid/rc"},
+        {"tag_name":"vv2.6.1-rme.2","html_url":"https://example.invalid/invalid-tag"},
+        {"tag_name":"v2.6.2-rme.1","html_url":"http://example.invalid/untrusted"}
+    ])";
+    const auto candidate = resolve_update(releases, UpdateChannel::Stable, "", "", "2.6.0-rme.2",
+                                          InstallFlavour::MacOSBundle, "arm64");
+    REQUIRE(candidate.available);
+    CHECK(candidate.version == "2.6.0-rme.10");
+    CHECK(candidate.release_url == "https://example.invalid/10");
+    REQUIRE_FALSE(candidate.asset.name.empty());
+    CHECK_FALSE(can_install_in_app(candidate, InstallFlavour::MacOSBundle));
+    CHECK_FALSE(resolve_update(releases, UpdateChannel::Stable, "", "", "2.6.0-rme.10",
+                               InstallFlavour::MacOSBundle, "arm64").available);
+    CHECK_FALSE(resolve_update(releases, UpdateChannel::Stable, "", "", "2.5.0",
+                               InstallFlavour::MacOSBundle, "arm64").available);
+}
+
 TEST_CASE("A stable release newer than the running version is offered", "[UpdateChannel]")
 {
     const UpdateCandidate candidate = resolve_update(stable_releases_json(), UpdateChannel::Stable, "", "",

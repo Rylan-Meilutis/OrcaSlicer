@@ -138,7 +138,8 @@ const std::vector<std::string> GCodeProcessor::Reserved_Tags = {
     "@TOTAL_COST@",
     "@TOTAL_WIPE_TOWER_COST@",
     "@TOTAL_WIPE_TOWER_FILAMENT@",
-    " OUTER_OVERHANG_WALL"
+    " OUTER_OVERHANG_WALL",
+    " SCARF_SEAM"
 };
 
 const std::vector<std::string> GCodeProcessor::Reserved_Tags_compatible = {
@@ -172,7 +173,8 @@ const std::vector<std::string> GCodeProcessor::Reserved_Tags_compatible = {
     "@TOTAL_COST@",
     "@TOTAL_WIPE_TOWER_COST@",
     "@TOTAL_WIPE_TOWER_FILAMENT@",
-    " OUTER_OVERHANG_WALL"
+    " OUTER_OVERHANG_WALL",
+    " SCARF_SEAM"
 };
 
 
@@ -1187,7 +1189,9 @@ public:
 
 void GCodeProcessor::run_post_process()
 {
-    const std::string &start_code = m_print->config().machine_start_gcode.value;
+    // Standalone processors can finalize a file without a live slicing job.
+    // Printer-specific substitutions require the attached print's settings.
+    const std::string_view start_code = m_print ? std::string_view(m_print->config().machine_start_gcode.value) : std::string_view{};
     const bool rme_bounds = start_code.find("; RME_DEPOSITION_BOUNDS=1") != std::string::npos;
     const bool rme_auto_pa = start_code.find("; RME_TEMPERATURE_ADAPTIVE_PA=1") != std::string::npos;
     std::string rme_mesh;
@@ -1242,9 +1246,6 @@ void GCodeProcessor::run_post_process()
         filament_total_g += filament_g[id];
         filament_total_cost += filament_cost[id];
     }
-
-    double total_g_wipe_tower = m_print->print_statistics().total_wipe_tower_filament;
-
 
     auto time_in_minutes = [](float time_in_seconds) {
         assert(time_in_seconds >= 0.f);
@@ -1461,13 +1462,14 @@ void GCodeProcessor::run_post_process()
         replace_tag(ETags::Silent_Print_Time_Placeholder, is_stealth_time_estimator_enabled() ?
                                                               get_time_dhm(PrintEstimatedStatistics::ETimeMode::Stealth) :
                                                               short_time("N/A"));
-        const double total_cost = filament_total_cost + m_print->config().time_cost.value * print_time_total_sec / 3600.0;
+        const double time_cost = m_print ? m_print->config().time_cost.value : 0.;
+        const double total_cost = filament_total_cost + time_cost * print_time_total_sec / 3600.0;
         replace_tag(ETags::Total_Weight_Placeholder, Slic3r::float_to_string_decimal_point(filament_total_g, 2));
         replace_tag(ETags::Total_Cost_Placeholder, Slic3r::float_to_string_decimal_point(total_cost, 2));
         replace_tag(ETags::Total_Wipe_Tower_Cost_Placeholder,
-                    Slic3r::float_to_string_decimal_point(m_print->print_statistics().total_wipe_tower_cost, 2));
+                    Slic3r::float_to_string_decimal_point(m_print ? m_print->print_statistics().total_wipe_tower_cost : 0., 2));
         replace_tag(ETags::Total_Wipe_Tower_Filament_Placeholder,
-                    Slic3r::float_to_string_decimal_point(m_print->print_statistics().total_wipe_tower_filament, 2));
+                    Slic3r::float_to_string_decimal_point(m_print ? m_print->print_statistics().total_wipe_tower_filament : 0., 2));
 
         return processed;
     };
@@ -2739,7 +2741,7 @@ void GCodeProcessor::UsedFilaments::process_role_cache(GCodeProcessor* processor
         filament.first = role_cache / s * 0.001;
         filament.second = role_cache * processor->m_result.filament_densities[processor->get_filament_id()] * 0.001;
 
-        ExtrusionRole active_role = processor->m_extrusion_role;
+        ExtrusionRole active_role = processor->preview_extrusion_role();
         if (filaments_per_role.find(active_role) != filaments_per_role.end()) {
             filaments_per_role[active_role].first += filament.first;
             filaments_per_role[active_role].second += filament.second;
@@ -2972,7 +2974,30 @@ void GCodeProcessor::register_commands()
 
         {"M140", [this](const GCodeReader::GCodeLine& line) { process_M140(line); }}, // Set bed temperature
         {"M190", [this](const GCodeReader::GCodeLine& line) { process_M190(line); }}, // Wait bed temperature
+        {"M141", [this](const GCodeReader::GCodeLine& line) {
+            float target;
+            if (line.has_value('S', target) && target >= 0.f && m_temperature_targets.chamber != target) {
+                m_temperature_targets.chamber = target;
+                m_temperature_targets_changed = true;
+            }
+        }},
         {"M191", [this](const GCodeReader::GCodeLine& line) { process_M191(line); }}, // Wait chamber temperature
+        {"M979", [this](const GCodeReader::GCodeLine& line) {
+            float enabled, seconds = 180.f;
+            if (!line.has_value('S', enabled) || (enabled != 0.f && enabled != 1.f) ||
+                (line.has('C') && (enabled == 0.f || !line.has_value('C', seconds))) ||
+                !(seconds >= 1.f && seconds <= 86400.f && seconds == std::floor(seconds))) return;
+            m_temperature_targets.dock_automatic = enabled == 1.f;
+            m_temperature_targets.dock_cooldown_s = enabled == 1.f ? unsigned(seconds) : 0;
+            m_temperature_targets.dock_pwm_unknown = true;
+            m_temperature_targets_changed = true;
+        }},
+        {"P0", [this](const GCodeReader::GCodeLine&) {
+            if (m_temperature_targets.dock_automatic) {
+                ++m_temperature_targets.dock_park_id;
+                m_temperature_targets_changed = true;
+            }
+        }},
 
         {"M201", [this](const GCodeReader::GCodeLine& line) { process_M201(line); }}, // Set max printing acceleration
         {"M203", [this](const GCodeReader::GCodeLine& line) { process_M203(line); }}, // Set maximum feedrate
@@ -3920,6 +3945,7 @@ void GCodeProcessor::reset()
     m_pressure_advance = 0.0f;
 
     m_extrusion_role = erNone;
+    m_scarf_seam = false;
 
     m_filament_id = std::vector<unsigned char>(MAXIMUM_EXTRUDER_NUMBER, static_cast<unsigned char>(-1));
     m_last_filament_id = std::vector<unsigned char>(MAXIMUM_EXTRUDER_NUMBER, static_cast<unsigned char>(-1));
@@ -4859,6 +4885,12 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
         if (m_extrusion_role == erExternalPerimeter)
             m_seams_detector.activate(true);
         m_processing_start_custom_gcode = (m_extrusion_role == erCustom && m_g1_line_id == 0);
+        return;
+    }
+
+    // Annotate the preceding wall role without changing motion, seam detection, or width inference.
+    if (comment == machine_tag(ETags::Scarf_Seam)) {
+        m_scarf_seam = is_perimeter(m_extrusion_role);
         return;
     }
 
@@ -5932,7 +5964,8 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
         // consumes it.
         block.skippable_type = m_skippable_type;
         //BBS: don't calculate travel time into extrusion path, except travel inside start and end gcode.
-        block.role = (type != EMoveType::Travel || m_extrusion_role == erCustom) ? m_extrusion_role : erNone;
+        block.role = type == EMoveType::Extrude ? preview_extrusion_role() :
+            (type != EMoveType::Travel || m_extrusion_role == erCustom) ? m_extrusion_role : erNone;
         block.distance = distance;
         block.g1_line_id = m_g1_line_id;
         block.move_id = static_cast<unsigned int>(m_result.moves.size());
@@ -6380,7 +6413,8 @@ void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
         // consumes it.
         block.skippable_type = m_skippable_type;
         //BBS: don't calculate travel time into extrusion path, except travel inside start and end gcode.
-        block.role = (type != EMoveType::Travel || m_extrusion_role == erCustom) ? m_extrusion_role : erNone;
+        block.role = type == EMoveType::Extrude ? preview_extrusion_role() :
+            (type != EMoveType::Travel || m_extrusion_role == erCustom) ? m_extrusion_role : erNone;
         block.distance = distance;
         block.g1_line_id = m_g1_line_id;
         block.layer_id = std::max<unsigned int>(1, m_layer_id);
@@ -7147,15 +7181,14 @@ void GCodeProcessor::process_nozzle_temperature(const GCodeReader::GCodeLine& li
         return;
     const unsigned int tool = explicit_tool ? static_cast<unsigned int>(target) :
         (m_machine.is_bambu() ? get_extruder_id() : get_filament_id());
-    // A mapped physical tool may heat the current logical filament. An
-    // inactive, unmapped tool addresses its own temperature slot.
-    const bool current_tool = m_is_imex || (m_selected_tool >= 0 && tool == unsigned(m_selected_tool));
-    size_t filament = explicit_tool && !current_tool ? tool : get_filament_id();
-    if (explicit_tool && m_machine.is_bambu() && tool < m_filament_id.size() && m_filament_id[tool] != static_cast<unsigned char>(-1))
-        filament = m_filament_id[tool];
-    if (filament >= m_extruder_temps.size())
-        m_extruder_temps.resize(filament + 1, 0.f);
-    m_extruder_temps[filament] = new_temp;
+    // Keep physical heater targets separate from the logical filament. On
+    // Bambu and IDEX printers a T parameter names a heater, not a filament.
+    const auto current = get_filament_id();
+    const bool selected = m_machine.is_bambu() || m_is_imex || !explicit_tool ||
+                          tool == unsigned(m_selected_tool >= 0 ? m_selected_tool : current);
+    const size_t filament = selected ? current : tool;
+    if (filament < m_extruder_temps.size())
+        m_extruder_temps[filament] = new_temp;
     m_temperature_targets.tools[tool] = new_temp;
     m_temperature_targets_changed = true;
 }
@@ -7165,18 +7198,31 @@ void GCodeProcessor::process_VM104(const GCodeReader::GCodeLine& line)
     process_M104(line);
 }
 
+static bool update_circulation_fan(GCodeProcessorResult::TemperatureTargets &targets, float channel, float duty)
+{
+    if (channel == 6.f && targets.dock_pwm_unknown) {
+        if (targets.dock_automatic) return false;
+        targets.dock_pwm_unknown = false;
+        targets.fan_p6 = duty;
+        return true;
+    }
+    float *fan = channel == 2.f ? &targets.fan_p2 :
+                 channel == 3.f ? &targets.fan_p3 :
+                 channel == 6.f ? &targets.fan_p6 : nullptr;
+    if (!fan || *fan == duty) return false;
+    *fan = duty;
+    return true;
+}
+
 void GCodeProcessor::process_M106(const GCodeReader::GCodeLine& line)
 {
-    //BBS: for Bambu machine ,we both use M106 P1 and M106 to indicate the part cooling fan
-    //So we must not ignore M106 P1
-    if (!line.has('P') || (line.has('P') && line.p() == 1.0f)) {
-        // The absence of P means the print cooling fan, so ignore anything else.
-        float new_fan_speed;
-        if (line.has_value('S', new_fan_speed))
-            m_fan_speed = (100.0f / 255.0f) * new_fan_speed;
-        else
-            m_fan_speed = 100.0f;
-    }
+    float speed = 255.f;
+    line.has_value('S', speed);
+    // P0 is the default fan; Bambu profiles also use P1 for the part fan.
+    if (!line.has('P') || line.p() == 0.f || line.p() == 1.f)
+        m_fan_speed = (100.f / 255.f) * speed;
+    else if (update_circulation_fan(m_temperature_targets, line.p(), std::clamp(speed / 255.f, 0.f, 1.f)))
+        m_temperature_targets_changed = true;
 }
 
 // ORCA: Add Pressure Advance visualization support
@@ -7274,7 +7320,10 @@ void GCodeProcessor::process_RESTORE_GCODE_STATE(const GCodeReader::GCodeLine& l
 
 void GCodeProcessor::process_M107(const GCodeReader::GCodeLine& line)
 {
-    m_fan_speed = 0.0f;
+    if (!line.has('P') || line.p() == 0.f || line.p() == 1.f)
+        m_fan_speed = 0.f;
+    else if (update_circulation_fan(m_temperature_targets, line.p(), 0.f))
+        m_temperature_targets_changed = true;
 }
 
 void GCodeProcessor::process_M108(const GCodeReader::GCodeLine& line)
@@ -8243,7 +8292,7 @@ void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type, 
     m_result.moves.push_back({
         m_last_line_id,
         type,
-        m_extrusion_role,
+        type == EMoveType::Extrude ? preview_extrusion_role() : m_extrusion_role,
         static_cast<unsigned char>(filament_id),
         m_cp_color.current,
         //BBS: add plate's offset to the rendering vertices
@@ -8354,19 +8403,26 @@ void GCodeProcessor::add_object_mass(int filament_id, float volume)
     const bool   part  = role != erBrim && !is_support(role);
     const size_t layer = std::max<unsigned int>(1, m_layer_id) - 1;
 
-    m_result.plate_mass.add(sum, extent, belt_extent, layer);
+    const auto record = [&](GCodeProcessorResult::ObjectMass &target) {
+        target.add(sum, extent, belt_extent, layer);
+        if (role == erNonplanarSurface)
+            target.curved_top_length += (end - start).norm();
+        else if (role == erZContouredTop)
+            target.contoured_top_length += (end - start).norm();
+    };
+    record(m_result.plate_mass);
     // The brim belongs to the plate alone.
     if (role == erBrim || !m_mass_locator)
         return;
-    const auto add = [&sum, &extent, &belt_extent, layer](std::vector<GCodeProcessorResult::ObjectMass> &masses, int index) {
+    const auto add = [&record](std::vector<GCodeProcessorResult::ObjectMass> &masses, int index) {
         if (index < 0)
             return;
         if (masses.size() <= size_t(index))
             masses.resize(index + 1);
-        masses[index].add(sum, extent, belt_extent, layer);
+        record(masses[index]);
     };
     // At the nozzle's height, which the layers print at.
-    const MassLocation location = m_mass_locator(0.5 * (start + end) + half_height, !part);
+    const MassLocation location = m_mass_locator(0.5 * (start + end) + half_height, role);
     if (part) {
         add(m_result.object_masses, location.object);
         add(m_result.body_masses, location.body);
@@ -8393,6 +8449,7 @@ void GCodeProcessor::set_extrusion_role(ExtrusionRole role)
 {
     m_used_filaments.process_role_cache(this);
     m_extrusion_role = role;
+    m_scarf_seam = false;
 }
 
 // Resolve a SKIPPABLE_TYPE payload to a SkipType. Only meaningful inside a SKIPPABLE region.

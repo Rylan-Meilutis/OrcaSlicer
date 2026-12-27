@@ -9,6 +9,7 @@
 #include "libslic3r/ThermoelasticLayers.hpp"
 #include "libslic3r/ThermoelasticGCodeSections.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/ThermalHistory.hpp"
 #include "libslic3r/Utils.hpp"
@@ -31,9 +32,6 @@ using Catch::Matchers::WithinAbs;
 
 TEST_CASE("Parsed G-code feeds bounded peeling qualification without inventing bed contact", "[ThermomechanicalGCode][GCodePeeling]")
 {
-    const bool was_bbl = GCodeProcessor::s_IsBBLPrinter;
-    const ScopeGuard restore([was_bbl] { GCodeProcessor::s_IsBBLPrinter = was_bbl; });
-    GCodeProcessor::s_IsBBLPrinter = false;
     ScopedTemporaryFile input(".gcode");
     {
         boost::nowide::ofstream stream(input.string());
@@ -42,6 +40,7 @@ TEST_CASE("Parsed G-code feeds bounded peeling qualification without inventing b
         REQUIRE(stream.good());
     }
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     processor.process_file(input.string());
     const auto path = timed_deposition(processor.get_result());
@@ -113,9 +112,6 @@ TEST_CASE("Parsed G-code feeds bounded peeling qualification without inventing b
 
 TEST_CASE("Seam visualization does not steal subsequent extrusion timing", "[ThermomechanicalGCode]")
 {
-    const bool was_bbl = GCodeProcessor::s_IsBBLPrinter;
-    const ScopeGuard restore([was_bbl] { GCodeProcessor::s_IsBBLPrinter = was_bbl; });
-    GCodeProcessor::s_IsBBLPrinter = false;
     ScopedTemporaryFile input(".gcode");
     {
         boost::nowide::ofstream stream(input.string());
@@ -125,6 +121,7 @@ TEST_CASE("Seam visualization does not steal subsequent extrusion timing", "[The
         REQUIRE(stream.good());
     }
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     processor.process_file(input.string());
     bool seam_found = false;
@@ -144,10 +141,8 @@ TEST_CASE("Seam visualization does not steal subsequent extrusion timing", "[The
 
 TEST_CASE("Parsed deposition evaluates only explicitly acknowledged thermal scenarios", "[ThermomechanicalGCode]")
 {
-    const bool was_bbl = GCodeProcessor::s_IsBBLPrinter;
-    const ScopeGuard restore([was_bbl] { GCodeProcessor::s_IsBBLPrinter = was_bbl; });
-    GCodeProcessor::s_IsBBLPrinter = false;
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.apply_config(FullPrintConfig{});
     ScopedTemporaryFile input(".gcode");
     {
@@ -328,6 +323,7 @@ TEST_CASE("A supplied export exposes complete modeled deposition timing", "[.][T
     if (!path) SKIP("Set ORCA_THERMOMECHANICAL_GCODE for a read-only export audit.");
     REQUIRE(std::filesystem::file_size(path) <= 256u * 1024u * 1024u);
     GCodeProcessor processor;
+    processor.set_machine(Machine::from_bambu_flag(false));
     processor.process_file(path);
     const auto timed = timed_deposition(processor.get_result(), 2000000, 2000000);
     std::size_t nonzero = 0;

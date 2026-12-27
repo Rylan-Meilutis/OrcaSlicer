@@ -2827,8 +2827,8 @@ std::vector<std::string> layer_range_option_keys(int filaments)
     std::vector<std::string> keys{"layer_height"};
     for (const std::string& key : PrintRegionConfig().keys()) {
         const ConfigOptionDef* def = print_config_def.get(key);
-        if (def == nullptr || def->category.empty() || def->category == "Support material" ||
-            (filaments == 1 && (def->category == "Extruders" || def->category == "Wipe options")))
+        if (def == nullptr || SettingsFactory::is_part_only_option(key) ||
+            SettingsFactory::is_improper_category(def->category, filaments, false))
             continue;
         keys.push_back(key);
     }

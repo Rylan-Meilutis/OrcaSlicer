@@ -3,6 +3,7 @@
 #include "libslic3r/Fill/FillProgress.hpp"
 #include "Config.hpp"
 #include "Exception.hpp"
+#include "ExtrusionEntity.hpp"
 #include "Line.hpp"
 #include "Flow.hpp"
 #include "Model.hpp"
@@ -13,13 +14,16 @@
 #include "CutPlaneSegmentation.hpp"
 #include <stdexcept>
 #include "BeltTransform.hpp"
+#include "BrickCourseRamps.hpp"
 
 #include "BoundingBox.hpp"
 #include "ClipperUtils.hpp"
 #include "ConnectedBodies.hpp"
 #include "Geometry.hpp"
+#include "HullLineTaper.hpp"
 #include "I18N.hpp"
 #include "Layer.hpp"
+#include "LayerGenerationProgress.hpp"
 #include "MutablePolygon.hpp"
 #include "PerimeterGenerator.hpp"
 #include "PrintBase.hpp"
@@ -37,10 +41,12 @@
 #include "TriangleMeshSlicer.hpp"
 #include "Utils.hpp"
 #include "Fill/FillAdaptive.hpp"
+#include "Fill/DeckDensity.hpp"
 #include "Fill/Fill.hpp"
 #include "Fill/FillLightning.hpp"
 #include "NonplanarSurface.hpp"
 #include "NonplanarTop.hpp"
+#include "NonplanarGantryGeometry.hpp"
 #include "NonplanarTopSlice.hpp"
 #include "Format/STL.hpp"
 #include "Fill/AdaptiveInfillField.hpp"
@@ -567,10 +573,55 @@ static void anchor_bridges_in_neighbours(const LayerPtrs &layers, ThrowOnCancel 
     throw_on_cancel();
 }
 
+// Completion is counted even when another worker owns the UI callback.
+// Serialize the aggregate snapshot and the notification together so a
+// delayed layer worker cannot issue an older percentage after a newer one.
+template<class Message>
+static void report_layer_generation(const PrintObject &object, LayerGenerationProgress &progress,
+                                    LayerGenerationProgress::Stage &stage, size_t increment, Message message,
+                                    size_t arc_layer = 0)
+{
+    const bool last = increment && stage.completed.fetch_add(increment, std::memory_order_relaxed) + increment == stage.total;
+    std::unique_lock lock(progress.mutex, std::defer_lock);
+    if (last || !stage.reported.load(std::memory_order_relaxed)) lock.lock();
+    else if (!lock.try_lock()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (!last && stage.reported.load(std::memory_order_relaxed) && now < progress.next_report) return;
+    // Prefer the same busy layer while it keeps reporting. Parallel workers
+    // still count their work and check cancellation, but cannot alternate the
+    // displayed layer on every refresh. A stalled layer loses focus promptly.
+    if (&stage == &progress.infill) {
+        if (!last && now < progress.prefer_arc_until &&
+            (progress.arc_object != &object || progress.arc_layer != arc_layer))
+            return;
+        if (arc_layer) {
+            progress.arc_object = &object;
+            progress.arc_layer = arc_layer;
+            progress.prefer_arc_until = now + std::chrono::milliseconds(750);
+        }
+    }
+    progress.next_report = now + std::chrono::milliseconds(250);
+
+    // Region preparation and infill are consecutive on each object, but
+    // overlap across objects. Weight each separately by its pending layers.
+    const auto contribution = [](const LayerGenerationProgress::Stage &s, size_t points) {
+        const size_t done = s.completed.load(std::memory_order_relaxed);
+        return s.total ? int(points * std::min(done, s.total) / s.total) : 0;
+    };
+    const int percent = &stage == &progress.walls ? 15 + contribution(progress.walls, 9) :
+        25 + (progress.regions.total ? contribution(progress.regions, 10) : 10) + contribution(progress.infill, 4);
+    stage.reported.store(true, std::memory_order_relaxed);
+    std::string text = message();
+    if (progress.last_percent == percent && progress.last_message == text) return;
+    progress.last_percent = percent;
+    progress.last_message = std::move(text);
+    object.print()->set_status(percent, progress.last_message);
+}
+
 // 1) Merges typed region slices into stInternal type.
 // 2) Increases an "extra perimeters" counter at region slices where needed.
 // 3) Generates perimeters, gap fills and fill regions (fill regions of type stInternal).
-void PrintObject::make_perimeters()
+void PrintObject::make_perimeters(LayerGenerationProgress *layer_progress)
 {
     // prerequisites
     this->slice();
@@ -590,9 +641,22 @@ void PrintObject::make_perimeters()
                 PerimeterLayeringMode::Nonplanar)
             interlocking_walls = true;
     }
-    m_print->set_status(15, smooth_outer_walls ?
+    LayerGenerationProgress local;
+    local.walls.total = m_layers.size();
+    auto &progress = layer_progress ? *layer_progress : local;
+    const std::string operation = smooth_outer_walls ?
         L("Generating independent outer-wall courses") : interlocking_walls ?
-        L("Generating non-planar interlocking inner walls") : L("Generating walls"));
+        L("Generating non-planar interlocking inner walls") : L("Generating walls");
+    std::atomic<size_t> completed_layers{0};
+    auto report_walls = [&](bool complete) {
+        if (complete) completed_layers.fetch_add(1, std::memory_order_relaxed);
+        report_layer_generation(*this, progress, progress.walls, complete ? 1 : 0, [&] {
+            // TRN %1% is the wall operation, %2% and %3% count this object's layers, %4% is the object name.
+            return format(L("%1%: layers completed %2%/%3% (%4%)"),
+                          operation, completed_layers.load(std::memory_order_relaxed), m_layers.size(), model_object()->name);
+        });
+    };
+    report_walls(false);
     BOOST_LOG_TRIVIAL(info) << (smooth_outer_walls ?
         "Generating independent outer-wall courses..." : interlocking_walls ?
         "Generating non-planar interlocking inner walls..." : "Generating walls...") << log_memory_info();
@@ -630,16 +694,21 @@ void PrintObject::make_perimeters()
             shrinkage_strategy, region.config().localized_shrinkage_perforation_diameter.value);
         const double shrinkage_perforation_spacing = localized_shrinkage_perforation_spacing(
             shrinkage_strategy, region.config().localized_shrinkage_perforation_spacing.value);
-        if ((shrinkage_extra_perimeters == 0 && shrinkage_expansion <= 0. && shrinkage_relief <= 0. &&
-             (shrinkage_section_width <= 0. || shrinkage_section_spacing <= 0.) &&
-             (shrinkage_perforation_diameter <= 0. || shrinkage_perforation_spacing <= 0.)) ||
+        const bool compensate_perimeters = shrinkage_extra_perimeters > 0 || shrinkage_expansion > 0. || shrinkage_relief > 0. ||
+            (shrinkage_section_width > 0. && shrinkage_section_spacing > 0.) ||
+            (shrinkage_perforation_diameter > 0. && shrinkage_perforation_spacing > 0.);
+        // Buried relief may change without invalidating perimeters. Defer
+        // that conflict check to fill, where these masks are consumed.
+        const bool collect_decks = shrinkage_strategy == LocalizedShrinkageStrategy::StrengthPreserving ||
+            (region.config().hull_line_taper_overlap.value && hull_line_taper_has_overlap(region.config()));
+        if ((!compensate_perimeters && !collect_decks) ||
             region.config().wall_loops == 0 || this->layer_count() < 2)
             continue;
 
         BOOST_LOG_TRIVIAL(debug) << "Generating extra perimeters for region " << region_id << " in parallel - start";
         tbb::parallel_for(
             tbb::blocked_range<size_t>(0, m_layers.size() - 1),
-            [this, &region, region_id, shrinkage_extra_perimeters](const tbb::blocked_range<size_t>& range) {
+            [this, &region, region_id, shrinkage_extra_perimeters, compensate_perimeters, collect_decks](const tbb::blocked_range<size_t>& range) {
                 for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
                     m_print->throw_if_canceled();
                     LayerRegion &layerm                     = *m_layers[layer_idx]->get_region(region_id);
@@ -648,7 +717,7 @@ void PrintObject::make_perimeters()
                     const ExPolygons upper_layerm_expolygons = union_ex(upper_layerm_polygons);
                     // Filter upper layer polygons in intersection_ppl by their bounding boxes?
                     // my $upper_layerm_poly_bboxes= [ map $_->bounding_box, @{$upper_layerm_polygons} ];
-                    const double total_loop_length      = total_length(upper_layerm_polygons);
+                    const double total_loop_length      = compensate_perimeters ? total_length(upper_layerm_polygons) : 0.;
                     const coord_t perimeter_spacing     = layerm.flow(frPerimeter).scaled_spacing();
                     const Flow ext_perimeter_flow       = layerm.flow(frExternalPerimeter);
                     const coord_t ext_perimeter_width   = ext_perimeter_flow.scaled_width();
@@ -660,15 +729,6 @@ void PrintObject::make_perimeters()
                         // deck contour beginning inside the current shell. This
                         // is based on neighboring geometry, not model height, so
                         // it also covers storage boxes and trays.
-                        const coord_t perimeters_thickness = ext_perimeter_width / 2 +
-                            ext_perimeter_spacing / 2 +
-                            (region.config().wall_loops - 1) * perimeter_spacing;
-                        const coord_t critical_area_depth = coord_t(perimeter_spacing * 1.5);
-                        const Polygons critical_area = diff(
-                            offset(slice.expolygon, float(-perimeters_thickness)),
-                            offset(slice.expolygon, float(-perimeters_thickness - critical_area_depth)));
-                        const Polylines transition_contact = intersection_pl(
-                            to_polylines(upper_layerm_polygons), critical_area);
                         const double slice_area = std::abs(slice.area());
                         const double upper_overlap_area = std::abs(area(intersection_ex(
                             ExPolygons{slice.expolygon}, upper_layerm_expolygons)));
@@ -679,6 +739,22 @@ void PrintObject::make_perimeters()
                         const bool broad_area_transition =
                             slice_area >= Slic3r::sqr(scale_(10.)) &&
                             upper_overlap_area < slice_area * 0.8;
+                        // A disappearing island has no continuing wall to
+                        // pull on. Keep only actual decks, before extending
+                        // the separate perimeter-compensation band downward.
+                        if (collect_decks && broad_area_transition && upper_overlap_area > 0.)
+                            layerm.hull_line_decks.push_back(slice.expolygon);
+                        if (!compensate_perimeters) continue;
+
+                        const coord_t perimeters_thickness = ext_perimeter_width / 2 +
+                            ext_perimeter_spacing / 2 +
+                            (region.config().wall_loops - 1) * perimeter_spacing;
+                        const coord_t critical_area_depth = coord_t(perimeter_spacing * 1.5);
+                        const Polygons critical_area = diff(
+                            offset(slice.expolygon, float(-perimeters_thickness)),
+                            offset(slice.expolygon, float(-perimeters_thickness - critical_area_depth)));
+                        const Polylines transition_contact = intersection_pl(
+                            to_polylines(upper_layerm_polygons), critical_area);
                         const bool perimeter_band_transition = total_loop_length > 0. &&
                             total_length(transition_contact) > total_loop_length * 0.3;
                         if (broad_area_transition || perimeter_band_transition) {
@@ -695,6 +771,7 @@ void PrintObject::make_perimeters()
                 }
             });
 
+        if (!compensate_perimeters) continue;
         // A contraction load is not confined to the single slice immediately
         // below an abrupt floor/deck transition.  Applying compensation on
         // only that slice creates another stiffness discontinuity one course
@@ -726,6 +803,13 @@ void PrintObject::make_perimeters()
                 transition.layer_idx - (shrinkage_transition_band_layers - 1) : 0;
             for (size_t layer_idx = first_layer;
                  layer_idx < transition.layer_idx; ++layer_idx) {
+                // Ramp up only the added walls: a full step several layers
+                // below the floor would create another abrupt stiffness change.
+                int extra = shrinkage_extra_perimeters;
+                if (shrinkage_strategy == LocalizedShrinkageStrategy::StrengthPreserving) {
+                    constexpr int band = int(shrinkage_transition_band_layers);
+                    extra -= extra * int(transition.layer_idx - layer_idx) / band;
+                }
                 LayerRegion &layer_region =
                     *m_layers[layer_idx]->get_region(region_id);
                 for (Surface &slice : layer_region.slices.surfaces) {
@@ -735,10 +819,8 @@ void PrintObject::make_perimeters()
                         continue;
                     slice.hull_line_transition = true;
                     slice.extra_perimeters = static_cast<unsigned short>(
-                        std::min<int>(
-                            std::numeric_limits<unsigned short>::max(),
-                            std::max<int>(slice.extra_perimeters,
-                                          shrinkage_extra_perimeters)));
+                        std::min<int>(std::numeric_limits<unsigned short>::max(),
+                                      std::max<int>(slice.extra_perimeters, extra)));
                 }
             }
         }
@@ -749,24 +831,46 @@ void PrintObject::make_perimeters()
     BOOST_LOG_TRIVIAL(debug) << "Generating perimeters in parallel - start";
     tbb::parallel_for(
         tbb::blocked_range<size_t>(0, m_layers.size()),
-        [this](const tbb::blocked_range<size_t>& range) {
+        [this, &report_walls](const tbb::blocked_range<size_t>& range) {
             for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
                 m_print->throw_if_canceled();
                 m_layers[layer_idx]->make_perimeters();
+                report_walls(true);
             }
         }
     );
     m_print->throw_if_canceled();
     BOOST_LOG_TRIVIAL(debug) << "Generating perimeters in parallel - end";
 
+    if (!m_layers.empty() && nonplanar_top_requested(*this)) {
+        std::optional<SequentialGantryGeometry> gantry;
+        for (size_t r = 0; r < m_layers.front()->region_count(); ++r) {
+            const auto &cfg = m_layers.front()->get_region(int(r))->region().config();
+            if (!brick_perimeters_enabled(cfg)) continue;
+            std::vector<detail::BrickLayer> courses;
+            courses.reserve(m_layers.size());
+            for (Layer *layer : m_layers)
+                courses.push_back({layer->height, &layer->get_region(int(r))->perimeters});
+            if (!gantry) gantry = load_nonplanar_gantry_geometry(m_print->config());
+            detail::reconcile_short_brick_ramps(courses, [this] { m_print->throw_if_canceled(); }, &*gantry);
+        }
+    }
     this->set_done(posPerimeters);
 }
 
-void PrintObject::prepare_infill()
+void PrintObject::prepare_infill(LayerGenerationProgress *layer_progress)
 {
     if (! this->set_started(posPrepareInfill))
         return;
-    m_print->set_status(25, L("Generating infill regions"));
+    LayerGenerationProgress local;
+    local.regions.total = m_layers.size();
+    auto &progress = layer_progress ? *layer_progress : local;
+    auto report_regions = [&](size_t increment) {
+        report_layer_generation(*this, progress, progress.regions, increment, [&] {
+            return format(L("Generating infill regions for %1%"), model_object()->name);
+        });
+    };
+    report_regions(0);
     if (m_typed_slices) {
         // To improve robustness of detect_surfaces_type() when reslicing (working with typed slices), see GH issue #7442.
         // The preceding step (perimeter generator) only modifies extra_perimeters and the extra perimeters are only used by discover_vertical_shells()
@@ -949,64 +1053,106 @@ void PrintObject::prepare_infill()
     } // for each layer
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
 
+    report_regions(m_layers.size());
     this->set_done(posPrepareInfill);
 }
 
-void PrintObject::infill()
+void PrintObject::infill(LayerGenerationProgress *layer_progress)
 {
     // prerequisites
-    this->prepare_infill();
+    this->prepare_infill(layer_progress);
 
     if (this->set_started(posInfill)) {
-        m_print->set_status(35, L("Generating infill toolpath"));
-
         BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - start";
+        LayerGenerationProgress local;
+        local.infill.total = m_layers.size();
+        auto &progress = layer_progress ? *layer_progress : local;
         std::atomic<size_t> completed_layers{0};
-        std::mutex progress_mutex;
-        auto last_report = std::chrono::steady_clock::time_point{};
-        const auto report_fill = [&](size_t layer_idx, FillProgressStage stage, size_t current, size_t total) {
+        struct ArcWork { size_t rings = 0, checks = 0; };
+        const auto report_fill = [&](size_t layer_idx, FillProgressStage stage, const ArcWork &work) {
             // Cancellation is checked even when another worker owns the UI
             // update or the throttle suppresses this particular report.
             m_print->throw_if_canceled();
-            const auto now = std::chrono::steady_clock::now();
-            std::unique_lock lock(progress_mutex, std::try_to_lock);
-            if (!lock.owns_lock())
-                return;
-            const size_t completed = completed_layers.load();
-            if (completed != m_layers.size() && now - last_report < std::chrono::milliseconds(250))
-                return;
-            last_report = now;
-            std::string operation;
-            switch (stage) {
-            case FillProgressStage::GroupSurfaces: operation = L("Grouping infill surfaces"); break;
-            case FillProgressStage::GenerateArcs: operation = L("Growing arc families"); break;
-            case FillProgressStage::RecursiveArcs: operation = L("Growing recursive arc families"); break;
-            case FillProgressStage::ValidateArcs: operation = L("Validating arc paths"); break;
-            case FillProgressStage::RefineArcs: operation = L("Filling remaining arc pockets"); break;
-            case FillProgressStage::Complete: break;
-            }
-            const std::string message = operation.empty() ?
-                (boost::format(L("Generating infill: %1% of %2% layers complete")) % completed % m_layers.size()).str() :
-                (boost::format(L("Generating infill: layer %1% of %2% — %3% (%4%/%5%)")) %
-                    (layer_idx + 1) % m_layers.size() % operation % current % total).str();
-            m_print->set_status(35 + int(4 * completed / std::max<size_t>(1, m_layers.size())), message);
+            const bool complete = stage == FillProgressStage::Complete;
+            const bool arc = !complete && stage != FillProgressStage::GroupSurfaces;
+            if (complete) completed_layers.fetch_add(1, std::memory_order_relaxed);
+            report_layer_generation(*this, progress, progress.infill, complete ? 1 : 0, [&] {
+                if (complete)
+                    return format(L("Generating infill: layers completed %1%/%2% (%3%)"),
+                                  completed_layers.load(std::memory_order_relaxed), m_layers.size(), model_object()->name);
+                if (!arc)
+                    return format(L("Generating infill: layer %1% of %2% — grouping surfaces (%3%)"),
+                                  layer_idx + 1, m_layers.size(), model_object()->name);
+                // TRN %3% and %4% count actual trials, including retries, in this layer of object %5%.
+                return format(L("Generating infill: layer %1% of %2% — arc rings tested: %3%, path checks: %4% (%5%)"),
+                              layer_idx + 1, m_layers.size(), work.rings, work.checks, model_object()->name);
+            }, arc ? layer_idx + 1 : 0);
         };
         tbb::parallel_for(
             tbb::blocked_range<size_t>(0, m_layers.size()),
-            [this, &report_fill, &completed_layers](const tbb::blocked_range<size_t>& range) {
+            [this, &report_fill](const tbb::blocked_range<size_t>& range) {
                 for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
                     m_print->throw_if_canceled();
-                    const FillProgressCallback progress = [&, layer_idx](FillProgressStage stage, size_t current, size_t total) {
-                        report_fill(layer_idx, stage, current, total);
+                    // Recursion discovers the extent of the work as it runs.
+                    // Accumulate real tests across all islands and pockets in
+                    // this layer; a new family must not reset the displayed count.
+                    ArcWork work;
+                    const FillProgressCallback fill_progress = [&](FillProgressStage stage, size_t current, size_t) {
+                        if (stage == FillProgressStage::GenerateArcs && current > 0) ++work.rings;
+                        if (stage == FillProgressStage::ValidateArcs) ++work.checks;
+                        report_fill(layer_idx, stage, work);
                     };
-                    m_layers[layer_idx]->make_fills(&m_adaptive_fill_octrees, this->m_lightning_generator.get(), &progress);
-                    ++completed_layers;
-                    report_fill(layer_idx, FillProgressStage::Complete, 1, 1);
+                    m_layers[layer_idx]->make_fills(&m_adaptive_fill_octrees, this->m_lightning_generator.get(), &fill_progress);
+                    report_fill(layer_idx, FillProgressStage::Complete, work);
                 }
             }
         );
         m_print->throw_if_canceled();
         BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - end";
+        add_deck_density(*this);
+        if (!m_layers.empty() && nonplanar_top_requested(*this)) {
+            std::vector<std::vector<const ExtrusionPath *>> bridges;
+            std::optional<SequentialGantryGeometry> gantry;
+            for (size_t r = 0; r < m_layers.front()->region_count(); ++r) {
+                if (!brick_perimeters_enabled(m_layers.front()->get_region(int(r))->region().config())) continue;
+                if (bridges.empty()) {
+                    // A different material region's bridge can also pass beside
+                    // this region's walls in the same physical layer.
+                    const double service_floor = nonplanar_fin_service_floor(*this);
+                    bridges.resize(m_layers.size());
+                    for (size_t i = 0; i < m_layers.size(); ++i) {
+                        m_print->throw_if_canceled();
+                        if (m_layers[i]->print_z <= service_floor) continue;
+                        // Arc anchors must precede their arcs and surrounding fill.
+                        // Those islands cannot use the writer's infill-before-wall
+                        // fallback. Include nominal fill in the clearance test on
+                        // these layers, not as an unconditional wall reduction.
+                        bool anchors = false;
+                        for (const LayerRegion *region : m_layers[i]->regions())
+                            for_each_extrusion_path(region->fills, [&](const ExtrusionPath &p) {
+                                if (is_bridge_or_arc_fill(p.role()) && !p.is_force_no_extrusion()) {
+                                    bridges[i].push_back(&p);
+                                    anchors |= is_arc_fill(p.role());
+                                }
+                            });
+                        if (anchors)
+                            for (const LayerRegion *region : m_layers[i]->regions())
+                                for_each_extrusion_path(region->fills, [&](const ExtrusionPath &p) {
+                                    if (!is_bridge_or_arc_fill(p.role()) && is_infill(p.role()) && !p.is_force_no_extrusion() &&
+                                        !p.nonplanar_surface && !p.nonplanar_shell && !p.nonplanar_schedule_owned && !p.z_contoured)
+                                        bridges[i].push_back(&p);
+                                });
+                    }
+                    if (std::none_of(bridges.begin(), bridges.end(), [](const auto &paths) { return !paths.empty(); })) break;
+                    gantry = load_nonplanar_gantry_geometry(m_print->config());
+                }
+                std::vector<detail::BrickLayer> courses;
+                courses.reserve(m_layers.size());
+                for (Layer *layer : m_layers)
+                    courses.push_back({layer->height, &layer->get_region(int(r))->perimeters});
+                detail::reconcile_short_brick_ramps(courses, [this] { m_print->throw_if_canceled(); }, &*gantry, &bridges);
+            }
+        }
         /*  we could free memory now, but this would make this step not idempotent
         ### $_->fill_surfaces->clear for map @{$_->regions}, @{$object->layers};
         */
@@ -1055,7 +1201,7 @@ bool PrintObject::need_z_contouring() const
     return false;
 }
 
-void PrintObject::contour_z()
+void PrintObject::contour_z(size_t prior_layers, size_t total_layers)
 {
     if (!this->set_started(posContouring)) {
         return;
@@ -1070,8 +1216,13 @@ void PrintObject::contour_z()
         has_hybrid_surface_fallback |= config.top_surface_z_mode.value ==
             TopSurfaceZMode::NonplanarWithZContouringFallback;
     }
-    m_print->set_status(40, has_nonplanar_surfaces ?
-        L("Analyzing non-planar surfaces") : L("Surface path generation"));
+    if (!total_layers) total_layers = std::max<size_t>(1, m_layers.size());
+    const auto report = [&](double fraction, const std::string &message) {
+        const double progress = (prior_layers + fraction * m_layers.size()) / total_layers;
+        m_print->set_status(40 + int(9. * std::clamp(progress, 0., 1.)), message);
+    };
+    const std::string &name = model_object()->name;
+    report(0., format(L("Indexing the surface mesh for %1%"), name));
     BOOST_LOG_TRIVIAL(debug) << "Surface path generation in parallel - start";
 
     TriangleMesh mesh = this->m_model_object->raw_mesh();
@@ -1088,14 +1239,39 @@ void PrintObject::contour_z()
 
     sla::IndexedMesh imesh(mesh);
     if (nonplanar_top_requested(*this)) {
+        report(0., format(L("Adding curved top paths to %1%"), name));
         make_nonplanar_top(*this, imesh, {});
         imesh.ground_level_offset(-z);
         // Curved shells and their foundation are excluded by ContourZ's
         // ownership guard. Retained surfaces elsewhere keep the user's mode.
+        auto last_report = std::chrono::steady_clock::time_point{};
         for (size_t layer_idx = 1; layer_idx < m_layers.size(); ++layer_idx) {
             m_print->throw_if_canceled();
-            m_layers[layer_idx]->make_contour_z(imesh);
+            const auto now = std::chrono::steady_clock::now();
+            if (layer_idx == 1 || now - last_report >= std::chrono::milliseconds(250)) {
+                last_report = now;
+                // TRN %1% and %2% are layer numbers; %3% is the object name.
+                report(double(layer_idx) / m_layers.size(),
+                    format(L("Fitting surface paths and checking clearance: layer %1% of %2% (%3%)"),
+                           layer_idx + 1, m_layers.size(), name));
+            }
+            m_layers[layer_idx]->make_contour_z(imesh, false,
+                [&](Layer::ContourStage stage, size_t completed, size_t total) {
+                    m_print->throw_if_canceled();
+                    const auto tick = std::chrono::steady_clock::now();
+                    if (tick - last_report < std::chrono::milliseconds(250)) return;
+                    last_report = tick;
+                    const bool checking = stage == Layer::ContourStage::Check;
+                    const double fraction = (checking ? .8 : 0.) + (checking ? .2 : .8) * double(completed) / total;
+                    // TRN: Path count and layer number within the named object. The phases have separate counts.
+                    report((layer_idx + fraction) / m_layers.size(), checking ?
+                        format(L("Checking clearance: path %1% of %2%, layer %3% of %4% (%5%)"),
+                               completed, total, layer_idx + 1, m_layers.size(), name) :
+                        format(L("Fitting surface paths: path %1% of %2%, layer %3% of %4% (%5%)"),
+                               completed, total, layer_idx + 1, m_layers.size(), name));
+                });
         }
+        report(1., format(L("Finished surface paths for %1%"), name));
         this->set_done(posContouring);
         return;
     }
@@ -1133,7 +1309,7 @@ void PrintObject::contour_z()
                 std::numeric_limits<double>::infinity());
     }
     if (has_nonplanar_surfaces)
-        m_print->set_status(41, L("Generating non-planar surface paths"));
+        report(1. / 9., format(L("Generating non-planar surface paths for %1%"), name));
 
     // Candidate marking may split loops and adjust flow before consolidation
     // rejects a region. Restoring only point Z cannot recover those edits.
@@ -1165,6 +1341,7 @@ void PrintObject::contour_z()
 
     std::mutex mtx;
     size_t completed = 0;
+    auto last_layer_report = std::chrono::steady_clock::time_point{};
     tbb::parallel_for(
         // Contouring starting with layer second layer to avoid build plate collision
         tbb::blocked_range<size_t>(1, m_layers.size()),
@@ -1178,15 +1355,14 @@ void PrintObject::contour_z()
 
                 std::scoped_lock lock(mtx);
                 completed++;
-                const int percent = has_nonplanar_surfaces ?
-                    41 + int(3. * double(completed) /
-                             double(std::max<size_t>(1, m_layers.size() - 1))) : 40;
-                std::string msg = has_nonplanar_surfaces ?
-                    (boost::format(L("Generating non-planar surface paths: layer %1% of %2%")) %
-                        completed % (m_layers.size() - 1)).str() :
-                    (boost::format(L("Surface paths layer %d/%d (%d%%)")) % completed %
-                        m_layers.size() % int(double(completed) / m_layers.size() * 100)).str();
-                m_print->set_status(percent, msg);
+                const auto now = std::chrono::steady_clock::now();
+                if (completed < m_layers.size() - 1 && now - last_layer_report < std::chrono::milliseconds(250))
+                    continue;
+                last_layer_report = now;
+                const double fraction = double(completed) / (m_layers.size() - 1);
+                report(has_nonplanar_surfaces ? (1. + 3. * fraction) / 9. : fraction,
+                       format(L("Generating surface paths: %1% of %2% complete (%3%)"),
+                              completed, m_layers.size() - 1, name));
             }
         }
     );
@@ -1244,7 +1420,7 @@ void PrintObject::contour_z()
                                event.current % event.total).str();
                     break;
                 }
-                m_print->set_status(percent, message);
+                report((percent - 40.) / 9., message);
             }
             m_print->throw_if_canceled();
         }) : std::function<void(const NonplanarProgress &)>{});
@@ -1282,7 +1458,7 @@ void PrintObject::contour_z()
     // path-level guard in make_contour_z() prevents accepted non-planar paths
     // from being transformed or emitted twice.
     if (has_hybrid_surface_fallback) {
-        m_print->set_status(49, L("Z contouring rejected non-planar surfaces"));
+        report(1., format(L("Fitting the remaining planar surfaces for %1%"), name));
         tbb::parallel_for(
             tbb::blocked_range<size_t>(1, m_layers.size()),
             [&, this](const tbb::blocked_range<size_t> &range) {
@@ -1424,7 +1600,7 @@ void PrintObject::generate_support_material(bool with_belt_brim)
     if (this->set_started(posSupportMaterial)) {
         this->clear_support_layers();
 
-        if(!has_support() && !m_print->get_no_check_flag()) {
+        if(!has_support() && !(m_config.enable_support.value && m_config.support_type.value == stFinAuto) && !m_print->get_no_check_flag()) {
             // BBS: pop a warning if objects have significant amount of overhangs but support material is not enabled
             // Note: we also need to pop warning if support is disabled and only raft is enabled
             m_print->set_status(50, L("Checking support necessity"));
@@ -1520,6 +1696,8 @@ void PrintObject::generate_support_material(bool with_belt_brim)
                         }
                     });
                 m_print->throw_if_canceled();
+                if (!affected_layers.empty())
+                    add_deck_density(*this, &affected_layers);
             }
         }
 
@@ -2025,6 +2203,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "leading_brim_length"
             || opt_key == "extra_brim_width"
             || opt_key == "brim_object_gap"
+            || opt_key == "warp_anchor_brim"
             || opt_key == "brim_use_efc_outline"
             || opt_key == "brim_type"
             || opt_key == "brim_ears_max_angle"
@@ -2063,6 +2242,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "alternate_extra_wall"
             || opt_key == "hull_line_extra_perimeters"
             || opt_key == "hull_line_perimeter_expansion"
+            || opt_key == "hull_line_taper_overlap"
             || opt_key == "localized_shrinkage_strategy"
             || opt_key == "localized_shrinkage_infill_wall_gap"
             || opt_key == "localized_shrinkage_section_width"
@@ -2231,6 +2411,19 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "tree_support_branch_diameter_angle"
             || opt_key == "tree_support_branch_angle"
             || opt_key == "support_tree_arc_shelves"
+            || opt_key == "support_stabilizing_fins"
+            || opt_key == "support_fin_thickness"
+            || opt_key == "support_fin_filament"
+            || opt_key == "support_fin_base_width"
+            || opt_key == "support_fin_length"
+            || opt_key == "support_fin_spacing"
+            || opt_key == "support_fin_gap"
+            || opt_key == "support_fin_bridge_gap"
+            || opt_key == "support_fin_bridge_length"
+            || opt_key == "support_fin_bridge_height"
+            || opt_key == "support_fin_tab_width"
+            || opt_key == "support_fin_tab_height"
+            || opt_key == "support_fin_tab_spacing"
             || opt_key == "support_tree_arc_shelf_max_span"
             || opt_key == "tree_support_branch_angle_organic"
             || opt_key == "tree_support_angle_slow"
@@ -2329,6 +2522,9 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "lateral_lattice_angle_1"
             || opt_key == "lateral_lattice_angle_2"
             || opt_key == "infill_overhang_angle"
+            || opt_key == "strength_deck_density"
+            || opt_key == "strength_solid_direction"
+            || opt_key == "strength_solid_zones"
             || opt_key == "sparse_infill_strategy"
             // Orca: regions differing in it no longer share a sparse infill fill.
             || opt_key == "sparse_infill_flow_ratio") {
@@ -2474,6 +2670,10 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "overhang_4_4_speed"
             || opt_key == "bridge_speed"
             || opt_key == "internal_bridge_speed"
+            || opt_key == "strength_bridge_speed"
+            || opt_key == "strength_bridge_span"
+            || opt_key == "strength_deck_cooling"
+            || opt_key == "strength_wall_timing"
             || opt_key == "wave_bridge_speed"
             || opt_key == "support_interface_volumetric_flow"
             || opt_key == "bridge_volumetric_flow"
@@ -2546,6 +2746,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "flush_into_objects"
             || opt_key == "flush_into_support"
             || opt_key == "belt_purge_tower_object") {
+            if ((opt_key == "flush_into_infill" || opt_key == "flush_into_objects") && has_deck_density(*m_print))
+                steps.emplace_back(posInfill);
             invalidated |= m_print->invalidate_step(psWipeTower);
             invalidated |= m_print->invalidate_step(psGCodeExport);
         } else {
@@ -2563,6 +2765,14 @@ bool PrintObject::invalidate_state_by_config_options(
 
 bool PrintObject::invalidate_step(PrintObjectStep step)
 {
+    // With curved tops, brick wall geometry also depends on the generated
+    // internal bridges. Recreate the native walls when that input changes;
+    // repeatedly flattening an already adjusted wall cannot restore its flow.
+    if ((step == posPrepareInfill || step == posInfill) && m_shared_regions &&
+        is_step_done_unguarded(posPerimeters) && nonplanar_top_requested(*this)) {
+        for (size_t r = 0; r < num_printing_regions(); ++r)
+            if (brick_perimeters_enabled(printing_region(r).config())) { step = posPerimeters; break; }
+    }
 	bool invalidated = Inherited::invalidate_step(step);
 
     // propagate to dependent steps
@@ -5089,7 +5299,7 @@ PrintObjectConfig PrintObject::object_config_from_model_object(const PrintObject
     {
         DynamicPrintConfig src_normalized(object.config.get());
         src_normalized.normalize_fdm();
-        for (const char *key : {"support_filament", "support_interface_filament"})
+        for (const char *key : {"support_filament", "support_interface_filament", "support_fin_filament"})
             if (const auto *slot = src_normalized.option<ConfigOptionInt>(key); slot != nullptr && slot->value == -1)
                 src_normalized.erase(key); // Keep the resolved print-level binding.
         update_static_print_config_from_dynamic(config, src_normalized, variant_index, print_options_with_variant, 1);
@@ -5097,6 +5307,7 @@ PrintObjectConfig PrintObject::object_config_from_model_object(const PrintObject
     // Clamp invalid extruders to the default extruder (with index 1).
     clamp_exturder_to_default(config.support_filament,           num_extruders);
     clamp_exturder_to_default(config.support_interface_filament, num_extruders);
+    clamp_exturder_to_default(config.support_fin_filament,       num_extruders);
     if (config.brim_filament_id.value > (int)num_extruders)
         config.brim_filament_id.value = 0;
     return config;
@@ -5415,10 +5626,13 @@ std::vector<unsigned int> PrintObject::printing_extruders() const
         if (filament_id > 0)
             extruders.emplace_back(std::min<size_t>(size_t(filament_id - 1), filament_count > 0 ? filament_count - 1 : 0));
     };
-    if (has_support_material()) {
+    const int fin = selected_fin_filament();
+    append_fixed_filament(fin);
+    const bool ordinary_support = has_support() || has_raft();
+    if (ordinary_support || (!fin && has_support_material()))
         append_fixed_filament(config().support_filament.value);
+    if (ordinary_support)
         append_fixed_filament(config().support_interface_filament.value);
-    }
     if ((has_brim() && !print()->config().belt_printer.value) || has_belt_brim())
         append_fixed_filament(selected_brim_filament());
     if (extruders.empty())

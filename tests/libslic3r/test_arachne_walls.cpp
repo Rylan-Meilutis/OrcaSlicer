@@ -57,6 +57,56 @@
 using namespace Slic3r;
 using namespace Slic3r::Arachne;
 
+TEST_CASE("Dense Arachne junctions constrain only adjacent inset paths", "[Arachne][Regression]")
+{
+    ExtrusionLine outer(0, false), inner(1, false), deep(2, false), remote(1, false);
+    for (int i = 0; i < 128; ++i) {
+        outer.junctions.emplace_back(Point(i * 1000, 0), 400000, 0);
+        inner.junctions.emplace_back(Point(i * 1000, 300000), 400000, 1);
+        deep.junctions.emplace_back(Point(i * 1000, 600000), 400000, 2);
+        remote.junctions.emplace_back(Point(i * 1000, 2000000), 400000, 1);
+    }
+    for (bool outer_first : {true, false}) {
+        CHECK(WallToolPaths::getRegionOrder({}, outer_first).empty());
+        CHECK(WallToolPaths::getRegionOrder({&inner, &remote}, outer_first).empty());
+        const auto constraints = WallToolPaths::getRegionOrder({&inner, &remote, &outer, &deep}, outer_first);
+        REQUIRE(constraints.size() == 2);
+        CHECK(constraints.count({outer_first ? &outer : &inner, outer_first ? &inner : &outer}) == 1);
+        CHECK(constraints.count({outer_first ? &inner : &deep, outer_first ? &deep : &inner}) == 1);
+    }
+}
+
+TEST_CASE("Dense Arachne ordering matches all neighboring junction pairs with variable widths",
+          "[Arachne][Regression]")
+{
+    // Repeatedly exit and re-enter negative and positive grid cells. A
+    // nearby line can become eligible only at a later, wider junction.
+    std::vector<ExtrusionLine> lines;
+    for (size_t i = 0; i < 8; ++i) {
+        auto &line = lines.emplace_back(i % 3, false);
+        for (int j = 0; j < 53; ++j) {
+            const Point p((j * 173931) % 2600000 - 1300000, int(i) * 710000 - 2550000 + (j * 397) % 10000);
+            line.junctions.emplace_back(p, (j == 50 && i % 2) ? 600000 : 240000, line.inset_idx);
+        }
+    }
+    std::vector<ExtrusionLine *> input;
+    for (ExtrusionLine &line : lines) input.push_back(&line);
+    for (bool outer_first : {true, false}) {
+        WallToolPaths::ExtrusionLineSet expected;
+        for (const auto &a : lines)
+            for (const auto &b : lines)
+                if (b.inset_idx == a.inset_idx + 1)
+                    for (const auto &p : a)
+                        for (const auto &q : b)
+                            if (shorter_then(p.p - q.p, coord_t((p.w + q.w) / 2 * 1.9f)))
+                                expected.emplace(outer_first ? &a : &b, outer_first ? &b : &a);
+        REQUIRE_FALSE(expected.empty());
+        const auto actual = WallToolPaths::getRegionOrder(input, outer_first);
+        REQUIRE(actual.size() == expected.size());
+        for (const auto &pair : expected) CHECK(actual.count(pair) == 1);
+    }
+}
+
 namespace {
 struct JunctionProbe : SkeletalTrapezoidation {
     using SkeletalTrapezoidation::SkeletalTrapezoidation;
@@ -109,7 +159,9 @@ TEST_CASE("Arachne rejects missing boundary junction storage", "[Arachne][Regres
     SECTION("Expired storage") {
         auto expired = std::make_shared<LineJunctions>();
         boundary->twin->data.setExtrusionJunctions(expired);
+        REQUIRE(boundary->twin->data.getExtrusionJunctions() == expired);
         expired.reset();
+        CHECK_FALSE(boundary->twin->data.getExtrusionJunctions());
     }
     CHECK_THROWS_AS(probe.connectJunctions(storage), InvalidArgument);
     CHECK_THROWS_WITH(probe.connectJunctions(storage), "Arachne junction cell has missing outgoing junctions");

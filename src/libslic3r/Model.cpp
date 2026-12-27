@@ -17,6 +17,7 @@
 #include "Utils.hpp"
 #include "Polygon.hpp"
 #include "SLA/SupportPoint.hpp"
+#include "Support/SupportFin.hpp"
 #include "TextureDisplacement.hpp"
 #include "libslic3r.h"
 #include "AABBTreeIndirect.hpp"
@@ -4275,15 +4276,22 @@ void ModelInstance::get_arrange_polygon(void *ap, const Slic3r::DynamicPrintConf
 
     // get per-object support extruders
     auto op = object->get_config_value<ConfigOptionBool>(config_global, "enable_support");
-    bool is_support_enabled = op && op->getBool();
-    if (is_support_enabled) {
-        auto op1 = object->get_config_value<ConfigOptionInt>(config_global, "support_filament");
-        auto op2 = object->get_config_value<ConfigOptionInt>(config_global, "support_interface_filament");
-        int extruder_id;
-        // id==0 means follow previous material, so need not be recorded
-        if (op1 && (extruder_id = op1->getInt()) > 0) ret.extrude_ids.push_back(extruder_id);
-        if (op2 && (extruder_id = op2->getInt()) > 0) ret.extrude_ids.push_back(extruder_id);
-    }
+    const bool is_support_enabled = op && op->getBool();
+    const ConfigOption *type = object->config.option("support_type");
+    if (!type) type = config_global.option("support_type");
+    const auto *automatic = object->get_config_value<ConfigOptionBool>(config_global, "support_stabilizing_fins");
+    const bool fin_only = type && type->getInt() == stFinAuto;
+    const bool fins = (fin_only ? is_support_enabled : automatic && automatic->value) || has_painted_support_fins(*object);
+    const auto *fin = object->get_config_value<ConfigOptionInt>(config_global, "support_fin_filament");
+    if (fins && fin && fin->value > 0)
+        ret.extrude_ids.push_back(fin->value);
+    const bool ordinary = !fin_only && is_support_enabled;
+    const auto append_slot = [&](const char *key) {
+        const auto *slot = object->get_config_value<ConfigOptionInt>(config_global, key);
+        if (slot && slot->value > 0) ret.extrude_ids.push_back(slot->value);
+    };
+    if (ordinary || (fins && (!fin || fin->value == 0))) append_slot("support_filament");
+    if (ordinary) append_slot("support_interface_filament");
 
     ret.extrude_ids.erase(std::unique(ret.extrude_ids.begin(), ret.extrude_ids.end()), ret.extrude_ids.end());
     if (ret.extrude_ids.empty()) //the default extruder
@@ -4668,6 +4676,7 @@ void remap_model_filament_configs(Model &model, const std::map<int, int> &slots,
         remap_feature_filaments(config, slots);
         remap_filament_option(config, "support_filament", slots);
         remap_filament_option(config, "support_interface_filament", slots);
+        remap_filament_option(config, "support_fin_filament", slots);
         if (include_extruder)
             remap_filament_option(config, "extruder", slots);
     };

@@ -69,6 +69,7 @@
 #include "Jobs/Job.hpp"
 #include "Jobs/Worker.hpp"
 #include "libslic3r/ThermoelasticSectionPreview.hpp"
+#include "libslic3r/ThermalCurl.hpp"
 #include "libslic3r/ThermoelasticGCodeSections.hpp"
 #include <iterator>
 #include "libslic3r/GCode/GCodeProcessor.hpp"
@@ -791,11 +792,14 @@ static std::string to_string(libvgcode::EGCodeExtrusionRole role)
     case libvgcode::EGCodeExtrusionRole::SmoothOuterWall:          { return _u8L("Smooth outer wall"); }
     case libvgcode::EGCodeExtrusionRole::NonplanarInterlockingWall:{ return _u8L("Interlocking inner wall"); }
     case libvgcode::EGCodeExtrusionRole::ShrinkageCompensation:   { return _u8L("Shrinkage compensation"); }
+    case libvgcode::EGCodeExtrusionRole::LSeam:                   { return _u8L("L-seam"); }
+    case libvgcode::EGCodeExtrusionRole::ScarfSeam:               { return _u8L("Scarf seam"); }
+    case libvgcode::EGCodeExtrusionRole::ZContouredTop:           { return _u8L("Z-contoured top surface"); }
     default:                                                       { return _u8L("Unknown"); }
     }
 }
 
-void GCodeViewer::SequentialView::Marker::render_position_window(const libvgcode::Viewer* viewer, int canvas_width, int canvas_height, const libvgcode::EViewType& view_type)
+void GCodeViewer::SequentialView::Marker::render_position_window(const libvgcode::Viewer* viewer, int canvas_width, int canvas_height, const libvgcode::EViewType& view_type, ThermalUnit unit)
 {
     static bool properties_shown = false;
     
@@ -866,8 +870,10 @@ void GCodeViewer::SequentialView::Marker::render_position_window(const libvgcode
                 break;
             case libvgcode::EViewType::ThermalStress: {
                 const std::string detail = is_extrusion && std::isfinite(vertex.thermal_stress_mpa) && vertex.thermal_stress_mpa >= 0.f ?
-                    GUI::format(_u8L("Static tensile stress: %1% MPa"), vertex.thermal_stress_mpa) :
-                    _u8L("Thermal stress unavailable");
+                    GUI::format(unit == ThermalUnit::Curvature ? _u8L("Upward curvature: %1% 1/m") :
+                                unit == ThermalUnit::Force ? _u8L("Bed load: %1% N") : _u8L("Tensile stress: %1% MPa"),
+                                vertex.thermal_stress_mpa) :
+                    _u8L("No thermal sample");
                 snprintf(detail_buf, sizeof(detail_buf), "%s", detail.c_str());
                 break;
             }
@@ -1295,7 +1301,7 @@ static size_t utf8_offset(const std::string& str, size_t count)
 }
 
 //BBS: GUI refactor: move to right
-void GCodeViewer::SequentialView::GCodeWindow::render(float top, float bottom, float right, uint64_t curr_line_id) const
+float GCodeViewer::SequentialView::GCodeWindow::render(float top, float bottom, float right, uint64_t curr_line_id) const
 {
     // Orca: truncate long lines(>55 characters), add "..." at the end
     auto update_lines = [this](uint64_t start_id, uint64_t end_id) {
@@ -1352,7 +1358,7 @@ void GCodeViewer::SequentialView::GCodeWindow::render(float top, float bottom, f
     static const ImVec4 COMMENT_COLOR        = { 0.7f, 0.7f, 0.7f, 1.0f };
 
     if (!wxGetApp().show_gcode_window() || m_filename.empty() || m_lines_ends.empty() || curr_line_id == 0)
-        return;
+        return 0.f;
 
     // window height
     const float wnd_height = bottom - top - 6.f * m_scale;
@@ -1361,21 +1367,19 @@ void GCodeViewer::SequentialView::GCodeWindow::render(float top, float bottom, f
     const float text_height = ImGui::CalcTextSize("0").y;
     const ImGuiStyle& style = ImGui::GetStyle();
     if (wnd_height < text_height + 2.f * style.WindowPadding.y)
-        return;
+        return 0.f;
     const uint64_t lines_count = std::min<uint64_t>(m_lines_ends.size(),
         static_cast<uint64_t>((wnd_height - 2.0f * style.WindowPadding.y + style.ItemSpacing.y) / (text_height + style.ItemSpacing.y)));
 
     if (lines_count == 0)
-        return;
+        return 0.f;
 
-    // visible range
+    // G-code line ids start at one; m_lines_ends[id - 1] is the end of
+    // that line. A tall panel or a very short file must never request id 0.
     const uint64_t half_lines_count = lines_count / 2;
-    uint64_t start_id = (curr_line_id >= half_lines_count) ? curr_line_id - half_lines_count : 0;
-    uint64_t end_id = start_id + lines_count - 1;
-    if (end_id >= static_cast<uint64_t>(m_lines_ends.size())) {
-        end_id = static_cast<uint64_t>(m_lines_ends.size()) - 1;
-        start_id = end_id - lines_count + 1;
-    }
+    const uint64_t start_id = std::min<uint64_t>(curr_line_id > half_lines_count ? curr_line_id - half_lines_count : 1,
+                                                 m_lines_ends.size() - lines_count + 1);
+    const uint64_t end_id = start_id + lines_count - 1;
 
     // updates list of lines to show, if needed
     if (m_selected_line_id != curr_line_id || m_last_lines_size != end_id - start_id + 1) {
@@ -1386,7 +1390,7 @@ void GCodeViewer::SequentialView::GCodeWindow::render(float top, float bottom, f
         catch (...)
         {
             BOOST_LOG_TRIVIAL(error) << "Error while loading from file " << m_filename << ". Cannot show G-code window.";
-            return;
+            return 0.f;
         }
         *const_cast<uint64_t*>(&m_selected_line_id) = curr_line_id;
         *const_cast<size_t*>(&m_last_lines_size) = m_lines.size();
@@ -1491,8 +1495,10 @@ void GCodeViewer::SequentialView::GCodeWindow::render(float top, float bottom, f
         }
     }
 
+    const float panel_left = ImGui::GetWindowPos().x;
     imgui.end();
     ImGui::PopStyleVar();
+    return panel_left;
 }
 
 void GCodeViewer::SequentialView::GCodeWindow::stop_mapping_file()
@@ -1515,19 +1521,18 @@ void GCodeViewer::SequentialView::render_marker(const bool has_render_path, int 
     }
 }
 
-void GCodeViewer::SequentialView::render_overlay(const bool has_render_path, float legend_height, const libvgcode::Viewer* viewer, uint32_t gcode_id, int canvas_width, int canvas_height, int right_margin, const libvgcode::EViewType& view_type)
+void GCodeViewer::SequentialView::render_overlay(const bool has_render_path, float legend_height, const libvgcode::Viewer* viewer, uint32_t gcode_id, int canvas_width, int canvas_height, int right_margin, const libvgcode::EViewType& view_type, ThermalUnit unit)
 {
-    if (has_render_path && m_show_marker)
-        marker.render_position_window(viewer, canvas_width, canvas_height, view_type);
-
-    //float bottom = wxGetApp().plater()->get_current_canvas3D()->get_canvas_size().get_height();
-    // BBS
-#if 0
-    if (wxGetApp().is_editor())
-        bottom -= wxGetApp().plater()->get_view_toolbar().get_height();
-#endif
-    if (has_render_path)
-        gcode_window.render(legend_height + 2, std::max(10.f, (float)canvas_height - 40), (float)canvas_width - (float)right_margin, gcode_id);
+    if (!has_render_path || canvas_height <= 0) return;
+    const float left = gcode_window.render(legend_height + 2, std::max(10.f, float(canvas_height) - 40),
+                                           float(canvas_width - right_margin), gcode_id);
+    // A long G-code comment can extend across the normal readout position.
+    // Centre the readout in the free column while the code is visible.
+    if (m_show_marker && viewer) {
+        // Keep the position stable as line lengths change during playback.
+        const int free_width = left > 0.f ? std::min(int(left), canvas_width / 2) : canvas_width;
+        marker.render_position_window(viewer, free_width, canvas_height, view_type, unit);
+    }
 }
 
 GCodeViewer::GCodeViewer()
@@ -1712,7 +1717,6 @@ void GCodeViewer::pick_view_type(libvgcode::EViewType type)
 {
     m_fold = false;
     select_view_type(type);
-    reset_visible(type);
     // ORCA: remember the pick so the "Last used" preview default can restore it
     const std::string view_type_name = view_type_to_config_name(type);
     if (!view_type_name.empty())
@@ -2124,6 +2128,13 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
     // send data to the viewer
     m_viewer.reset_default_extrusion_roles_colors();
     m_viewer.load(std::move(data));
+    if (m_thermal_analysis.curl && m_thermal_analysis.curl->state == ThermalCurl::Result::State::Ready) {
+        // Preserve the optional full 3-D result across field changes. Do not
+        // read the live processor's move vectors from the render thread.
+        m_static_thermal_stress = gcode_result.thermal_stress_mpa;
+        m_thermal_field = ThermalField::LayerStress;
+        m_viewer.set_thermal_stress_samples(m_thermal_analysis.curl->stress_mpa);
+    }
 
     // Belt printers: libvgcode labels a layer with the height of its toolpaths, which
     // on a tilted layer is wherever its last extrusion happened to end, and the layer
@@ -2196,7 +2207,9 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
             libvgcode::EGCodeExtrusionRole::StaggeredPerimeter,
             libvgcode::EGCodeExtrusionRole::SmoothOuterWall,
             libvgcode::EGCodeExtrusionRole::NonplanarInterlockingWall,
-            libvgcode::EGCodeExtrusionRole::ShrinkageCompensation
+            libvgcode::EGCodeExtrusionRole::ShrinkageCompensation,
+            libvgcode::EGCodeExtrusionRole::LSeam, libvgcode::EGCodeExtrusionRole::ScarfSeam,
+            libvgcode::EGCodeExtrusionRole::ZContouredTop
             });
     m_paths_bounding_box = BoundingBoxf3(libvgcode::convert(bbox[0]).cast<double>(), libvgcode::convert(bbox[1]).cast<double>());
     m_max_bounding_box = m_paths_bounding_box;
@@ -2224,6 +2237,15 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
     m_last_result_id = gcode_result.id;
     m_last_belt_show_designed = m_belt_show_designed;
     m_gcode_result = &gcode_result;
+    // Snapshot only arc lengths, not the per-layer mass history. The processor
+    // resolves instances even when a shell prints outside its object comments.
+    m_top_paths.clear();
+    const auto &plate = gcode_result.plate_mass;
+    if (plate.curved_top_length > 0. || plate.contoured_top_length > 0.) {
+        m_top_paths.push_back({{}, -1, plate.curved_top_length, plate.contoured_top_length});
+        for (const auto &object : gcode_result.object_masses)
+            m_top_paths.push_back({object.name, object.instance, object.curved_top_length, object.contoured_top_length});
+    }
     m_move_type_counts.fill(0);
     for (auto& move_type_times : m_move_type_times)
         move_type_times.fill(0.0f);
@@ -2390,6 +2412,7 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
 
 void GCodeViewer::load_as_preview(libvgcode::GCodeInputData&& data)
 {
+    m_top_paths.clear();
     m_loaded_as_preview = true;
     m_gcode_result = nullptr;
     m_last_result_id = -1;
@@ -2397,6 +2420,10 @@ void GCodeViewer::load_as_preview(libvgcode::GCodeInputData&& data)
     m_learned_timing_status.clear();
     m_learned_timing_context.clear();
     m_thermal_analysis = {};
+    m_cooling_comparison = {};
+    m_thermal_request = ThermalRequest::Idle;
+    m_static_thermal_stress.clear();
+    m_thermal_field = ThermalField::Static;
     m_section_layer_analysis.reset();
     m_analysis_source_filename.clear();
     m_analysis_source_moves = 0;
@@ -2469,6 +2496,102 @@ void GCodeViewer::set_learned_timing(unsigned int result_id, const std::string &
     m_learned_timing_context = std::move(context);
 }
 
+void GCodeViewer::request_thermal_preview(bool compare)
+{
+    auto *plater = wxGetApp().plater();
+    if (!plater || !m_gcode_result || m_analysis_source_moves == 0 ||
+        (plater->only_gcode_mode() && !plater->gcode_settings_loaded()) ||
+        !plater->get_ui_job_worker().is_idle() || plater->is_background_process_slicing())
+        return;
+
+    // This also works for a completed slice without automatic mitigation.
+    // Snapshot the current print, not the subsequently selected presets.
+    m_thermal_request = ThermalRequest::Pending;
+    const auto id = m_last_result_id;
+    const auto file = m_analysis_source_filename;
+    std::optional<ThermalCurl::CoolingTrial> trial;
+    if (compare && m_cooling_comparison.match_final_temperatures) {
+        trial.emplace();
+        trial->matched_cooldown_minutes = m_cooling_comparison.matched_cooldown_minutes;
+    } else if (compare) {
+        trial.emplace();
+        if (m_cooling_comparison.air_c > 0.f) trial->chamber_c = m_cooling_comparison.air_c;
+        trial->ignore_part_fan = m_cooling_comparison.ignore_part_fan;
+        trial->ignore_enclosure_fans = m_cooling_comparison.ignore_enclosure_fans;
+        trial->hold_chamber_after_print = m_cooling_comparison.hold_chamber_after_print;
+        if (m_cooling_comparison.bed_half_minutes > 0.f)
+            trial->bed_half_minutes = m_cooling_comparison.bed_half_minutes;
+        if (!trial->hold_chamber_after_print && m_cooling_comparison.chamber_half_minutes > 0.f)
+            trial->chamber_half_minutes = m_cooling_comparison.chamber_half_minutes;
+    }
+    plater->CallAfter([plater, id, file, trial] {
+        if (wxGetApp().is_closing() || plater->IsBeingDeleted() || wxGetApp().IsScheduledForDestruction(plater)) return;
+        auto *canvas = plater->get_preview_canvas3D();
+        if (!canvas) return;
+        auto &viewer = canvas->get_gcode_viewer();
+        if (viewer.m_last_result_id != id || viewer.m_analysis_source_filename != file) return;
+        auto &plates = plater->get_partplate_list();
+        auto *source = plates.get_current_slice_result();
+        viewer.m_thermal_request = ThermalRequest::Idle;
+        if (!source || source != viewer.m_gcode_result || !plater->get_ui_job_worker().is_idle() ||
+            plater->is_background_process_slicing()) return;
+        try {
+            ThermalCurl::PreviewTask task;
+            {
+                std::unique_lock<std::mutex> lock(source->result_mutex, std::try_to_lock);
+                if (!lock || source->id != id || source->filename != file) return;
+                task = ThermalCurl::prepare_preview(*source, plates.get_current_fff_print().full_print_config(), {}, trial);
+            }
+            auto outcome = std::make_shared<ThermalCurl::Result>();
+            wxWeakRef<Plater> alive(plater);
+            const bool queued = queue_job(plater->get_ui_job_worker(),
+                [task = std::move(task), outcome](Job::Ctl &ctl) {
+                    const auto status = _u8L("Estimating layer stress and cooling after printing");
+                    // The job indicator is dismissed only at 100%, even on exceptions or cancellation.
+                    ScopeGuard finish([&] { ctl.update_status(100, status); });
+                    ctl.update_status(0, status);
+                    int last = 0;
+                    *outcome = task([&ctl] {
+                        if (ctl.was_canceled()) throw std::runtime_error("Thermal preview canceled.");
+                    }, [&](int percent) {
+                        if (percent > last) {
+                            ctl.update_status(percent, status);
+                            last = percent;
+                        }
+                    });
+                },
+                [alive, outcome, id, file, compare = trial.has_value()](bool canceled, std::exception_ptr &error) {
+                    const bool failed = bool(error);
+                    error = nullptr;
+                    if (!alive || wxGetApp().is_closing() || alive->IsBeingDeleted() ||
+                        wxGetApp().IsScheduledForDestruction(alive.get())) return;
+                    auto *target = alive->get_preview_canvas3D();
+                    if (!target) return;
+                    auto &v = target->get_gcode_viewer();
+                    if (v.m_last_result_id != id || v.m_analysis_source_filename != file ||
+                        v.m_thermal_request != ThermalRequest::Pending) return;
+                    v.m_thermal_request = canceled ? ThermalRequest::Canceled : failed ? ThermalRequest::Failed : ThermalRequest::Idle;
+                    if (!canceled && !failed && compare) {
+                        v.m_cooling_comparison.trace = outcome;
+                        v.m_cooling_comparison.reveal_result = true;
+                    } else if (!canceled && !failed) {
+                        v.m_thermal_analysis.curl = outcome;
+                        if (outcome->state == ThermalCurl::Result::State::Ready && !v.m_section_layer_analysis) {
+                            v.m_thermal_field = ThermalField::LayerStress;
+                            v.m_viewer.set_thermal_stress_samples(outcome->stress_mpa);
+                        }
+                    }
+                    target->set_as_dirty();
+                    target->request_extra_frame();
+                });
+            viewer.m_thermal_request = queued ? ThermalRequest::Pending : ThermalRequest::Failed;
+        } catch (const std::exception &) {
+            viewer.m_thermal_request = ThermalRequest::Failed;
+        }
+        canvas->set_as_dirty();
+    });
+}
+
 void GCodeViewer::request_section_layer_analysis(unsigned processor_layer_id, Thermoelastic::GCodeSectionScenario scenario)
 {
     // This is a processor layer ID, not libvgcode's compacted display layer.
@@ -2500,7 +2623,9 @@ void GCodeViewer::request_section_layer_analysis(unsigned processor_layer_id, Th
             queue_job(
                 plater->get_ui_job_worker(),
                 [source, outcome, processor_layer_id, scenario](Job::Ctl& ctl) {
-                    ctl.update_status(0, _u8L("Analyzing selected-layer mechanical stress"));
+                    const auto status = _u8L("Analyzing selected-layer mechanical stress");
+                    ScopeGuard finish([&] { ctl.update_status(100, status); });
+                    ctl.update_status(0, status);
                     *outcome = Thermoelastic::preview_section_layer(
                         *source, processor_layer_id, scenario, 2000000, 2000000, 200000, {},
                         [&ctl](unsigned geometry_level, unsigned basis_run) {
@@ -2571,12 +2696,14 @@ bool GCodeViewer::set_section_layer_analysis(unsigned int result_id,
         analysis.samples.clear();
     auto published = std::make_unique<Thermoelastic::SectionLayerPreview>(std::move(analysis));
     m_viewer.set_thermal_stress_samples(values);
+    m_thermal_field = ThermalField::Static;
     m_section_layer_analysis = std::move(published);
     return true;
 }
 
 void GCodeViewer::reset()
 {
+    m_top_paths.clear();
     // BBS: should also reset the result id
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": current result id %1% ")%m_last_result_id;
     m_last_result_id = -1;
@@ -2585,6 +2712,10 @@ void GCodeViewer::reset()
     m_learned_timing_status.clear();
     m_learned_timing_context.clear();
     m_thermal_analysis = {};
+    m_cooling_comparison = {};
+    m_thermal_request = ThermalRequest::Idle;
+    m_static_thermal_stress.clear();
+    m_thermal_field = ThermalField::Static;
     m_section_layer_analysis.reset();
     m_analysis_source_filename.clear();
     m_analysis_source_moves = 0;
@@ -3326,7 +3457,9 @@ void GCodeViewer::set_clipping_plane(const ClippingPlane& plane)
 
 void GCodeViewer::render_overlay(int canvas_width, int canvas_height, int right_margin)
 {
-    if (m_viewer.get_extrusion_roles().empty())
+    auto *canvas = wxGetApp().plater()->get_current_canvas3D();
+    const bool empty = m_viewer.get_extrusion_roles().empty();
+    if (empty && (!canvas || !canvas->has_clearance_samples()))
         return;
 
     // Notifications share the right-hand column. Reserve their measured height
@@ -3338,13 +3471,20 @@ void GCodeViewer::render_overlay(int canvas_width, int canvas_height, int right_
         std::max(0, sequential_view_height(overlay_height) - 40) : canvas_height;
     float legend_height = 0.0f;
     render_legend(legend_height, canvas_width, legend_available_height, right_margin);
+    if (empty) return;
 
     if (m_user_mode != wxGetApp().get_mode()) {
         update_by_mode(wxGetApp().get_mode());
         m_user_mode = wxGetApp().get_mode();
     }
 
-    m_sequential_view.render_overlay(!m_no_render_path, legend_height, &m_viewer, m_viewer.get_current_vertex().gcode_id, canvas_width, sequential_view_height(overlay_height), right_margin * m_scale, m_viewer.get_view_type());
+    // A rejected path has no G-code line. Keep the code panel usable, but
+    // don't cover the highlighted hit with an unrelated live XYZ readout.
+    const auto *position_viewer = canvas && canvas->inspecting_clearance_sample() ? nullptr : &m_viewer;
+    m_sequential_view.render_overlay(!m_no_render_path, legend_height, position_viewer, m_viewer.get_current_vertex().gcode_id,
+                                     canvas_width, sequential_view_height(overlay_height), right_margin * m_scale,
+                                     m_viewer.get_view_type(), showing_pull() ? ThermalUnit::Force :
+                                     showing_curvature() ? ThermalUnit::Curvature : ThermalUnit::Stress);
 
 #if VGCODE_ENABLE_COG_AND_TOOL_MARKERS
     if (is_legend_shown()) {
@@ -4706,11 +4846,12 @@ void GCodeViewer::update_solid_model_colors(const libvgcode::Interval& whole_lay
     };
     const std::initializer_list<Role> walls = { Role::ExternalPerimeter, Role::Perimeter, Role::OverhangPerimeter };
     const std::initializer_list<Role> tower_role = { Role::WipeTower };
-    const std::initializer_list<Role> up_faces = { Role::TopSolidInfill };
+    const std::initializer_list<Role> up_faces = { Role::TopSolidInfill, Role::NonplanarSurface, Role::ZContouredTop };
     // a face that points down above the first layer is printed over air or over a support
     const std::initializer_list<Role> down_faces = { Role::BridgeInfill, Role::BottomSurface };
     const std::initializer_list<Role> infill = { Role::InternalInfill, Role::SolidInfill, Role::TopSolidInfill, Role::BottomSurface,
-                                                 Role::BridgeInfill, Role::InternalBridgeInfill, Role::Ironing };
+                                                 Role::BridgeInfill, Role::InternalBridgeInfill, Role::Ironing,
+                                                 Role::NonplanarSurface, Role::ZContouredTop };
     for (size_t n = 0; n < volumes.size(); ++n) {
         const GLVolume* volume = volumes[n];
         const bool tower = dynamic_cast<const GLWipeTowerVolume*>(volume) != nullptr;
@@ -5325,9 +5466,166 @@ void GCodeViewer::render_legend_color_arr_recommen(float window_padding)
     ImGui::PopStyleVar(1);
 }
 
+// A single extrusion can span the full width of the part. The per-move
+// colour is a maximum; this inset preserves the spatial variation beneath it.
+template<class ValueAt>
+static void thermal_footprint(const ThermalCurl::Result &trace, const libvgcode::Palette &palette,
+                              GCodeViewer::ThermalUnit unit, double peak, bool contacts, ValueAt value_at)
+{
+    using Unit = GCodeViewer::ThermalUnit;
+    if (palette.empty() || !ImGui::CollapsingHeader(
+            contacts ? _u8L("Support contact map").c_str() : _u8L("Footprint map").c_str(),
+            contacts ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None)) return;
+    const auto display = [](double v) { return std::round(100. * v) / 100.; };
+    const auto scale = GUI::format(unit == Unit::Force ? _u8L("Peak cell load: 0–%1% N") :
+                                   unit == Unit::Curvature ? _u8L("Peak curvature: 0–%1% 1/m") :
+                                                            _u8L("Peak through thickness: 0–%1% MPa"), display(peak));
+    ImGui::TextUnformatted(scale.c_str());
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    const float step = std::min(ImGui::GetContentRegionAvail().x / trace.map_cols,
+                                11.f * ImGui::GetFontSize() / trace.map_rows);
+    if (step <= 0.f) return;
+    ImGui::Dummy({step * trace.map_cols, step * trace.map_rows});
+    if (!ImGui::IsItemVisible()) return;
+    auto *draw = ImGui::GetWindowDrawList();
+    const auto mouse = ImGui::GetMousePos();
+    const bool hovered = ImGui::IsItemHovered();
+    for (int row = 0; row < trace.map_rows; ++row) {
+        for (int col = 0; col < trace.map_cols; ++col) {
+            const float value = value_at(row * trace.map_cols + col);
+            if (value < 0.f) continue;
+            const double fraction = peak > 0. ? std::min(value / peak, 1.) : 0.;
+            const auto &c = palette[size_t(std::round(fraction * (palette.size() - 1)))];
+            const float x = start.x + col * step, y = start.y + (trace.map_rows - row - 1) * step;
+            draw->AddRectFilled({x, y}, {x + step, y + step}, IM_COL32(c[0], c[1], c[2], 255));
+            if (hovered && x <= mouse.x && mouse.x < x + step && y <= mouse.y && mouse.y < y + step) {
+                const double px = display(trace.map_x_mm + (col + .5) * trace.map_pitch_mm);
+                const double py = display(trace.map_y_mm + (row + .5) * trace.map_pitch_mm);
+                const auto label = GUI::format(unit == Unit::Force ? _u8L("X %1%, Y %2% mm: %3% N") :
+                                               unit == Unit::Curvature ? _u8L("X %1%, Y %2% mm: %3% 1/m") :
+                                                                        _u8L("X %1%, Y %2% mm: %3% MPa"),
+                                               px, py, display(value));
+                ImGui::SetTooltip("%s", label.c_str());
+            }
+        }
+    }
+}
+
+void GCodeViewer::render_cooling_comparison()
+{
+    if (!ImGui::CollapsingHeader(_u8L("Compare cooling").c_str())) return;
+    auto &imgui = *wxGetApp().imgui();
+    if (m_thermal_request == ThermalRequest::Pending) {
+        imgui.text(_u8L("Comparing cooling estimates…"));
+        return;
+    }
+    const auto &base = *m_thermal_analysis.curl;
+    auto &trial = m_cooling_comparison;
+    const auto display = [](double value) { return std::round(value * 100.) / 100.; };
+    const auto *layer = m_viewer.get_vertices_count() ? base.layer_at_move(m_viewer.get_current_vertex().source_move_id) : nullptr;
+    imgui.text(_u8L("Preview only. Colors show the original print."));
+    if (layer)
+        imgui.text(GUI::format(_u8L("Estimated chamber air on this layer: %1% °C"), display(layer->chamber_c)));
+    bool edited = false;
+    if (base.cooldown_minutes > 0.) {
+        edited = imgui.checkbox(_L("Match final bed and chamber temperatures"), trial.match_final_temperatures);
+        if (edited && trial.match_final_temperatures && trial.matched_cooldown_minutes == 0.f)
+            trial.matched_cooldown_minutes = float(base.cooldown_minutes <= 120. ? 2. * base.cooldown_minutes : .5 * base.cooldown_minutes);
+    }
+    if (trial.match_final_temperatures) {
+        imgui.text_wrapped(_L("Change only the cooldown duration. The part can still end at a different temperature."), ImGui::GetContentRegionAvail().x);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.f);
+        edited |= ImGui::InputFloat(_u8L("Trial cooldown (min)").c_str(), &trial.matched_cooldown_minutes, 1.f, 5.f, "%.1f");
+    } else {
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.f);
+        edited |= ImGui::InputFloat(_u8L("Trial chamber air (°C)").c_str(), &trial.air_c, 1.f, 5.f, "%.1f");
+        imgui.text(_u8L("Use 0 to keep the original temperatures."));
+        if (base.used_part_fan)
+            edited |= imgui.checkbox(_L("Ignore local part cooling"), trial.ignore_part_fan);
+        if (base.used_circulation)
+            edited |= imgui.checkbox(_L("Ignore enclosure fan effects"), trial.ignore_enclosure_fans);
+        if (base.cooldown_minutes > 0.) {
+            edited |= imgui.checkbox(_L("Hold chamber air temperature after printing"), trial.hold_chamber_after_print);
+            imgui.text_wrapped(_L("Cooldown half-time is the time to halve the difference from room temperature."), ImGui::GetContentRegionAvail().x);
+            imgui.text(_u8L("Use 0 to keep the original cooling rate."));
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.f);
+            edited |= ImGui::InputFloat(_u8L("Bed half-time (min)").c_str(), &trial.bed_half_minutes, 1.f, 5.f, "%.1f");
+            if (!trial.hold_chamber_after_print) {
+                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.f);
+                edited |= ImGui::InputFloat(_u8L("Chamber half-time (min)").c_str(), &trial.chamber_half_minutes, 1.f, 5.f, "%.1f");
+            }
+        }
+    }
+    if (edited) {
+        trial.trace.reset();
+        trial.reveal_result = false;
+        m_thermal_request = ThermalRequest::Idle;
+    }
+    if (trial.match_final_temperatures) {
+        if (!(trial.matched_cooldown_minutes >= 1.f && trial.matched_cooldown_minutes <= 240.f)) {
+            imgui.text(_u8L("Enter a cooldown duration from 1 to 240 minutes."));
+            return;
+        }
+    } else {
+        if (!(trial.air_c >= 0.f && trial.air_c <= 150.f)) {
+            imgui.text(_u8L("Enter a temperature from 0 to 150 °C."));
+            return;
+        }
+        const auto valid_minutes = [](float minutes) { return minutes >= 0.f && minutes <= 240.f; };
+        if (!valid_minutes(trial.bed_half_minutes) || (!trial.hold_chamber_after_print && !valid_minutes(trial.chamber_half_minutes))) {
+            imgui.text(_u8L("Enter a cooling half-time from 0 to 240 minutes."));
+            return;
+        }
+        if (trial.air_c == 0.f && !trial.ignore_part_fan && !trial.ignore_enclosure_fans && !trial.hold_chamber_after_print &&
+            trial.bed_half_minutes == 0.f && trial.chamber_half_minutes == 0.f) return;
+    }
+    if (imgui.button(_L("Compare estimates"))) request_thermal_preview(true);
+    if (m_thermal_request == ThermalRequest::Failed ||
+        (trial.trace && trial.trace->state != ThermalCurl::Result::State::Ready)) {
+        imgui.text(_u8L("The cooling comparison could not be calculated."));
+        return;
+    }
+    if (!trial.trace) return;
+    const auto &other = *trial.trace;
+    imgui.text(_u8L("Original / trial peaks"));
+    if (layer) {
+        if (const auto *at = other.layer_at_move(layer->first_move)) {
+            imgui.text(GUI::format(_u8L("Layer stress: %1% / %2% MPa"), display(layer->peak_mpa), display(at->peak_mpa)));
+            if (layer->has_bed_load && at->has_bed_load)
+                imgui.text(GUI::format(_u8L("Layer bed load: %1% / %2% N"), display(layer->peak_pull_n), display(at->peak_pull_n)));
+        }
+    }
+    if (base.support_p90_per_m >= 0. && other.support_p90_per_m >= 0.)
+        imgui.text(GUI::format(_u8L("Support curvature P90: %1% / %2% 1/m"),
+                               display(base.support_p90_per_m), display(other.support_p90_per_m)));
+    if (base.peak.has_bed_load && other.peak.has_bed_load)
+        imgui.text(GUI::format(_u8L("Bed load during printing: %1% / %2% N"), display(base.peak.peak_pull_n), display(other.peak.peak_pull_n)));
+    if (base.cooldown_minutes > 0.) {
+        if (base.cooldown.has_bed_load && other.cooldown.has_bed_load)
+            imgui.text(GUI::format(_u8L("Bed load during cooldown: %1% / %2% N"), display(base.cooldown.peak_pull_n), display(other.cooldown.peak_pull_n)));
+        // TRN: Original and trial durations and boundary temperatures, in that order.
+        imgui.text(GUI::format(_u8L("Cooldown duration: %1% / %2% min"), display(base.cooldown_minutes), display(other.cooldown_minutes)));
+        imgui.text(GUI::format(_u8L("Final chamber air: %1% / %2% °C"), display(base.cooldown_final_air_c), display(other.cooldown_final_air_c)));
+        imgui.text(GUI::format(_u8L("Final bed temperature: %1% / %2% °C"), display(base.cooldown_final_bed_c), display(other.cooldown_final_bed_c)));
+        if (other.cooldown_final_air_c > base.cooldown_final_air_c + 0.1 ||
+            other.cooldown_final_bed_c > base.cooldown_final_bed_c + 0.1)
+            imgui.text_wrapped(_L("The trial ends warmer. Loads may rise as cooling continues."), ImGui::GetContentRegionAvail().x);
+    }
+    // Reveal the comparison once. Subsequent layer changes must not fight the user's scroll.
+    if (trial.reveal_result) {
+        trial.reveal_result = false;
+        if (!ImGui::IsItemVisible()) {
+            ImGui::SetScrollHereY(.85f);
+            wxGetApp().plater()->get_preview_canvas3D()->request_extra_frame();
+        }
+    }
+}
+
 void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canvas_height, int right_margin)
 {
-    if (!is_legend_shown() || canvas_height <= 0)
+    // A collision can stop export before there is any G-code to navigate.
+    const bool empty = m_viewer.get_extrusion_roles().empty();
+    if ((!is_legend_shown() && !empty) || canvas_height <= 0)
         return;
 
     ImGuiWrapper& imgui = *wxGetApp().imgui();
@@ -5346,9 +5644,18 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     ImGui::PushStyleColor(ImGuiCol_Border, {1, 0, 0, 0});
     ImGui::SetNextWindowBgAlpha(0.8f);
     const float max_height = 0.75f * static_cast<float>(canvas_height);
+    const float window_padding = 4.0f * m_scale;
+    const float controls_indent = 3.f * window_padding;
     const float child_height = 0.3333f * max_height;
     ImGui::SetNextWindowSizeConstraints({ 0.0f, 0.0f }, { -1.0f, max_height });
     imgui.begin(std::string("Legend"), ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove);
+    if (empty) {
+        wxGetApp().plater()->get_current_canvas3D()->render_clearance_controls(controls_indent);
+        imgui.end();
+        ImGui::PopStyleColor(7);
+        ImGui::PopStyleVar(2);
+        return;
+    }
 
     enum class EItemType : unsigned char
     {
@@ -5376,7 +5683,6 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     bool imperial_units = wxGetApp().app_config->get("use_inches") == "1";
     ImDrawList* draw_list = ImGui::GetWindowDrawList();
     ImVec2 pos_rect = ImGui::GetCursorScreenPos();
-    float window_padding = 4.0f * m_scale;
 
     auto format_compact_count = [](unsigned long long value) {
         static constexpr const char* suffixes[] = { "", "K", "M", "B", "T", "P", "E" };
@@ -5739,19 +6045,59 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     // Visibility is independent of the selected nozzle/gantry asset and of
     // the position readout. Missing preferences preserve the existing default.
     bool show_tool_model = get_app_config()->get("preview_show_tool_model") != "0";
-    ImGui::Dummy({ window_padding, 0.0f });
-    ImGui::SameLine();
+    ImGui::Indent(controls_indent);
     if (imgui.checkbox(_L("Show nozzle/toolhead"), show_tool_model)) {
         get_app_config()->set("preview_show_tool_model", show_tool_model ? "1" : "0");
         wxGetApp().plater()->get_current_canvas3D()->set_as_dirty();
         wxGetApp().plater()->get_current_canvas3D()->request_extra_frame();
     }
+    auto *preview = wxGetApp().plater()->get_current_canvas3D();
+    if (curr_view_type == libvgcode::EViewType::FeatureType && !m_top_paths.empty()) {
+        const auto distance = [&](double mm) {
+            // A short but real patch shouldn't read as zero.
+            const double unit = imperial_units ? 0.01 * GizmoObjectManipulation::in_to_mm : 1.;
+            return mm > 0. && mm < unit ? "<" + format_distance(unit) : format_distance(mm);
+        };
+        const auto lengths = [&](const TopPaths &paths) {
+            // TRN: Lengths of extruding toolpaths, with units. A projected top stays on its native layer.
+            return GUI::format(_u8L("Curved tops: %1% · Z contours: %2%"),
+                               distance(paths.curved), distance(paths.contoured));
+        };
+        const auto totals = lengths(m_top_paths.front());
+        const bool expanded = m_top_paths.size() > 1 &&
+                              ImGui::TreeNodeEx("##top_paths", ImGuiTreeNodeFlags_None, "%s", totals.c_str());
+        if (m_top_paths.size() == 1)
+            imgui.text(totals);
+        if (!expanded && ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", _u8L("Total path lengths in the G-code. Curved tops use scheduled shell layers. Z contours adjust the height of ordinary top paths.").c_str());
+        if (expanded) {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 17.f * ImGui::GetFontSize());
+            for (size_t i = 1; i < m_top_paths.size(); ++i) {
+                const auto &paths = m_top_paths[i];
+                // TRN: %1% is the object name; %2% identifies the copy in the project.
+                imgui.text(GUI::format(_u8L("%1% (instance %2%)"), paths.name, paths.instance + 1));
+                imgui.text(lengths(paths));
+            }
+            ImGui::PopTextWrapPos();
+            ImGui::TreePop();
+        }
+    } else if (curr_view_type == libvgcode::EViewType::FeatureType && preview->has_clearance_samples()) {
+        const auto &roles = m_viewer.get_extrusion_roles();
+        if (std::none_of(roles.begin(), roles.end(), [](auto role) {
+                return role == libvgcode::EGCodeExtrusionRole::NonplanarSurface ||
+                       role == libvgcode::EGCodeExtrusionRole::ZContouredTop;
+            }))
+            imgui.text(_L("No curved top paths in this G-code."));
+    }
+    ImGui::Unindent(controls_indent);
+    preview->render_clearance_controls(controls_indent);
 
     if (m_viewer.get_view_type() != libvgcode::EViewType::ThermalStress &&
         m_gcode_result != nullptr && m_viewer.get_vertices_count() > 0) {
         const auto *targets = m_gcode_result->temperature_targets_at(m_viewer.get_current_vertex().gcode_id);
         if (targets != nullptr && (targets->bed.has_value() || !targets->tools.empty())) {
             ImGui::Separator();
+            ImGui::Indent(controls_indent);
             imgui.text(_u8L("Temperature targets (℃)"));
             char value[32];
             if (targets->bed.has_value()) {
@@ -5763,6 +6109,7 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
                 imgui.text(_u8L("Tool") + " " + std::to_string(tool + 1) +
                     " (T" + std::to_string(tool) + "): " + value);
             }
+            ImGui::Unindent(controls_indent);
         }
     }
 
@@ -5871,6 +6218,10 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     }
 
 
+    // Put the three kinds of top paths (and their visibility toggles) together
+    // above the scroll fold on curved prints. Keep the normal planar order.
+    using Role = libvgcode::EGCodeExtrusionRole;
+    std::vector<Role> line_roles;
     // extrusion paths section -> title
     ImGui::Dummy({ window_padding, window_padding });
     ImGui::SameLine();
@@ -5880,8 +6231,18 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     {
         // calculate offsets to align time/percentage data
         char buffer[64];
-        const std::vector<libvgcode::EGCodeExtrusionRole>& roles = m_viewer.get_extrusion_roles();
-        for (libvgcode::EGCodeExtrusionRole role : roles) {
+        line_roles = m_viewer.get_extrusion_roles();
+        if (std::any_of(line_roles.begin(), line_roles.end(), [](Role r) {
+                return r == Role::NonplanarSurface || r == Role::ZContouredTop;
+            })) {
+            auto next = line_roles.begin();
+            for (Role r : {Role::NonplanarSurface, Role::ZContouredTop, Role::TopSolidInfill}) {
+                auto found = std::find(next, line_roles.end(), r);
+                if (found != line_roles.end())
+                    next = std::rotate(next, found, found + 1);
+            }
+        }
+        for (Role role : line_roles) {
             assert(static_cast<size_t>(role) < libvgcode::GCODE_EXTRUSION_ROLES_COUNT);
             if (static_cast<size_t>(role) < libvgcode::GCODE_EXTRUSION_ROLES_COUNT) {
                 labels.push_back(_u8L(ExtrusionEntity::role_to_string(convert(role))));
@@ -5949,7 +6310,18 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     }
     case libvgcode::EViewType::FanSpeed:       { imgui.title(_u8L("Fan speed (%)")); break; }
     case libvgcode::EViewType::Temperature:    { imgui.title(_u8L("Temperature (℃)")); break; }
-    case libvgcode::EViewType::ThermalStress:  { imgui.title(_u8L("Static tensile stress estimate (MPa)")); break; }
+    case libvgcode::EViewType::ThermalStress:
+        if (showing_curvature())
+            imgui.title(_u8L("Estimated free curvature (1/m)"));
+        else if (showing_pull())
+            imgui.title(_u8L("Estimated bed load (N)"));
+        else if (m_thermal_field == ThermalField::PeakStress)
+            imgui.title(_u8L("Peak tensile stress (MPa)"));
+        else if (m_thermal_field == ThermalField::LayerStress)
+            imgui.title(_u8L("Estimated layer stress (MPa)"));
+        else
+            imgui.title(_u8L("Static tensile stress estimate (MPa)"));
+        break;
 // ORCA: Add Pressure Advance visualization support
     case libvgcode::EViewType::PressureAdvance:{ imgui.title(_u8L("Pressure Advance")); break; }
     case libvgcode::EViewType::VolumetricFlowRate:
@@ -6112,9 +6484,8 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     {
     case libvgcode::EViewType::FeatureType:
     {
-        auto roles = m_viewer.get_extrusion_roles();
-        for (size_t i = 0; i < roles.size(); ++i) {
-            libvgcode::EGCodeExtrusionRole role = roles[i];
+        for (size_t i = 0; i < line_roles.size(); ++i) {
+            Role role = line_roles[i];
             if (role >= libvgcode::EGCodeExtrusionRole::COUNT)
                 continue;
             const bool visible = m_viewer.is_extrusion_role_visible(role);
@@ -6217,6 +6588,56 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     case libvgcode::EViewType::FanSpeed:                 { append_range(m_viewer.get_color_range(libvgcode::EViewType::FanSpeed), 0); break; }
     case libvgcode::EViewType::Temperature:              { append_range(m_viewer.get_color_range(libvgcode::EViewType::Temperature), 0); break; }
     case libvgcode::EViewType::ThermalStress: {
+        const auto& curl = m_thermal_analysis.curl;
+        if (!curl && !m_section_layer_analysis) {
+            const auto *owner = wxGetApp().plater();
+            if (m_only_gcode_in_preview && !owner->gcode_settings_loaded()) {
+                imgui.text(_u8L("This file has no loaded material settings for thermal analysis."));
+                break;
+            }
+            if (m_thermal_request == ThermalRequest::Idle) request_thermal_preview();
+            if (m_thermal_request == ThermalRequest::Pending || m_thermal_request == ThermalRequest::Idle)
+                imgui.text(_u8L("Preparing the thermal preview…"));
+            else {
+                if (m_thermal_request == ThermalRequest::Failed)
+                    imgui.text(_u8L("The thermal preview could not be calculated."));
+                if (imgui.button(_L("Retry thermal preview"))) request_thermal_preview();
+            }
+            break;
+        }
+        if (curl && curl->state == ThermalCurl::Result::State::Ready) {
+            // Keep whole-section curvature separate from force at the bed.
+            // A hollow shell can have the former without a measured path to the latter.
+            struct Metric { ThermalField field; std::string label; const std::vector<float> &samples; };
+            const Metric metrics[] = {
+                { ThermalField::LayerStress, _u8L("Stress at layer end"), curl->stress_mpa },
+                { ThermalField::PeakStress, _u8L("Peak stress during printing"), curl->peak_stress_mpa },
+                { ThermalField::PrintingCurl, _u8L("Upward curl during printing"), curl->printing_curl_per_m },
+                { ThermalField::SupportCurl, _u8L("Upward curl above supports"), curl->support_curl_per_m },
+                { ThermalField::CoolingCurl, _u8L("Upward curl during cooldown"), curl->cooling_curl_per_m },
+                { ThermalField::LayerPull, _u8L("Bed load at layer end"), curl->pull_n },
+                { ThermalField::CoolingPull, _u8L("Peak bed load during cooldown"), curl->cooldown_pull_n },
+                { ThermalField::Static, _u8L("Static 3D stress"), m_static_thermal_stress }
+            };
+            const auto *current = std::find_if(std::begin(metrics), std::end(metrics),
+                                               [&](const Metric &m) { return m.field == m_thermal_field; });
+            push_combo_style();
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+            if (ImGui::BBLBeginCombo("##thermal_metric", current->label.c_str(), ImGuiComboFlags_HeightLargest)) {
+                for (const auto &metric : metrics) {
+                    if (metric.samples.empty()) continue;
+                    const bool active = !m_section_layer_analysis && &metric == current;
+                    if (ImGui::BBLSelectable(metric.label.c_str(), active) && !active) {
+                        m_section_layer_analysis.reset();
+                        m_thermal_field = metric.field;
+                        m_viewer.set_thermal_stress_samples(metric.samples);
+                    }
+                    if (active) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+            pop_combo_style();
+        }
         const auto &range = m_viewer.get_color_range(libvgcode::EViewType::ThermalStress).get_range();
         const bool available = range[0] <= range[1];
         if (m_section_layer_analysis) {
@@ -6264,6 +6685,127 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
             imgui.text(_u8L("Gray: no sample on this layer. Bed reaction is not local peeling traction."));
             break;
         }
+        if (m_thermal_field != ThermalField::Static && curl) {
+            const auto &colors = m_viewer.get_color_range(libvgcode::EViewType::ThermalStress);
+            const auto display = [](double value) { return std::round(value * 100.) / 100.; };
+            const ThermalCurl::Observation *load = nullptr;
+            const ThermalCurl::Observation *map = nullptr;
+            const ThermalCurl::Result::Peak *peak = nullptr;
+            switch (m_thermal_field) {
+            case ThermalField::PeakStress:    peak = &curl->peak_stress; break;
+            case ThermalField::PrintingCurl:  peak = &curl->printing_curl; break;
+            case ThermalField::CoolingCurl:   peak = &curl->cooling_curl; break;
+            case ThermalField::SupportCurl:   peak = &curl->support_curl; break;
+            default: break;
+            }
+            const bool contacts = m_thermal_field == ThermalField::SupportCurl;
+            if (contacts && curl->support_p90_per_m >= 0.) {
+                // TRN: 90th percentile of curvature weighted by model/support contact area, in inverse meters.
+                imgui.text(GUI::format(_u8L("Contact curvature (90th percentile): %1% 1/m"), display(curl->support_p90_per_m)));
+                imgui.text(_u8L("Estimated bend if released, not actual lift."));
+                if (!peak->footprint.empty())
+                    thermal_footprint(*curl, colors.get_palette(), ThermalUnit::Curvature, peak->value, true,
+                                      [&](size_t i) { return peak->footprint[i]; });
+            }
+            if (available) append_range(colors, 2);
+            if (peak) {
+                if (!available) {
+                    imgui.text(m_thermal_field == ThermalField::SupportCurl ?
+                               _u8L("No touching model and support paths were resolved.") :
+                               _u8L("No thermal sample"));
+                } else {
+                    if (m_thermal_field == ThermalField::CoolingCurl) {
+                        imgui.text(GUI::format(_u8L("Peak in first %1% min: %2% 1/m"),
+                                               display(curl->cooldown_minutes), display(peak->value)));
+                    } else if (m_thermal_field == ThermalField::PeakStress) {
+                        imgui.text(GUI::format(_u8L("Peak stress: %1% MPa on layer %2%"), display(peak->value), peak->layer));
+                    } else {
+                        imgui.text(GUI::format(_u8L("Peak curvature: %1% 1/m on layer %2%"), display(peak->value), peak->layer));
+                    }
+                    if (peak->value > 0. && !contacts)
+                        imgui.text(GUI::format(_u8L("Peak cell: X %1% mm, Y %2% mm, Z %3% mm"),
+                                               display(peak->x_mm), display(peak->y_mm), display(peak->z_mm)));
+                }
+                if (showing_curvature()) {
+                    if (contacts)
+                        imgui.text(_u8L("Only the model above support contacts is colored."));
+                    else
+                        imgui.text(_u8L("Estimated bend if released, not actual lift."));
+                    imgui.text(_u8L("Peak locations depend on grid spacing."));
+                    imgui.text(_u8L("Support bond strength is unknown."));
+                } else
+                    imgui.text(_u8L("Peak in each material band during printing."));
+            } else if (m_thermal_field == ThermalField::CoolingPull && curl->cooldown.has_bed_load) {
+                load = &curl->cooldown;
+                map = load;
+                imgui.text(GUI::format(_u8L("Peak in first %1% min: %2% N"),
+                                       display(curl->cooldown_minutes), display(load->peak_pull_n)));
+                if (curl->slower_cooldown)
+                    // TRN: A simulated alternative, not a printer setting or live reading.
+                    imgui.text(GUI::format(_u8L("With chamber half-time of %1% min: %2% N"),
+                                           display(curl->slower_half_time_minutes), display(curl->slower_cooldown->peak_pull_n)));
+            } else if (m_thermal_field != ThermalField::CoolingPull && m_viewer.get_vertices_count() != 0) {
+                imgui.text(_u8L("Each path shows its layer-end estimate."));
+                // Viewer layers are consecutive even when empty G-code layers
+                // were skipped, and sequential objects can repeat layer ids.
+                const auto &vertex = m_viewer.get_current_vertex();
+                const size_t layer = vertex.layer_id + 1;
+                if (const auto *it = curl->layer_at_move(vertex.source_move_id)) {
+                    map = it;
+                    if (m_thermal_field == ThermalField::LayerStress)
+                        imgui.text(GUI::format(_u8L("Plate peak after layer %1%: %2% MPa"), layer, display(it->peak_mpa)));
+                    else if (it->has_bed_load) {
+                        load = it;
+                        imgui.text(GUI::format(_u8L("Plate peak after layer %1%: %2% N"), layer, display(load->peak_pull_n)));
+                    }
+                }
+            }
+            if (showing_pull() && !load)
+                imgui.text(_u8L("No load path to the bed was resolved."));
+            if (load && load->peak_pull_n > 0.)
+                imgui.text(GUI::format(_u8L("Peak cell: X %1% mm, Y %2% mm"), display(load->x_mm), display(load->y_mm)));
+            if (peak && !contacts && !peak->footprint.empty())
+                thermal_footprint(*curl, colors.get_palette(), showing_curvature() ? ThermalUnit::Curvature : ThermalUnit::Stress,
+                                  peak->value, false, [&](size_t i) { return peak->footprint[i]; });
+            if (map && !map->footprint.empty() && (!showing_pull() || load))
+                thermal_footprint(*curl, colors.get_palette(), showing_pull() ? ThermalUnit::Force : ThermalUnit::Stress,
+                                  showing_pull() ? map->peak_pull_n : map->peak_mpa, false, [&](size_t i) {
+                    const auto &cell = map->footprint[i];
+                    return showing_pull() ? cell.peak_pull_n : cell.peak_mpa;
+                });
+            render_cooling_comparison();
+            imgui.text(GUI::format(_u8L("Fully restrained bed, %1% mm grid"), curl->pitch_mm));
+            if (map && map->bed_bond) {
+                const auto &cell = *map->bed_bond;
+                // TRN Cell with the highest energy ratio among contacts with user-supplied measurements.
+                imgui.text(GUI::format(_u8L("Highest stored / measured ratio: X %1%, Y %2% mm"),
+                                       display(cell.x_mm), display(cell.y_mm)));
+                imgui.text(GUI::format(_u8L("Stored: %1% J/m². Separation work: %2% J/m²."),
+                                       display(cell.stored_j_m2), cell.measured_j_m2));
+                imgui.text(_u8L("Measured contacts only. Stored energy is not peel energy."));
+            }
+            imgui.text(_u8L("Reference material estimate, not peel strength."));
+            if (showing_pull())
+                imgui.text(_u8L("Gray: no resolved load path to the bed."));
+            else if (!contacts) {
+                imgui.text(GUI::format(_u8L("Deposition paths analyzed: %1% / %2%"), curl->sampled_paths, curl->eligible_paths));
+                imgui.text(_u8L("Gray: no sample for this metric."));
+            }
+            if (curl->used_circulation) imgui.text(_u8L("Includes estimated enclosure fan effects."));
+            if (curl->timed_dock_s > 0.)
+                imgui.text(GUI::format(_u8L("Estimated dock fan time during printing: %1% min"), display(curl->timed_dock_s / 60.)));
+            if (curl->unknown_dock_duty) imgui.text(_u8L("Unknown dock fan speeds are excluded."));
+            if (curl->estimated_chamber) imgui.text(_u8L("Unheated chamber assumes room temperature."));
+            if (curl->estimated_timing) imgui.text(_u8L("Includes approximate move times."));
+            break;
+        }
+        if (curl && curl->state == ThermalCurl::Result::State::BudgetExceeded)
+            imgui.text(_u8L("Layer analysis exceeded its resource limits."));
+        if (curl && curl->state == ThermalCurl::Result::State::MissingInput)
+            imgui.text(_u8L("Layer analysis needs valid temperatures, timing and geometry."));
+        if (curl && curl->state == ThermalCurl::Result::State::NoMaterial)
+            imgui.text(_u8L("Layer analysis needs PLA, PETG, ABS, ASA or PC model paths."));
+        if (m_thermal_analysis.status == GCodeProcessorResult::ThermalAnalysis::Status::NotRun && !available) break;
         imgui.text(_u8L("Final-state static estimate. Layer selection does not simulate stress during printing."));
         if (available)
             append_range(m_viewer.get_color_range(libvgcode::EViewType::ThermalStress), 2);

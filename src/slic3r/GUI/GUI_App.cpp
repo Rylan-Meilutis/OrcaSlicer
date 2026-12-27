@@ -73,6 +73,8 @@
 #include <new>
 #include "libslic3r/Exception.hpp"
 #include "slic3r/GUI/MsgDialog.hpp"
+#include <boost/thread/thread.hpp>
+#include <wx/control.h>
 #include <memory>
 #include "slic3r/GUI/Jobs/UpgradeNetworkJob.hpp"
 #include "slic3r/GUI/Jobs/SendJob.hpp"
@@ -6669,18 +6671,20 @@ void maybe_attach_updater_signature(Http& http, const std::string& canonical_que
 
 void GUI_App::check_new_version_sf(int by_user)
 {
-#ifdef __APPLE__
-    // Sparkle runs the check and the install on macOS. The automatic call only schedules
-    // its checks; Help > Check for Updates and a channel change check now.
-    if (by_user == 0)
-        MacUpdater::start();
-    else
-        MacUpdater::check_now();
-    return;
-#endif
-
     AppConfig* app_config = wxGetApp().app_config;
     auto version_check_url = app_config->version_check_url();
+    const bool github_releases = version_check_url.find("https://api.github.com/") == 0;
+#ifdef __APPLE__
+    // A GitHub release list (including RME's) is not a Sparkle appcast.
+    // Use the configured release list instead of offering upstream binaries.
+    if (!github_releases) {
+        if (by_user == 0)
+            MacUpdater::start();
+        else
+            MacUpdater::check_now();
+        return;
+    }
+#endif
 
     UpdaterQuery query{
         detect_updater_iid(app_config),
@@ -6691,7 +6695,7 @@ void GUI_App::check_new_version_sf(int by_user)
     };
 
     const std::string query_string = build_updater_query(query);
-    if (!query_string.empty() && version_check_url.find("https://api.github.com/") != 0) {
+    if (!query_string.empty() && !github_releases) {
         const bool has_query = version_check_url.find('?') != std::string::npos;
         if (!has_query)
             version_check_url.push_back('?');
@@ -6708,7 +6712,7 @@ void GUI_App::check_new_version_sf(int by_user)
     const std::string    installed_channel  = app_config->installed_channel(install_root);
 
     auto http = Http::get(version_check_url);
-    if (version_check_url.find("https://api.github.com/") != 0)
+    if (!github_releases)
         maybe_attach_updater_signature(http, query_string, version_check_url);
 
     http.header("accept", "application/vnd.github.v3+json")
@@ -9223,6 +9227,9 @@ void GUI_App::force_push_conflicting_preset(const std::string& setting_id)
 
 void GUI_App::on_stealth_mode_enter()
 {
+    // The worker checks this token before each request and while transferring.
+    // Never read AppConfig (or wait for the network) on its behalf.
+    m_profile_source_sync_token.reset();
     stop_sync_user_preset();
     BOOST_LOG_TRIVIAL(info) << "logout: on_stealth_mode_enter";
     // Stealth mode forces a desktop logout, but the user did not choose "Sign out": guide §8 ties
@@ -10938,7 +10945,7 @@ bool GUI_App::run_wizard(RunReason reason, StartPage start_page)
     // shared timestamp keeps repeated wizard visits from causing more traffic.
     if (reason == RunReason::RR_USER && start_page == StartPage::SP_PRINTERS) {
         wxBusyCursor busy;
-        refresh_profile_sources(true);
+        refresh_profile_sources(false);
     }
 
     //if (reason == RunReason::RR_USER) {
@@ -10963,6 +10970,11 @@ bool GUI_App::run_wizard(RunReason reason, StartPage start_page)
     wizard.SetStartPage(page);
     bool       res = wizard.run();
 
+    // The setup wizard writes this preference directly, without invoking
+    // the preferences dialog's on_stealth_mode_enter hook.
+    if (app_config->get_stealth_mode())
+        m_profile_source_sync_token.reset();
+
     if (res) {
         load_current_presets();
         update_publish_status();
@@ -10975,9 +10987,12 @@ bool GUI_App::run_wizard(RunReason reason, StartPage start_page)
 
 void GUI_App::refresh_profile_sources(bool force)
 {
-    if (app_config == nullptr)
+    if (app_config == nullptr || is_closing() || is_gcode_viewer() || app_config->get_stealth_mode())
         return;
-    if (m_profile_source_thread.joinable())
+    // A cancelled check has no completion callback. Reap it on the next
+    // request after leaving stealth mode, without blocking the UI.
+    if (m_profile_source_thread.joinable() &&
+        (m_profile_source_sync_token || !m_profile_source_thread.try_join_for(boost::chrono::milliseconds(0))))
         return;
 
     ProfileSourceManager manager(*app_config);
@@ -10994,27 +11009,25 @@ void GUI_App::refresh_profile_sources(bool force)
     if (candidates.empty())
         return;
 
-    // Fetch only revision metadata here. The potentially large profile archives
-    // are not downloaded until the user accepts a prompt naming sources whose
-    // profile-tree revision actually changed.
+    // GitHub supplies a tree manifest. Direct links need a bounded in-memory
+    // probe if their cached validator changes. Neither installs any presets.
     m_profile_source_sync_token = std::make_shared<int>(0);
     std::weak_ptr<int> token = m_profile_source_sync_token;
     m_profile_source_thread = boost::thread([this, candidates, token] {
         std::vector<std::pair<ProfileSource, ProfileSourceUpdateResult>> checked;
-        ProfileSourceManager background_manager(*app_config);
         for (const ProfileSource &source : candidates) {
             if (token.expired())
                 return;
-            ProfileSourceUpdateResult result = background_manager.check_for_update(
+            ProfileSourceUpdateResult result = ProfileSourceManager::check_for_update(
                 source, [token] { return token.expired(); });
             if (!result.error.empty())
-                BOOST_LOG_TRIVIAL(warning) << "Profile source update check failed for " << source.name << ": " << result.error;
+                BOOST_LOG_TRIVIAL(warning) << "Profile source update check failed for " << source.name;
             checked.emplace_back(source, std::move(result));
         }
         if (token.expired())
             return;
         CallAfter([this, checked = std::move(checked), token] {
-            if (token.expired() || is_closing())
+            if (token.expired() || is_closing() || !mainframe)
                 return;
 
             // The metadata worker has queued this callback and is about to
@@ -11022,26 +11035,21 @@ void GUI_App::refresh_profile_sources(bool force)
             // archive downloads started below.
             if (m_profile_source_thread.joinable())
                 m_profile_source_thread.join();
+            if (!app_config || app_config->get_stealth_mode())
+                return;
 
             ProfileSourceManager manager(*app_config);
             auto sources = manager.sources();
             const long long now = std::time(nullptr);
             std::vector<ProfileSource> updates;
-            for (const auto &[candidate, result] : checked) {
-                for (ProfileSource &source : sources)
-                    if (source.id == candidate.id)
-                        source.last_check = now;
-                if (!result.error.empty())
-                    continue;
-                if (result.update_available) {
-                    updates.push_back(candidate);
-                    continue;
-                }
-                // Older configurations have no stored revision. Establish a
-                // baseline without prompting or downloading their archives.
-                for (ProfileSource &source : sources)
-                    if (source.id == candidate.id && source.revision.empty())
-                        source.revision = result.revision;
+            for (const auto &check : checked) {
+                auto current = std::find_if(sources.begin(), sources.end(), [&](const ProfileSource &source) {
+                    return source.matches_request(check.first);
+                });
+                // Remember the offer even if declined or the download fails.
+                // Only a successful install advances the installed revision.
+                if (current != sources.end() && ProfileSourceManager::record_check(*current, check.second, now))
+                    updates.push_back(*current);
             }
             manager.set_sources(sources);
 
@@ -11050,46 +11058,73 @@ void GUI_App::refresh_profile_sources(bool force)
 
             wxString source_names;
             for (const ProfileSource &source : updates)
-                source_names += "\n - " + from_u8(source.name);
-            const int answer = wxMessageBox(
+                source_names += "\n - " + wxControl::EscapeMnemonics(from_u8(source.name));
+            MessageDialog prompt(mainframe,
                 _L("Profile updates are available. Download and import updated machine, filament, and process profiles "
                    "from the following sources?") +
                     source_names,
-                _L("Profile source updates"), wxYES_NO | wxICON_QUESTION, mainframe);
-            if (answer != wxYES)
+                _L("Profile source updates"), wxYES_NO | wxICON_QUESTION);
+            const int answer = prompt.ShowModal();
+            if (answer != wxID_YES || token.expired() || is_closing() || !app_config || app_config->get_stealth_mode())
+                return;
+            // ShowModal runs a nested event loop; a manual sync, removal or
+            // preferences change may already have invalidated an offer.
+            sources = manager.sources();
+            updates.erase(std::remove_if(updates.begin(), updates.end(), [&](const ProfileSource &offer) {
+                return std::none_of(sources.begin(), sources.end(), [&](const ProfileSource &source) {
+                    return source.matches_request(offer);
+                });
+            }), updates.end());
+            if (updates.empty())
                 return;
 
-            m_profile_source_thread = boost::thread([this, updates = std::move(updates), token] {
-                std::vector<std::pair<std::string, std::string>> synchronized;
-                ProfileSourceManager background_manager(*app_config);
+            m_profile_source_thread = boost::thread([this, updates = std::move(updates), token, manager]() mutable {
+                std::vector<std::pair<ProfileSource, ProfileSourceSyncResult>> results;
                 for (const ProfileSource &source : updates) {
                     if (token.expired())
                         return;
-                    const ProfileSourceSyncResult result = background_manager.sync(
+                    ProfileSourceSyncResult result = manager.sync(
                         source, false, [token] { return token.expired(); });
-                    if (result.success())
-                        synchronized.emplace_back(source.id, result.revision);
-                    else
-                        BOOST_LOG_TRIVIAL(warning) << "Profile source update failed for " << source.name << ": " << result.error;
+                    if (!result.success())
+                        BOOST_LOG_TRIVIAL(warning) << "Profile source update failed for " << source.name;
+                    results.emplace_back(source, std::move(result));
                 }
-                if (token.expired() || synchronized.empty())
+                if (token.expired())
                     return;
-                CallAfter([this, synchronized = std::move(synchronized), token] {
+                CallAfter([this, results = std::move(results), token] {
                     if (token.expired() || is_closing())
+                        return;
+                    if (m_profile_source_thread.joinable())
+                        m_profile_source_thread.join();
+                    if (!app_config || app_config->get_stealth_mode())
                         return;
                     ProfileSourceManager manager(*app_config);
                     auto sources = manager.sources();
                     const long long now = std::time(nullptr);
+                    std::string failed;
+                    bool installed = false;
                     for (ProfileSource &source : sources) {
-                        auto found = std::find_if(synchronized.begin(), synchronized.end(),
-                            [&](const auto &item) { return item.first == source.id; });
-                        if (found != synchronized.end()) {
-                            source.last_check = source.last_sync = now;
-                            source.revision = found->second;
-                        }
+                        const auto found = std::find_if(results.begin(), results.end(),
+                            [&](const auto &item) { return source.matches_request(item.first); });
+                        if (found == results.end())
+                            continue;
+                        if (found->second.success()) {
+                            ProfileSourceManager::record_sync(source, found->second.revision, now);
+                            installed = true;
+                        } else
+                            failed += "\n - " + source.name;
                     }
-                    manager.set_sources(sources);
-                    load_current_presets(false, false);
+                    if (installed) {
+                        manager.set_sources(sources);
+                        if (mainframe && plater_)
+                            load_current_presets(false, false);
+                    }
+                    if (!failed.empty() && plater_ && !is_closing()) {
+                        // TRN %1% is a list of profile source names, beginning with a newline.
+                        const auto message = format(_u8L("Use Sync in Preferences > Profile sources to retry these failed imports:%1%"), failed);
+                        plater_->get_notification_manager()->push_notification(
+                            NotificationType::CustomNotification, NotificationManager::NotificationLevel::WarningNotificationLevel, message);
+                    }
                 });
             });
         });

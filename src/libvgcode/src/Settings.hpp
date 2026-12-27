@@ -95,7 +95,23 @@ struct Settings
 		        true, // SmoothOuterWall
 		        true, // NonplanarInterlockingWall
 		        true, // ShrinkageCompensation
+                true, // LSeam
+                true, // ScarfSeam
+                true, // ZContouredTop
 		};
+    void set_view_type(EViewType type)
+    {
+        if (type != view_type) {
+            // Legend filters belong to their view. Automatic view changes on
+            // loading a new print must restore paths just like manual changes.
+            // Reapplying the same view preserves its user's visibility choices.
+            hidden_filaments.reset();
+            extrusion_roles_visibility.fill(true);
+            update_enabled_entities = true;
+        }
+        view_type = type;
+        update_colors = true;
+    }
 };
 
 // Role/filament filters affect drawing, not playback. In particular, hiding

@@ -165,7 +165,7 @@ std::string slice_fixture(const GroupingFixture &fixture, Print &print, const Re
     REQUIRE(bundle.filaments.find_preset(default_filament) != nullptr);
     bundle.filament_presets.assign(1, default_filament);
     REQUIRE(bundle.filaments.select_preset_by_name(default_filament, true));
-    bundle.set_num_filaments(fixture.filaments);
+    bundle.set_num_filaments(fixture.filaments, {}, reported);
     for (int slot : fixture.tpu_slots) {
         const Preset *tpu = find_tpu(bundle);
         REQUIRE(tpu != nullptr);
@@ -341,6 +341,10 @@ TEST_CASE("A toolchanger that takes a filament map groups its filaments within e
     const ReportedCapabilities reported = u1_lanes_report(true);
     Print print;
     slice_fixture(fixture, print, &reported);
+    const auto &bundle = vendor_bundle(fixture.vendor);
+    CHECK(bundle.max_filament_colors(&reported) == 10);
+    const auto independent = u1_lanes_report(false);
+    CHECK(bundle.max_filament_colors(&independent) == 4);
 
     // Each toolhead holds its lanes and its external spool.
     const std::vector<int> capacity = {3, 3, 2, 2};

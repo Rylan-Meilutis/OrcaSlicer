@@ -1,4 +1,5 @@
 #include "ToolMapping.hpp"
+#include "NonplanarService.hpp"
 #include "../Config.hpp"
 #include "../PlaceholderParser.hpp"
 #include "../Preset.hpp"
@@ -396,8 +397,51 @@ DynamicConfig relocate_template_config(const DynamicConfig &source, const Dynami
 }
 }
 
+// A service clearance check applies to a specific command sequence. Remapping may
+// change selected tool numbers but not park/return options, offset commands
+// or any of the validated station motions, including filament scripts.
+static bool equivalent_bounded_service(const GCodeTemplateSnapshot &snapshot,
+                                      const std::string &mapped, const std::vector<int> &tools)
+{
+    const bool startup = snapshot.name == "machine_start_gcode";
+    if (startup) {
+        std::set<unsigned> expected;
+        for (unsigned id : nonplanar_calibrated_tools(snapshot.rendered)) {
+            if (id >= tools.size()) return false;
+            expected.insert(unsigned(tools[id]));
+        }
+        if (expected.empty() || expected != nonplanar_calibrated_tools(mapped)) return false;
+    } else if (nonplanar_service_calibration_changed(mapped)) {
+        return false;
+    }
+    const auto commands = [&](std::string_view script, bool remap) {
+        std::vector<std::string> result;
+        while (!script.empty()) {
+            const auto end = script.find_first_of("\r\n");
+            auto line = script.substr(0, end);
+            script.remove_prefix(end == script.npos ? script.size() : end + 1);
+            line = line.substr(0, line.find(';'));
+            const auto start = line.find_first_not_of(" \t");
+            if (start == line.npos) continue;
+            line = line.substr(start, line.find_last_not_of(" \t") - start + 1);
+            if (line.front() == 'T') {
+                const auto id = line.substr(0, line.find_first_of(" \t"));
+                unsigned tool = 0;
+                const auto parsed = std::from_chars(id.data() + 1, id.data() + id.size(), tool);
+                if (parsed.ec != std::errc() || parsed.ptr != id.data() + id.size() || tool >= 8 ||
+                    (remap && tool >= tools.size()))
+                    throw std::runtime_error("Unrecognized bounded service tool selection.");
+                result.emplace_back("T" + std::to_string(remap ? unsigned(tools[tool]) : tool) + std::string(line.substr(id.size())));
+            } else if (!startup)
+                result.emplace_back(line);
+        }
+        return result;
+    };
+    return commands(snapshot.rendered, true) == commands(mapped, false);
+}
+
 std::string replay_tool_mapped_template(const GCodeTemplateSnapshot &snapshot,
-    const DynamicPrintConfig &target, const std::vector<int> &tools)
+    const DynamicPrintConfig &target, const std::vector<int> &tools, bool uses_bounded_service)
 {
     if (!snapshot.environment || !snapshot.parser_state || !snapshot.overrides || !snapshot.text || !snapshot.rng_before || !snapshot.rng_after ||
         !snapshot.outputs_before || !snapshot.outputs_after || !snapshot.globals_before || !snapshot.globals_after ||
@@ -457,6 +501,8 @@ std::string replay_tool_mapped_template(const GCodeTemplateSnapshot &snapshot,
     };
     evaluate(false);
     const auto output = evaluate(true);
+    if ((uses_bounded_service || snapshot.preserve_service_motion) && !equivalent_bounded_service(snapshot, output, tools))
+        throw std::runtime_error("Tool mapping changes a validated non-planar service sequence.");
     const auto motion_state_lines = [](const std::string &text) {
         std::vector<std::string> lines;
         std::istringstream stream(text);
@@ -585,10 +631,13 @@ bool equivalent_tool_mapping_config(const DynamicPrintConfig &source, const Dyna
         const ConfigOption *b = target.option(key);
         // Host credentials and already-resolved UI bindings never enter the
         // generated path. The concrete role settings are compared below.
+        // Device value counts only split joined project profiles on import.
+        // Padding the mapped slots changes the counts, not the device values
+        // themselves, which still pass the material-row checks below.
         static const std::set<std::string> dispatch_only_keys{
             "print_host", "print_host_webui", "printhost_apikey", "printhost_cafile", "printhost_user",
             "printhost_password", "printhost_port", "project_filament_bindings", "project_filament_roles",
-            "filament_map_mode", "compatible_machine_expression_group", "compatible_process_expression_group",
+            "filament_map_mode", "filament_dev_value_count", "compatible_machine_expression_group", "compatible_process_expression_group",
             "inherits_group", "different_settings_to_system", "print_compatible_printers"};
         if (dispatch_only_keys.count(key)) continue;
         const bool indexed = key == "flush_volumes_matrix" || key == "flush_volumes_vector" ||
@@ -844,7 +893,7 @@ GCodeDispatchPlan prepare_tool_mapped_gcode(std::istream &source, const GCodeDis
                 throw ToolMappingFailure(ToolMappingFailureReason::FileIntegrity, "A custom script was changed after slicing; regenerate the print job.");
             std::string replayed;
             try {
-                replayed = terminated(replay_tool_mapped_template(data.templates[id], target, tools));
+                replayed = terminated(replay_tool_mapped_template(data.templates[id], target, tools, data.uses_bounded_service));
                 replayed = retain_processed_macro_edits(terminated(data.templates[id].rendered), body, replayed);
             } catch (const std::runtime_error &error) {
                 throw ToolMappingFailure(ToolMappingFailureReason::ScriptReplay, "Template " + data.templates[id].name + ": " + error.what());

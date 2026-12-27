@@ -334,8 +334,9 @@ void Fill::fill_surface_extrusion(const Surface* surface, const FillParams& para
                 params.config->arc_overhang_flow_ratio.get_abs_value(1.);
         }
         // Save into layer.
-        ExtrusionEntityCollection* eec = nullptr;
-        out.push_back(eec = new ExtrusionEntityCollection());
+        ExtrusionEntityCollection *eec = is_arc_fill(params.extrusion_role) ?
+            new ArcFillPaths(surface->expolygon) : new ExtrusionEntityCollection();
+        out.push_back(eec);
         // Only concentric fills are not sorted.
         eec->no_sort = this->no_sort();
         // ORCA: special flag for flow rate calibration
