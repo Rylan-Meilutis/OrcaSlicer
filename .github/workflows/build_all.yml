@@ -21,6 +21,49 @@ concurrency:
   
 
 jobs:
+  # GitHub can rate-limit simultaneous OpenCV archive requests from hosted
+  # runners. Fetch once per release, before reserving the macOS builders.
+  stage_opencv:
+    name: Stage pinned OpenCV source
+    if: github.repository == 'Rylan-Meilutis/OrcaSlicer'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.source.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: deps/OpenCV
+          persist-credentials: false
+      - uses: actions/cache@v6
+        with:
+          path: deps/DL_CACHE/OpenCV
+          key: rme-opencv-${{ hashFiles('deps/OpenCV/OpenCV.cmake') }}
+      - name: Fetch and verify the CMake archive
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          spec=deps/OpenCV/OpenCV.cmake
+          url=$(awk '$1 == "URL" {print $2}' "$spec")
+          hash=$(awk '$1 == "URL_HASH" {sub(/^SHA256=/, "", $2); print $2}' "$spec")
+          [[ $url =~ ^https://github\.com/opencv/opencv/archive/refs/tags/[0-9.]+\.tar\.gz$ && $hash =~ ^[[:xdigit:]]{64}$ ]]
+          archive="deps/DL_CACHE/OpenCV/${url##*/}"
+          if [[ ! -f $archive ]]; then
+            curl -fsSL --retry 6 --retry-all-errors --retry-delay 30 --retry-max-time 480 \
+              --connect-timeout 20 --max-time 180 --create-dirs --output "$archive" "$url"
+          fi
+          echo "$hash  $archive" | sha256sum -c -
+          echo "sha256=$hash" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rme-opencv-source
+          path: ${{ steps.source.outputs.archive }}
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
   # build_win.bat and two of the scripts it runs ship test suites. They run
   # before the Windows builds, on a pull request only when it changes one of
   # the scripts or the suites: the suites build their own fixtures and read
@@ -77,6 +120,7 @@ jobs:
         run: .\scripts\test_prune_cached_presets.ps1
 
   build_linux:
+    needs: stage_opencv
     strategy:
       fail-fast: false
       # SELF_HOSTED skips arm64 (no arm self-hosted server). amd64's empty arch
@@ -87,7 +131,7 @@ jobs:
           && '[{"arch":"","os":"orca-lnx-server"}]'
           || '[{"arch":"","os":"ubuntu-24.04"},{"arch":"aarch64","os":"ubuntu-24.04-arm"}]') }}
     # Don't run scheduled builds on forks:
-    if: ${{ !cancelled() && (github.event_name != 'schedule' || github.repository == 'OrcaSlicer/OrcaSlicer') }}
+    if: ${{ !cancelled() && !failure() && (github.event_name != 'schedule' || github.repository == 'OrcaSlicer/OrcaSlicer') }}
     uses: ./.github/workflows/build_check_cache.yml
     with:
       os: ${{ matrix.os }}
@@ -107,7 +151,7 @@ jobs:
           || (github.event_name == 'pull_request'
             && '[{"arch":"x64","os":"windows-latest","compiler":"clang"}]'
             || '[{"arch":"x64","os":"windows-latest","compiler":"clang"},{"arch":"arm64","os":"windows-11-vs2026-arm","compiler":"clang"}]')) }}
-    needs: check_build_script
+    needs: [check_build_script, stage_opencv]
     # id-token lets release builds sign through Google Cloud Workload Identity Federation (see
     # "Configure code signing" in build_orca.yml); the rest is what the build already used.
     permissions:
@@ -115,7 +159,7 @@ jobs:
       contents: write
       id-token: write
     # Don't run scheduled builds on forks:
-    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.check_build_script.result) && (github.event_name != 'schedule' || github.repository == 'OrcaSlicer/OrcaSlicer') }}
+    if: ${{ !cancelled() && needs.stage_opencv.result != 'failure' && contains(fromJSON('["success", "skipped"]'), needs.check_build_script.result) && (github.event_name != 'schedule' || github.repository == 'OrcaSlicer/OrcaSlicer') }}
     uses: ./.github/workflows/build_check_cache.yml
     with:
       os: ${{ matrix.os }}
@@ -125,6 +169,7 @@ jobs:
       force-build: ${{ github.event_name == 'schedule' }}
     secrets: inherit
   build_macos_arch:
+    needs: stage_opencv
     strategy:
       fail-fast: false
       # Hosted macOS runners are scarce, so a pull request builds arm64 only and
@@ -133,7 +178,7 @@ jobs:
       matrix:
         arch: ${{ fromJSON(github.event_name == 'pull_request' && '["arm64"]' || '["arm64", "x86_64"]') }}
     # Don't run scheduled builds on forks:
-    if: ${{ !cancelled() && (github.event_name != 'schedule' || github.repository == 'OrcaSlicer/OrcaSlicer') }}
+    if: ${{ !cancelled() && !failure() && (github.event_name != 'schedule' || github.repository == 'OrcaSlicer/OrcaSlicer') }}
     uses: ./.github/workflows/build_check_cache.yml
     with:
       os: ${{ vars.SELF_HOSTED && 'orca-macos-arm64' || 'macos-15' }}
@@ -327,7 +372,10 @@ jobs:
   # Pull requests build it on the build-flatpak label, from build_optional.yml.
   flatpak:
     name: Flatpak
+    needs: stage_opencv
     # Don't run scheduled builds on forks; skip entirely on self-hosted runners
-    if: ${{ !cancelled() && !vars.SELF_HOSTED && github.event_name != 'pull_request' && (github.event_name != 'schedule' || github.repository == 'OrcaSlicer/OrcaSlicer') }}
+    if: ${{ !cancelled() && !failure() && !vars.SELF_HOSTED && github.event_name != 'pull_request' && (github.event_name != 'schedule' || github.repository == 'OrcaSlicer/OrcaSlicer') }}
     uses: ./.github/workflows/build_flatpak.yml
+    with:
+      opencv-sha256: ${{ needs.stage_opencv.outputs.sha256 }}
     secrets: inherit

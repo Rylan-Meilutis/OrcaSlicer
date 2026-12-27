@@ -79,6 +79,15 @@ jobs:
           useLocalCache: true         # <--= Use the local cache (default is 'false').
           useCloudCache: true
 
+      - name: Restore OpenCV for an evicted macOS dependency build
+        if: >-
+          github.repository == 'Rylan-Meilutis/OrcaSlicer' && (github.event_name == 'release' || github.event_name == 'workflow_dispatch') &&
+          runner.os == 'macOS' && !inputs.macos-combine-only && steps.dependency_cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: rme-opencv-source
+          path: deps/DL_CACHE/OpenCV
+
       - name: Rebuild evicted macOS dependencies
         if: ${{ runner.os == 'macOS' && !inputs.macos-combine-only && steps.dependency_cache.outputs.cache-hit != 'true' }}
         shell: bash

@@ -48,6 +48,13 @@ jobs:
           path: ${{ github.workspace }}/${{ inputs.cache-path }}
           key: ${{ inputs.cache-key }}
 
+      - name: Restore the release's pinned OpenCV source
+        if: github.repository == 'Rylan-Meilutis/OrcaSlicer' && (github.event_name == 'release' || github.event_name == 'workflow_dispatch')
+        uses: actions/download-artifact@v8
+        with:
+          name: rme-opencv-source
+          path: deps/DL_CACHE/OpenCV
+
       - uses: lukka/get-cmake@latest
         with:
           cmakeVersion: "~4.3.0"  # use most recent 4.3.x version

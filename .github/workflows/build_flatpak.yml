@@ -4,6 +4,11 @@ name: Build Flatpak
 
 on:
   workflow_call:
+    inputs:
+      opencv-sha256:
+        description: SHA-256 of the OpenCV source staged by the release build
+        type: string
+        default: ''
 
 jobs:
   flatpak:
@@ -95,6 +100,13 @@ jobs:
           !.flatpak-builder/ccache
         key: ${{ steps.fp_cache_key.outputs.key }}
         restore-keys: flatpak-builder-${{ matrix.variant.arch }}-
+    # flatpak-builder looks up remote file sources by checksum and basename.
+    - name: Seed the Flatpak OpenCV download
+      if: inputs.opencv-sha256 != ''
+      uses: actions/download-artifact@v8
+      with:
+        name: rme-opencv-source
+        path: .flatpak-builder/downloads/${{ inputs.opencv-sha256 }}
     # Compiler cache for the OrcaSlicer module, as in build_orca.yml. Pull
     # requests only restore it; every other run (main, release branches, the
     # nightly, a dispatch) saves it. orca_deps stays on the state cache above.
