@@ -217,12 +217,44 @@ jobs:
             exit 1
           fi
 
+      - name: Verify the complete RME build before uploading
+        id: rme_assets
+        if: github.repository == 'Rylan-Meilutis/OrcaSlicer' && contains(env.TAG, '-rme.')
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rme\.[0-9]+$ ]] || { echo "::error::Unexpected RME tag"; exit 1; }
+          version="V${TAG#v}"
+          expected=(
+            "OrcaSlicer_Windows_Installer_${version}_"{x64,arm64}.exe
+            "OrcaSlicer_Windows_${version}_"{x64,arm64}_portable.zip
+            "OrcaSlicer_Mac_universal_${version}.dmg"
+            "OrcaSlicer_Linux_AppImage_Ubuntu2404_"{,aarch64_}"${version}.AppImage"
+            "OrcaSlicer-Linux-flatpak_${version}_"{x86_64,aarch64}.flatpak
+            "Debug_PDB_${version}_for_developers_only.7z"
+          )
+          for file in "${expected[@]}"; do
+            [[ -f "upload/$file" && -s "upload/$file" ]] || { echo "::error::Missing or empty $file"; exit 1; }
+          done
+          files=(upload/*)
+          [[ ${#files[@]} == ${#expected[@]} ]] || { echo "::error::Unexpected RME files"; exit 1; }
+          (cd upload && sha256sum -- "${expected[@]}" | LC_ALL=C sort) > expected.sha256
+
       - name: Upload assets to release
         if: env.TAG != ''
         run: |
           gh release upload "$TAG" upload/* --repo "$GITHUB_REPOSITORY" --clobber
           echo "Uploaded to release: $TAG"
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
+
+      - name: Verify uploaded RME files against the build
+        if: steps.rme_assets.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets |
+            jq -r '.assets[] | select(.state == "uploaded" and .size > 0) | (.digest | ltrimstr("sha256:")) + "  " + .name' |
+            LC_ALL=C sort | diff -u expected.sha256 -
 
       # GitHub lists release assets alphabetically by filename whatever order they
       # are uploaded in, so the platform order users see comes from this table in

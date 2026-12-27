@@ -1,3 +1,17 @@
+## OrcaSlicer RME
+
+[Download the latest RME release](https://github.com/Rylan-Meilutis/OrcaSlicer/releases/latest) · [RME builds](https://github.com/Rylan-Meilutis/OrcaSlicer/actions/workflows/build_all.yml)
+
+This fork lets you paint **Normal** and **Tree** supports on different regions of one model.
+Use **Project Settings** to override support type and style without editing a process preset.
+**Stabilizing fins** (including automatic fin painting) and **non-planar printing** are experimental.
+Inspect their toolpaths and clearances in Preview before printing.
+
+RME packages are published on GitHub Releases. The Windows installers are unsigned and the macOS
+disk image is not notarized. The signing and store information below applies to upstream OrcaSlicer.
+
+---
+
 <div align="center">
 
 <picture>
