@@ -43,8 +43,7 @@ public:
     {
         cancel();
         if (!fresh_slice || !valid(work) || !std::isfinite(now_seconds)) return;
-        m_run.emplace();
-        Run &run = *m_run;
+        Run &run = m_run.emplace(Run{});
         run.sample.work = work;
         run.start = run.advanced = run.now = now_seconds;
         run.weights = weights(work);
