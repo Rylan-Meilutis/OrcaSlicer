@@ -442,6 +442,7 @@ print host as its own route: its Print button offers Send G-code and the exports
 network, so nothing is switched first. It covers:
 - Refusals for a printer with no print host, a plate not sliced, and all plates, which the Print button offers no
   action on.
+- RME's live loaded-spool check before the upload dialog, using the stub's SpoolManager endpoint.
 - `print_start` and `printer_send` opening the host's upload dialog, which the test cancels: nothing is uploaded.
 - The host test, answered by the stub, refused with no address, and failing on a port nothing listens on.
 - An upload through the action's dialog, with the file name set by `widget_set_value` and Upload pressed by
@@ -464,6 +465,7 @@ preset's print host, not the machine the app selected.
   empty selects a stored machine only when it is the agent's only one: with these two, the next launch read
   `{"connected": false}`; with one of them alone, the printer connected.
 - The upload queue dialog's size, place and column widths (`print_host_queue_dialog_*`).
+- The loaded-spool snapshot under the loopback host and port in `octoprint_loaded_spools`.
 
 The project holds the imported cube on plate 0 and an empty plate 1, with the printer's print-host changes unsaved;
 the auto-answer rule for the unsaved changes question is in force for the rest of the app's run. The next `start()`
@@ -502,6 +504,10 @@ check below passes.
     for the Print button's check and once as the plate that was current is put back, as a refused export that names a
     plate does. Then `plate_select {plate: 0}`.
 - Sliced (`plate_slice`, the plate's `outcome` `ok`):
+  - With no spool selected, `printer_send {plates: 0}` must query the stub's
+    `/plugin/SpoolManager/loadSpoolsByQuery`, show an error instead of the upload dialog and leave the queue and
+    received files unchanged. Close the error. The stub then reports a single loaded PLA spool for the remaining
+    sends. Each cancelled send must refresh the assignment once before showing the upload dialog.
   - `print_start` is cancelled: the Print button's action is Send G-code, the host's upload.
   - `printer_send {plates: 0}` is cancelled.
   - `plate_select {plate: 1}`, then `printer_send {plates: 0}` is cancelled; `plate_list` reads plate 0 current,
@@ -526,6 +532,7 @@ check below passes.
   "Could not connect to OctoPrint"; `dialogs()` is empty.
 
 **Not checked:**
+- Offline cached-spool fallback, other inventory providers, or independent-tool mapping on a multi-tool printer.
 - The uploaded file's content. The stub parses only the multipart `filename` and `print` fields, so an empty or
   wrong body would pass.
 - The replayed upload's file name.

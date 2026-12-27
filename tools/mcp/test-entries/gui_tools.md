@@ -444,8 +444,13 @@ gridlines, axes, navigator and the G-code window on, labels, overhangs, outline 
 `perspective`, `one_layer` false and `idex_toolhead` true; and the preferences `preview_reduced_detail_mode` `off` and
 `preview_dim_previous_layers` false (`preferences_get`), a new folder's, which the Preview menu's dragging items and
 Dim lower layers show. The Preview scenario starts with `start(c)` again, adds the Add Cube action's cube with the
-"Uniform scale" auto-answer rule (OK) registered, deselects it (`object_select {none: true}`), since a selected
-object's info notification stays as long as it is selected, and slices it with `plate_slice`.
+"Uniform scale" auto-answer rule (OK) registered, and sets `bottom_shell_layers: 15` on just that object.
+The deeper base keeps the 25 mm PLA cube below the persistent warp-risk warning threshold without
+changing its 125 layers. The test deselects it (`object_select {none: true}`), since a selected object's info
+notification stays as long as it is selected, and slices it with `plate_slice`. When the completed slice
+panel is still present at step 14, dismiss only that panel using its Close button. The countdown pauses
+while the window is inactive. Steps 14–16 still require an empty notification stack and a real overlap
+with the test notice. They do not test the warp model or the duration of the slice completion toast.
 
 **Leaves:** Prepare shown, with the one plate, whose Preview is at layers 1 to 60 of the cube's 125; one layer mode
 off, the section view off and its panel closed, with no menu and no notification of its own open: each scenario closes its menus
@@ -510,7 +515,7 @@ keep the range an earlier one showed. The start is checked:
 | 11 | `widget_click` of `Overhangs` by its ref | refused with "is disabled"; `view(c).overhangs` false |
 | 12 | `view_set {belt_raw_gcode: true}` | refused with "for a belt printer's G-code"; `view(c).belt_raw_gcode` None |
 | 13 | `CLOSE` | `items(c, "Canvas menu")` None |
-| 14 | `until()` `windows(c)` lists no notification window (`!!Ntfctn<n>`), for up to 30 s, then `app_notify {text: NOTICE, level: "warning"}` | reply `shown` NOTICE, `level` `warning`; `notices(c)` exactly `[{text: NOTICE, level: "warning"}]`; `windows(c)` has one window labelled `!!Ntfctn<n>` whose texts hold NOTICE, and its items hold `Close` (button) |
+| 14 | Click Close on a still-visible "Slice complete" panel, then `until()` `windows(c)` lists no notification window (`!!Ntfctn<n>`), for up to 30 s, then `app_notify {text: NOTICE, level: "warning"}` | reply `shown` NOTICE, `level` `warning`; `notices(c)` exactly `[{text: NOTICE, level: "warning"}]`; `windows(c)` has one window labelled `!!Ntfctn<n>` whose texts hold NOTICE, and its items hold `Close` (button) |
 | 15 | `widget_click` of `Preview menu` by its ref | `items(c, "Preview menu")` as after 7; the centre of `Dim lower layers` lies inside the notification's window: the menu opens over the notification, which is the lowest of the stack once the others have gone |
 | 16 | `widget_click` of `Dim lower layers` by its ref | not refused, so no window covers the item where the click lands; `preferences_get` gives `preview_dim_previous_layers` true; `Dim lower layers` checked |
 | 17 | `widget_set_value {target: <Dim lower layers' ref>, value: false}` | reply `checked` false; `preview_dim_previous_layers` false |

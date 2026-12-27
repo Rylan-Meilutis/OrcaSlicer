@@ -8022,27 +8022,27 @@ void Sidebar::reset_fila_switch()
     p->update_extruder_separator_icon(false, false);
 }
 
-// The Flow combo of extruder `extruder` (0 base), as Sidebar::update_presets() fills them: a row per extruder of a card
-// with several rows, the left and right cards of a printer with two extruder variants, else the one card's row.
+// The active nozzle card and its Flow combo determine availability. Collapsing the card's
+// "Nozzle sizes" panel hides the rows without changing which flow types the printer offers.
 static ComboBox *flow_combo(const ExtruderGroup &single, const ExtruderGroup &left, const ExtruderGroup &right, int extruder)
 {
     if (extruder < 0)
         return nullptr;
-    if (single.NozzleRowCount() > 1)
-        return size_t(extruder) < single.NozzleRowCount() ? single.rows[extruder].flow : nullptr;
-    const DynamicPrintConfig &printer  = wxGetApp().preset_bundle->printers.get_edited_preset().config;
-    const auto               *variants = printer.option<ConfigOptionStrings>("extruder_variant_list");
-    if (variants != nullptr && variants->size() == 2)
-        return extruder == 0 ? left.rows[0].flow : extruder == 1 ? right.rows[0].flow : nullptr;
-    return extruder == 0 ? single.rows[0].flow : nullptr;
+    ComboBox *combo = nullptr;
+    if (single.IsShown() && size_t(extruder) < single.NozzleRowCount())
+        combo = single.rows[extruder].flow;
+    else if (extruder == 0 && left.IsShown())
+        combo = left.rows[0].flow;
+    else if (extruder == 1 && right.IsShown())
+        combo = right.rows[0].flow;
+    return combo && combo->IsShown() ? combo : nullptr;
 }
 
 std::vector<NozzleVolumeType> Sidebar::nozzle_volume_types(int extruder) const
 {
     std::vector<NozzleVolumeType> types;
     ComboBox *combo = flow_combo(*p->single_extruder, *p->left_extruder, *p->right_extruder, extruder);
-    // A person picks from the combo while it and the card it is on are shown.
-    if (combo != nullptr && combo->IsShown() && combo->GetParent()->IsShown())
+    if (combo != nullptr)
         for (unsigned int i = 0; i < combo->GetCount(); ++i)
             types.push_back(NozzleVolumeType(intptr_t(combo->GetClientData(i))));
     return types;

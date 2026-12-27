@@ -206,6 +206,9 @@ def main():
         run(client, "dialog_auto_answer", rules=[{"match": "Uniform scale", "button": "ok"}])
         client.await_job(client.call("action_run", id=ADD_CUBE), timeout=60)
         wait(client, "idle")
+        # Keep the test notice at the bottom of the stack. A thin cube base triggers
+        # the persistent warp-risk warning, which moves the notice above the menu.
+        run(client, "settings_set", target="object", object=0, values={"bottom_shell_layers": 15})
         # A selected object's info notification stays as long as it is selected.
         run(client, "object_select", none=True)
         run(client, "plate_slice")
@@ -298,6 +301,15 @@ def main():
         close_menus()
         t.equal(f"{s} 13: the canvas menu closed", items("Canvas menu"), None)
         # 14
+        # The fade timer pauses when this window loses focus. Close only the
+        # completed slice panel, leaving any unexpected warning for the check.
+        for label, panel in windows().items():
+            if label.startswith("!!Ntfctn") and "Slice complete" in panel["texts"]:
+                try:
+                    click({"imgui_name": "Close", "window": label})
+                except orca_mcp.McpError:
+                    if "Slice complete" in windows().get(label, {}).get("texts", []):
+                        raise
         # Waits in the listing, which also lists the notifications without text that app_state leaves out.
         try:
             until(lambda: not [w for w in windows() if w.startswith("!!Ntfctn")], "no notification is shown")

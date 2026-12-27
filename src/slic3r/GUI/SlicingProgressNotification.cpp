@@ -509,10 +509,14 @@ void NotificationManager::SlicingProgressNotification::render_progress_close_but
 		if (ImGui::IsMouseHoveringRect(button_pos, button_pos + button_size, true))
 		{
 			button_text = m_is_dark ? ImGui::CloseNotifHoverDarkButton : ImGui::CloseNotifHoverButton;
-			if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+			if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
 				close();
+				// An inactive window can redraw before the notification timers resume.
+				set_progress_state(SlicingProgressState::SP_NO_SLICING);
+			}
 		}
 		imgui.button(button_text.c_str());
+		imgui.record_named_item("Close", "button", button_pos, button_pos + button_size);
 
 		ImGui::PopStyleColor(5);
 	}

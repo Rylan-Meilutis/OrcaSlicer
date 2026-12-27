@@ -60,6 +60,8 @@ CUBE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                      "OrcaCube_v2.drc"))
 # The most filament slots a project holds (MAXIMUM_EXTRUDER_NUMBER, libslic3r.h).
 MOST_SLOTS = 64
+# Adding a physical slot shifts the mix up; its index must stay paintable.
+LAST_PAINTABLE = 32
 
 
 def main():
@@ -99,8 +101,13 @@ def main():
         return [n.get("text", "") for n in state.get("notifications", [])], state.get("dialogs", [])
 
     shared.wait(client, "ready", 50)
-    presets = shared.start(client)
-    check("starts from the Generic Klipper Printer", presets == START, presets)
+    # A previous send to a loopback host can leave a selected Klipper machine.
+    presets = shared.start(client, printer=shared.X1C)
+    check("starts from the X1 Carbon", presets == {"printer": shared.X1C, "process": shared.X1C_STD,
+                                                "filaments": [shared.BAMBU_PLA]}, presets)
+    if client.call("printer_status") != {"connected": False}:
+        print("FAIL expected no printer connected; not attempting AMS sync", flush=True)
+        return 1
 
     # ---- Syncing presets needs an account ----
     refused("preset_sync while signed out is refused", "preset_sync", {}, "Sign in", "not_signed_in")
@@ -110,6 +117,9 @@ def main():
     for mode in ("map", "overwrite"):
         refused(f"filament_sync_ams {{mode: {mode}}} with no printer connected is refused", "filament_sync_ams", {"mode": mode},
                 "Connect a printer", "no_printer")
+
+    presets = shared.start(client)
+    check("starts from the Generic Klipper Printer", presets == START, presets)
 
     # ---- A view_set refused for its layer leaves the legend's fold and the G-code window ----
     view = client.call("app_state")["view"]
@@ -224,6 +234,15 @@ def main():
     refused("filament_delete of the mixed filament merged into slot 1 is refused", "filament_delete",
             {"filament_slot": 3, "merge_into": 1}, "can be deleted but not merged", "mixed_filament_slot")
     check("and the two leave the three slots", slots() == 3, slots())
+
+    # ---- A mix cannot be shifted past the last paintable slot ----
+    for _ in range(LAST_PAINTABLE - slots()):
+        client.call("filament_add")
+    refused("a new slot cannot move the mix out of range", "filament_add", {}, "No more filament slots",
+            "too_many_filaments")
+    check("the mixed palette stays at the paint limit", slots() == LAST_PAINTABLE, slots())
+    client.call("filament_delete", filament_slot=LAST_PAINTABLE)
+    check("deleting the mix leaves the physical slots", slots() == LAST_PAINTABLE - 1, slots())
 
     # ---- No slot is added past the most a project holds ----
     # filament_add is what this part tests, the sidebar's Add up to the limit; the slots' colours play no part.

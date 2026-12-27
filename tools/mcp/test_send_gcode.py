@@ -13,7 +13,8 @@ them on, the Print button routes through an agent instead of the print host and 
 print-host values are set on the printer as unsaved changes, so the preset's saved ones play no part. With no
 address, the sends and the host test are refused. With the stub's address, the host test answers; before slicing,
 print_start is refused, and Print all and Send all are refused as the Print button offers neither; once sliced,
-print_start and printer_send open the host's upload dialog, which the test cancels. Then each send runs the action,
+an empty spool assignment stops the send. With PLA loaded, print_start and printer_send open the host's upload
+dialog, which the test cancels. Then each send runs the action,
 sets the file name with widget_set_value and presses Upload with dialog_answer:
 - the stub holds its answer once it has the whole file, until the row reads uploading at 99, then answers 200:
   the row reads completed, and the stub got the file without print=true;
@@ -59,6 +60,8 @@ class StubHost:
         self.gate.set()
         self.uploads = []  # {"filename", "print"} of each file posted
         self.version_checks = 0  # the GET /api/version requests answered
+        self.spool_checks = 0
+        self.selected_spools = []
         stub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -90,6 +93,9 @@ class StubHost:
                 if self.path.startswith("/api/version"):
                     stub.version_checks += 1
                     self.reply(200, {"api": "0.1", "server": "1.10.0", "text": "OctoPrint 1.10.0"})
+                elif self.path.partition("?")[0] == "/plugin/SpoolManager/loadSpoolsByQuery":
+                    stub.spool_checks += 1
+                    self.reply(200, {"selectedSpools": stub.selected_spools})
                 else:
                     self.reply(404, {"error": "not found"})
 
@@ -187,7 +193,9 @@ def main():
     def cancelled(name, tool, **args):
         """`tool` opens the host's upload dialog, which Cancel closes, and nothing is sent."""
         rows, files = uploads(client), len(stub.uploads)
+        checks = stub.spool_checks
         blocked = client.call(tool, **args)
+        t.equal(f"{name}: refreshed the loaded spool", stub.spool_checks, checks + 1)
         t.equal(f"{name}: held by its dialog", blocked.get("status"), "blocked_by_dialog")
         t.equal(f"{name}: the dialog is the host's upload", [d["title"] for d in dialogs(client)], [UPLOAD_DIALOG])
         client.call("dialog_answer", button="Cancel")
@@ -245,6 +253,14 @@ def main():
     # ---- Sliced ----
     sliced = client.call("plate_slice")
     t.equal("the cube slices", sliced["plates"][0]["outcome"], "ok")
+    rows, checks = uploads(client), stub.spool_checks
+    refused = client.call("printer_send", plates=0)
+    t.equal("empty slot: queried the provider", stub.spool_checks, checks + 1)
+    t.equal("empty slot: an error instead of Upload", [d["title"] for d in dialogs(client)], ["Orca Slicer error"])
+    close_error_dialog(client)
+    client.await_job(refused)
+    t.equal("empty slot: nothing sent", (uploads(client), stub.uploads, dialogs(client)), (rows, [], []))
+    stub.selected_spools = [{"displayName": "Test PLA", "material": "PLA", "id": 1}]
     cancelled("print_start", "print_start")
     cancelled("printer_send {plates: 0}", "printer_send", plates=0)
     # The plate a call names stays selected; plate 0 stays current for the steps below.
