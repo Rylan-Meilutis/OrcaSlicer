@@ -2426,6 +2426,14 @@ TEST_CASE("read_cli treats a bare boolean flag as true without consuming the nex
     REQUIRE(extra == t_config_option_keys{"model.3mf"});
 }
 
+TEST_CASE("read_cli rejects an empty inline value before a CLI action", "[Config][Regression]") {
+    Slic3r::DynamicPrintAndCLIConfig config;
+    t_config_option_keys extra, keys;
+    const char* argv[] = {"orca-slicer", "--printable-area=", "--info", "part.3mf"};
+    REQUIRE_FALSE(config.read_cli(4, argv, &extra, &keys));
+    CHECK_FALSE(config.has("printable_area"));
+}
+
 TEST_CASE("read_cli rejects an invalid scalar numeric value", "[Config]") {
     Slic3r::DynamicPrintConfig config;
     t_config_option_keys extra, keys;
