@@ -39,6 +39,7 @@
 #include "ExPolygon.hpp"
 #include "Layer.hpp"
 #include "LayerGenerationProgress.hpp"
+#include "LaneLayout.hpp"
 #include "FilamentGroup.hpp"
 #include <memory>
 #include "FilamentGroupUtils.hpp"
@@ -300,7 +301,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "gcode_remap_z",
         // Machine-frame transform (derived from belt tilt; only affects G-code output).
         "belt_frame_tilt_decouple", "belt_frame_tilt_angle",
-        // Only inflates the GUI bed volume, like printable_area.
+        // Only opens an edge of the bed containment checks, which include the G-code bed check, like printable_area.
         "belt_printer_infinite_y",
         //BBS
         "additional_cooling_fan_speed",
@@ -447,6 +448,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "gcode_label_objects", 
         "exclude_object",
         "exclude_object_tolerance",
+        "gcode_overhangs",
         "support_material_interface_fan_speed",
         "internal_bridge_fan_speed", // ORCA: Add support for separate internal bridge fan speed control
         "ironing_fan_speed",
@@ -647,6 +649,7 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "toolchange_ordering"
             || opt_key == "toolchange_cyclic_order"
             || opt_key == "toolchange_cyclic_first_layer"
+            || opt_key == "toolchange_cyclic_reduce_purge"
             || opt_key == "extruder_ams_count"
             || opt_key == "extruder_nozzle_stats"
             || opt_key == "filament_map_mode"
@@ -2546,10 +2549,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
     const std::string &lane_feeds_text = m_config.lane_feeds.value;
     if (reads_lane_feeds(m_config, m_reported_capabilities ? &*m_reported_capabilities : nullptr) &&
         lane_feeds_text.find_first_not_of(" \t\r\n") != std::string::npos) {
-        std::vector<int> tool_positions;
-        for (const MachineTopology::Tool &tool : this->topology()->tools)
-            tool_positions.push_back(tool.nozzle_positions);
-        if (parse_lane_feed_list(lane_feeds_text, tool_positions).empty()) {
+        if (parse_lane_feed_list(lane_feeds_text, this->topology()->tool_positions()).empty()) {
             StringObjectException err;
             // TRN %1% is the number of toolheads and %2% is the largest number of entries. 1:2 is an example of a toolhead
             // and a position on it, not a placeholder.
@@ -2562,15 +2562,10 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
         }
     }
 
-    // Orca: on a printer that addresses a filament slot as a physical tool, a used slot past the
-    // configured tool count can emit a tool the machine does not have. Warn without blocking.
-    // Printers whose filament_map assigns the extruders, and single-extruder multi-material printers,
-    // map several filaments onto a nozzle.
-    const size_t tool_count = nozzles;
-    if (!this->filament_map_assigns_tools() && !m_config.single_extruder_multi_material.value) {
-        // extruders includes the wipe tower. Add plate tool changes that match ToolOrdering's mode,
-        // sequence and index conditions, then expand mixed slots. Layers do not exist yet here, so
-        // a change stored above the final printed layer can still be included.
+    // extruders includes the wipe tower. Add plate tool changes that match ToolOrdering's mode,
+    // sequence and index conditions, then expand mixed slots. Layers do not exist yet here, so
+    // a change stored above the final printed layer can still be included.
+    auto used_filaments = [this, &extruders]() {
         std::vector<unsigned int> used = extruders;
         const unsigned int         num_filaments = unsigned(m_config.filament_diameter.size());
         const CustomGCode::Info    custom_gcodes = m_model.get_curr_plate_custom_gcodes();
@@ -2587,10 +2582,36 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                 used.push_back(unsigned(item.extruder - 1));
             }
         }
-        used = expand_mixed_filaments(used, m_config.filament_is_mixed.values, m_config.filament_mixed_components.values);
+        return expand_mixed_filaments(used, m_config.filament_is_mixed.values, m_config.filament_mixed_components.values);
+    };
 
+    // Toolhead (1-based) of each filament, when the printer lists the toolhead each lane feeds.
+    const std::vector<int> filament_toolheads = configured_lane_feeds(m_config);
+    const size_t           tool_count         = nozzles;
+    if (!filament_toolheads.empty()) {
+        std::vector<int> used_filaments_per_toolhead(tool_count, 0);
+        for (unsigned int slot : used_filaments()) {
+            if (slot >= filament_toolheads.size()) {
+                StringObjectException err;
+                // TRN %1% is the filament number as shown in the filament list, starting from 1.
+                err.string  = Slic3r::format(L("Filament %1% has no toolhead in \"Toolhead each lane feeds\"."), slot + 1);
+                err.opt_key = "lane_feeds";
+                return err;
+            }
+            ++used_filaments_per_toolhead[filament_toolheads[slot] - 1];
+        }
+        if (this->has_wipe_tower() &&
+            std::any_of(used_filaments_per_toolhead.begin(), used_filaments_per_toolhead.end(), [](int count) { return count > 1; }))
+            warn(L("The prime tower does not use the flushing volumes when a toolhead changes filament. "
+                   "It only primes, so the filament change itself has to purge the previous filament."),
+                 "lane_feeds");
+    } else if (!this->filament_map_assigns_tools() && !m_config.single_extruder_multi_material.value) {
+        // Orca: on a printer that addresses a filament slot as a physical tool, a used slot past the
+        // configured tool count can emit a tool the machine does not have. Warn without blocking.
+        // Printers whose filament_map assigns the extruders, and single-extruder multi-material printers,
+        // map several filaments onto a nozzle.
         std::vector<unsigned int> missing;
-        for (unsigned int slot : used)
+        for (unsigned int slot : used_filaments())
             if (slot >= tool_count)
                 missing.push_back(slot + 1);
         std::sort(missing.begin(), missing.end());
@@ -4340,6 +4361,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 
         m_wipe_tower_data.clear();
         m_tool_ordering.clear();
+        m_lane_layout_advice.reset();
         // Orca: _make_wipe_tower() sets it up only for a tower it generates, so none is left from an earlier
         // slicing of the plate, nor uninitialized when the plate turns out to change no filament.
         m_fake_wipe_tower = FakeWipeTower();
@@ -4401,6 +4423,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 this->throw_if_canceled();
             }
         }
+        m_lane_layout_advice = Slic3r::lane_layout_advice(*this);
         this->set_done(psWipeTower);
         if (m_pipeline_plugin_active) run_pipeline_hook(SlicingPipelineStepPlugin::psWipeTower, nullptr);
     }
@@ -6715,6 +6738,9 @@ void Print::reload_gcode_moves(GCodeProcessorResult* result) const
     // A field sampled for the old paths is not valid for the edited file.
     result->thermal_stress_mpa.clear();
     result->thermal_analysis = {};
+    // The moves' profile ids index the edited file's line profiles, and the script may have removed the metadata.
+    result->overhang_line_profiles = std::move(reloaded.overhang_line_profiles);
+    result->has_overhang_metadata  = reloaded.has_overhang_metadata;
 }
 
 int Print::object_skirt_loops(const Polygon *hull) const

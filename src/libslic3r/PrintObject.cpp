@@ -1599,6 +1599,10 @@ void PrintObject::generate_support_material(bool with_belt_brim)
 {
     if (this->set_started(posSupportMaterial)) {
         this->clear_support_layers();
+        // With supports only enforced on the first layers, the tree supports detect no overhangs and use what the
+        // layers hold. Clear what posDetectOverhangsForLift left there in the previous slice. It runs again after this
+        // step.
+        this->clear_overhangs_for_lift();
 
         if(!has_support() && !(m_config.enable_support.value && m_config.support_type.value == stFinAuto) && !m_print->get_no_check_flag()) {
             // BBS: pop a warning if objects have significant amount of overhangs but support material is not enabled
@@ -2263,6 +2267,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "detect_overhang_wall"
             || opt_key == "initial_layer_line_width"
             || opt_key == "inner_wall_line_width"
+            // Overhanging walls are as wide as the bridge lines.
+            || opt_key == "bridge_line_width"
             || opt_key == "infill_wall_overlap"
             || opt_key == "top_bottom_infill_wall_overlap"
             || opt_key == "seam_gap"
@@ -2486,7 +2492,6 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "internal_bridge_angle" // ORCA: Internal bridge angle override
             || opt_key == "relative_bridge_angle" // ORCA: Relative bridge angle
             //BBS
-            || opt_key == "bridge_line_width"
             || opt_key == "bridge_density"
             || opt_key == "bridge_line_overlap"
             || opt_key == "internal_bridge_density") {
@@ -2763,6 +2768,13 @@ bool PrintObject::invalidate_state_by_config_options(
     return invalidated;
 }
 
+bool PrintObject::supports_depend_on_walls() const
+{
+    const bool leaves_out_bridges = is_tree(m_config.support_type.value) ? m_config.max_bridge_length.value > 0. :
+                                                                           m_config.bridge_no_support.value;
+    return this->has_support() && (leaves_out_bridges || m_config.thick_bridges.value);
+}
+
 bool PrintObject::invalidate_step(PrintObjectStep step)
 {
     // With curved tops, brick wall geometry also depends on the generated
@@ -2779,6 +2791,8 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
     if (step == posPerimeters) {
 		invalidated |= this->invalidate_steps({ posPrepareInfill, posInfill, posIroning, posContouring, posSimplifyPath, posSimplifyInfill });
         invalidated |= m_print->invalidate_steps({ psSkirtBrim });
+        if (this->supports_depend_on_walls())
+            invalidated |= this->invalidate_step(posSupportMaterial);
     } else if (step == posPrepareInfill) {
         invalidated |= this->invalidate_steps({ posInfill, posIroning, posContouring, posSimplifyPath, posSimplifyInfill });
     } else if (step == posInfill) {
@@ -2798,7 +2812,8 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
         // The exact belt_floor_z_shift is recomputed when slice() runs again.
         m_belt_floor_z_shift_cache_valid = false;
     } else if (step == posSupportMaterial) {
-        invalidated |= this->invalidate_steps({ posSimplifySupportPath });
+        // The supports clear the overhangs of posDetectOverhangsForLift and may leave their own.
+        invalidated |= this->invalidate_steps({ posSimplifySupportPath, posDetectOverhangsForLift });
         invalidated |= m_print->invalidate_steps({ psSkirtBrim });
         // SlicingParameters depend on support config (enable_support /
         // raft_layers / enforce_support_layers feed min/max layer height in
@@ -6048,8 +6063,9 @@ void PrintObject::combine_infill()
                 // would exceed max layer height or max combined layer count.
                 // BBS: automatically calculate how many layers should be combined
                 if (current_height + layer->height >= nozzle_diameter + EPSILON) {
-                    // Append combination to lower layer.
-                    combine[layer_idx - 1] = num_layers;
+                    // Append combination to lower layer (none for the first object layer above a raft).
+                    if (layer_idx > 0)
+                        combine[layer_idx - 1] = num_layers;
                     current_height = 0.;
                     num_layers = 0;
                 }

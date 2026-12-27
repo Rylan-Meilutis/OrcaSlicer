@@ -8,7 +8,6 @@ add_executable(${_TEST_NAME}_tests
 	test_calib.cpp
 	test_conflict_checker.cpp
 	test_cooling.cpp
-    test_pressure_equalizer.cpp
     test_adaptive_pa_processor.cpp
     test_deposition_provenance_export.cpp
     test_deposition_section_export.cpp
@@ -44,6 +43,7 @@ add_executable(${_TEST_NAME}_tests
 	test_gcodewriter.cpp
 	test_imex_mode_gcode.cpp
 	test_imex_slice_offset.cpp
+	test_lane_feeds.cpp
 	test_cardinality.cpp
 	test_model.cpp
     test_nonplanar_top.cpp
@@ -53,9 +53,10 @@ add_executable(${_TEST_NAME}_tests
 	test_perimeters.cpp
 	# Seam geometry and pipeline regressions share the existing Print fixtures.
 	test_precise_seam.cpp
-    test_print.cpp
-    test_slicing_workload.cpp
-    test_cut_plane_print.cpp
+	test_pressure_equalizer.cpp
+	test_print.cpp
+	test_slicing_workload.cpp
+	test_cut_plane_print.cpp
 	test_printobject.cpp
 	test_mixed_filament.cpp
 	test_seam_placer.cpp
