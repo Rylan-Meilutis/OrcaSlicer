@@ -55,7 +55,7 @@ DEFAULT = ["Add Primitive>Cube", "Add Primitive>Cylinder", "Add Primitive>Sphere
 # Merge with names the other slot by its preset's alias, the name before " @".
 FILAMENT_MENU = ["Edit", "Merge with>Generic PLA", "Decompose Color", "Delete"]
 PLATE_TYPES = ["Cool Plate (SuperTack)", "Smooth Cool Plate", "Textured Cool Plate", "Engineering Plate",
-               "Smooth High Temp Plate", "Textured PEI Plate"]
+               "Smooth High Temp Plate", "Satin PEI Plate", "Textured PEI Plate"]
 COMPARED = f'"{KLIPPER_STD}" vs "{FINE}"'
 LAYER_ROW = "Quality>Layer height>Layer height"
 BOTTOM_ROW = "Strength>Top/bottom shells>Bottom shell layers"

@@ -281,7 +281,7 @@ stored state (see **To settle**). The start is checked: the project's `curr_bed_
 
 | # | Step | Checked after |
 |---|---|---|
-| 1 | `widget_click {target: {class: "ComboBox", label: "Smooth Cool Plate"}}` | the popup's rows are exactly, in order, `Cool Plate (SuperTack)`, `Smooth Cool Plate`, `Textured Cool Plate`, `Engineering Plate`, `Smooth High Temp Plate`, `Textured PEI Plate`: the order of the filament settings' bed temperatures |
+| 1 | `widget_click {target: {class: "ComboBox", label: "Smooth Cool Plate"}}` | the popup's rows are exactly, in order, `Cool Plate (SuperTack)`, `Smooth Cool Plate`, `Textured Cool Plate`, `Engineering Plate`, `Smooth High Temp Plate`, `Satin PEI Plate`, `Textured PEI Plate`: the stock surfaces available to this printer, with no custom entries |
 | 2 | `widget_click {target: {row: "Textured PEI Plate"}}` | reply `clicked` `Textured PEI Plate`; the project's `curr_bed_type` `Textured PEI Plate`, and `plate_list` gives plate 0 that type |
 | 3 | `project_save {path: OUT/plate_type.3mf}` | `project_file()` of it gives `curr_bed_type` `Textured PEI Plate`: the pick is kept in the project file |
 | 4 | `widget_set_value {target: {class: "ComboBox", label: "Textured PEI Plate"}, value: "Smooth Cool Plate"}` | `curr_bed_type` `Cool Plate` |
@@ -340,8 +340,8 @@ stored state (see **To settle**). The start is checked: the project's `curr_bed_
   The start still sets the plate type it needs rather than relying on that.
   `project_set_settings` sets the list as a pick does. In the Objects mode the sidebar can show the plate's own `Bed
   type` list too; on Global the list the locator names is the only one. With `support_multi_bed_types` on, the
-  Klipper printer's list offers the six plate types step 1 reads, the ones `project_get_settings` gives as
-  `curr_bed_type`'s `offered`.
+  Klipper printer's list offers the seven stock surfaces step 1 reads. Satin PEI has its own row
+  even when it inherits the Smooth High Temp temperature. This scenario checks the list, not temperatures.
 - A cell's click in the parameter table selects its part in the object list (dialog rows, step 9), as the table's
   cell selection calls the object list's `select_items()`. The table lists an object's row and, for an object of
   more than one part, a row per part (`construct_object_configs()`). The table then builds the part's settings

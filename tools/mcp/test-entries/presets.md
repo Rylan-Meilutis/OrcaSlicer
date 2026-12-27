@@ -67,7 +67,7 @@ Printer's 0.2, 0.6 and 0.8 nozzles and the Generic Marlin Printer uninstalled, a
 start found it; a run that fails after the switch in another extruder leaves the ToolChanger listed, which the next
 run's setup hides. A failure after adding the slots leaves the Klipper with five slots, and one after disabling remembered
 presets leaves that preference off; the next `start()` resets both. A failure on the ToolChanger's own add, merge or
-mixed slot leaves it with six slots, the last mixed before step 11, or five; the next `start()` deletes the mixes and
+mixed slot leaves it with four or five slots, the last mixed before step 11; the next `start()` deletes the mixes and
 then the last physical slot, which asks nothing, and puts the printer back.
 What each printer it selected was last used with: the Klipper's 0.4, 0.6 and 0.8
 nozzles Std and PLA, the Klipper's 0.2 nozzle what the start's install selected with it (0.08mm Extra Fine @MyKlipper

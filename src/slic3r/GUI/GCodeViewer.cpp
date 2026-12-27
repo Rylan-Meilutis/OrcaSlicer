@@ -1444,7 +1444,7 @@ float GCodeViewer::SequentialView::GCodeWindow::render(ImGuiWrapper& imgui, floa
         return 0.f;
 
     // window height
-    const float wnd_height = bottom - top - 6.f * m_scale;
+    const float wnd_height = bottom - top;
 
     // number of visible lines
     const float text_height = ImGui::CalcTextSize("0").y;
@@ -1522,7 +1522,7 @@ float GCodeViewer::SequentialView::GCodeWindow::render(ImGuiWrapper& imgui, floa
         required_width = std::max(required_width, window->Size.x);
 
     //BBS: GUI refactor: move to right
-    imgui.set_next_window_pos(right, top + 6 * m_scale, ImGuiCond_Always, 1.0f, 0.0f); // ORCA add a small gap between legend and code viewer
+    imgui.set_next_window_pos(right, top, ImGuiCond_Always, 1.0f, 0.0f);
     ImGui::SetNextWindowSize(ImVec2(required_width, wnd_height), ImGuiCond_Always);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * m_scale); // ORCA add window rounding to modernize / match style
     ImGui::SetNextWindowBgAlpha(0.8f);
@@ -1701,9 +1701,11 @@ void GCodeViewer::SequentialView::render_marker(const bool has_render_path, int 
 void GCodeViewer::SequentialView::render_overlay(const bool has_render_path, float legend_height, const libvgcode::Viewer* viewer, uint32_t gcode_id, int canvas_width, int canvas_height, int right_margin, const libvgcode::EViewType& view_type, ThermalUnit unit, bool has_overhang_metadata)
 {
     if (!has_render_path || canvas_height <= 0) return;
+    // Reserve the gap here, so the text pane uses the same bounds for layout and hit testing.
+    const float pane_top = legend_height + 2.f + 6.f * m_scale;
     const float left = wxGetApp().show_gcode_window() ?
-        gcode_window.render(*wxGetApp().imgui(), legend_height + 2, std::max(10.f, float(canvas_height) - 40),
-                                           float(canvas_width - right_margin), gcode_id) : 0.f;
+        gcode_window.render(*wxGetApp().imgui(), pane_top, std::max(10.f, float(canvas_height) - 40),
+                            float(canvas_width - right_margin), gcode_id) : 0.f;
     // A long G-code comment can extend across the normal readout position.
     // Centre the readout in the free column while the code is visible.
     if (m_show_marker && viewer) {

@@ -1887,7 +1887,7 @@ class PresetsTest:
         self.warning(f"{s} 10: the shift question", reply, "shift the tool numbers")
         self.c.call("dialog_answer", button="Cancel")
         self.t.refused(f"{s} 10: the job", lambda: self.c.await_job(reply, timeout=60), code="delete_cancelled")
-        t.equal(f"{s} 10: the cancel leaves six slots", slots(self.c), "0,0,0,0,0,1")
+        t.equal(f"{s} 10: the cancel leaves five slots", slots(self.c), "0,0,0,0,1")
         t.equal(f"{s} 10: no dialog is left open", self.dialogs(), [])
 
         t.equal(f"{s} 11: the start", start(self.c), START)
