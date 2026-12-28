@@ -2548,8 +2548,9 @@ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_can
   }
 }
 
-void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
+const SeamPlacerImpl::Perimeter *SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
                             const Point &last_pos, float& overhang,
+                            PlacedOuterWalls &placed_outer_walls, const ExtrusionLoop *next_loop,
                             bool stagger_inner_seam) const {
   using namespace SeamPlacerImpl;
   const PrintObject *po = layer->object();
@@ -2614,6 +2615,14 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
   Point seam_point = Point::new_scale(seam_position.x(), seam_position.y());
   overhang = layer_perimeters.points[seam_index].unsupported_dist;
 
+  const Perimeter *outer_wall = &layer_perimeters.points[closest_perimeter_point_index].perimeter;
+  const bool is_ccw = loop.is_counter_clockwise();
+  const auto placed_outer_wall = placed_outer_walls.find(outer_wall);
+  const bool already_placed = placed_outer_wall != placed_outer_walls.end();
+  const bool follows_direction = already_placed && placed_outer_wall->second == is_ccw;
+  if (already_placed || is_outer_wall(loop))
+    placed_outer_walls[outer_wall] = is_ccw;
+
   if (loop.role() == ExtrusionRole::erPerimeter) { //Hopefully inner perimeter
     const SeamCandidate &perimeter_point = layer_perimeters.points[seam_index];
     ExtrusionLoop::ClosestPathPoint projected_point = loop.get_closest_path_and_point(seam_point, false);
@@ -2659,7 +2668,14 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
       //fix depth, it is sometimes strongly underestimated
       depth = std::max(loop.paths[projected_point.path_idx].width, depth);
       // Whole laps end where they started; dropping them keeps the walk below one lap. The walk measures in XY.
-      depth = std::fmod(depth, static_cast<float>(unscale<double>(loop.polygon().length())));
+      const float lap = static_cast<float>(unscale<double>(loop.polygon().length()));
+      depth = std::fmod(depth, lap);
+      // Each wall starts ahead of the previous one, in the direction that one was printed. The exception is an outer
+      // wall printed the other way: the nozzle turns at the end of the inner wall, where a blob stays hidden.
+      const bool turns_before_outer_wall = !already_placed && next_loop != nullptr &&
+                                           is_outer_wall(*next_loop) && next_loop->polygon().is_counter_clockwise() != is_ccw;
+      if (!follows_direction && !turns_before_outer_wall)
+        depth = lap - depth;
 
       while (depth > 0.0f) {
         auto next_point = get_next_loop_point(projected_point);
@@ -2684,7 +2700,7 @@ void SeamPlacer::place_seam(const Layer *layer, ExtrusionLoop &loop,
     // Insert it.
     loop.split_at(seam_point, true);
   }
-
+  return outer_wall;
 }
 
 } // namespace Slic3r

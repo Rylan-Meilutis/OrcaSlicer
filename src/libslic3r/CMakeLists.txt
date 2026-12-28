@@ -469,6 +469,8 @@ set(lisbslic3r_sources
     GCode/OctoPrintTiming.cpp
     GCode/OrderingStrategies.cpp
     GCode/OrderingStrategies.hpp
+    GCode/PurgeTower.cpp
+    GCode/PurgeTower.hpp
     GCode/WipeTower2.cpp
     GCode/WipeTower2.hpp
     GCode/WipeTower.cpp

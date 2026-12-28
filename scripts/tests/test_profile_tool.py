@@ -224,7 +224,7 @@ class TestNormalize(TreeCase):
             with self.subTest(profile_type=sub):
                 expected = {"type": sub, "name": "A"}
                 self.t.write("V", f"{sub}/A.json", {
-                    **expected, "overhang_totally_speed": "", "adaptive_layer_height": "0",
+                    **expected, "overhang_speed_classic": "", "adaptive_layer_height": "0",
                     "anisotropic_surfaces": "1", "filament_load_time": ["0"],
                     "filament_unload_time": "0"})
                 rc, out = self.run_command("normalize")
@@ -242,6 +242,13 @@ class TestNormalize(TreeCase):
         rc, out = self.run_command("normalize")
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.t.read("V", "machine/A.json")["silent_mode"], "1")
+
+    def test_normalize_preserves_fully_overhanging_wall_speed(self):
+        self.t.write("V", "process/A.json", {
+            "type": "process", "name": "A", "overhang_totally_speed": ["25%"]})
+        rc, out = self.run_command("normalize")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.t.read("V", "process/A.json")["overhang_totally_speed"], ["25%"])
 
     def test_the_larger_extruder_clearance_wins(self):
         # Keeping the smaller one would licence a toolhead collision.
@@ -653,7 +660,7 @@ class TestCheck(TreeCase):
 
     def test_obsolete_key_warnings_exclude_active_and_renamed_options(self):
         self.bundle().write("V", "filament/B.json", {
-            "type": "filament", "name": "B", "overhang_totally_speed": "0",
+            "type": "filament", "name": "B", "overhang_speed_classic": "0",
             "anisotropic_surfaces": "0", "extruder_type": ["Direct Drive"],
             "extruder_clearance_max_radius": "68"})
         buf = io.StringIO()
@@ -664,11 +671,11 @@ class TestCheck(TreeCase):
 
     def test_obsolete_key_warnings_run_without_a_flag(self):
         self.t.write("V", "filament/A.json", {
-            "type": "filament", "name": "A", "overhang_totally_speed": "0"})
+            "type": "filament", "name": "A", "overhang_speed_classic": "0"})
         self.run_command("update-index")
         rc, out = self.run_command("check")
         self.assertEqual(rc, 1, out)  # normalization also rejects the obsolete key
-        self.assertIn("Obsolete key: 'overhang_totally_speed' found in V/filament/A.json", out)
+        self.assertIn("Obsolete key: 'overhang_speed_classic' found in V/filament/A.json", out)
         self.assertIn("Files with warnings : 1", out)
 
     def test_a_default_material_must_exist_somewhere(self):

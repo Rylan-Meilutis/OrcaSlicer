@@ -257,9 +257,10 @@ jobs:
         find "$d/build_flatpak/tests" -type f -perm -u+x -exec strip --strip-unneeded {} + 2>/dev/null || true
         # At runtime the tests read tests/ (TEST_DATA_DIR), scripts/, and under
         # resources/ the shipped profiles (PROFILES_DIR), the printers/ maps,
-        # the handy models (a slicing test loads one), the icon SVGs (NativeCommands
-        # icon names are checked against them), the environment maps (the preferences list
-        # them), and the MCP server's page agent (web/mcp).
+        # the handy models (a slicing test loads one), the calibration models (the Flow
+        # Dynamics tests load their templates), the icon SVGs (NativeCommands icon names
+        # are checked against them), the environment maps (the preferences list them), and
+        # the MCP server's page agent (web/mcp).
         find "$d" -mindepth 1 -maxdepth 1 -type d \
           ! -name tests ! -name build_flatpak ! -name scripts ! -name resources -exec rm -rf {} +
         # Preserve runtime data used by the CAD, G-code and calibration tests.
