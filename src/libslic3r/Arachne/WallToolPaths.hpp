@@ -39,6 +39,8 @@ public:
     bool    preserve_clearance_boundary      = false;
     // Never remove the last printed line as too short: it is all there is to print of the outline.
     bool    keep_last_printed_line           = false;
+    // Turn at a point round sharp inner corners.
+    bool    sharp_corners                    = false;
 
     coord_t wall_maximum_resolution = meshfix_maximum_resolution();
     coord_t wall_maximum_deviation  = meshfix_maximum_deviation();

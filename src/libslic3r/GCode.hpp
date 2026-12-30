@@ -25,7 +25,9 @@
 #include "GCode/WipeTower.hpp"
 #include "GCode/SeamPlacer.hpp"
 #include "GCode/WallTiming.hpp"
+#include "GCode/SpareBlocks.hpp"
 #include "GCode/GCodeProcessor.hpp"
+#include "GCodeReader.hpp"
 #include "GCode/ThumbnailData.hpp"
 #include "GCode/ToolMapping.hpp"
 #include "GCode/DepositionProvenance.hpp"
@@ -481,6 +483,7 @@ protected:
         void flush();
         void close();
         void enable_provenance(std::uint64_t generation);
+        bool tracks_provenance() const { return bool(m_provenance_capture); }
         bool finish_provenance(std::shared_ptr<const DepositionProvenance> registry,
                                const std::vector<std::uint32_t>& expected);
         bool finish_sections(const DepositionSections& registry);
@@ -488,6 +491,11 @@ protected:
         // Write a string into a file.
         void write(const std::string& what) { this->write(what.c_str()); }
         void write(const char* what);
+        // The two halves of write(), which can run on different threads: the first one collects the masses of the extrusions,
+        // the second one writes the string into a file and adds up these masses.
+        void estimate(const GCodeReader::ParsedBuffer& what, std::vector<GCodeProcessor::ExtrusionMass>& masses, SpareBlocks& spare_blocks)
+            { m_processor.process_buffer(what, masses, &spare_blocks); }
+        void write_estimated(const GCodeReader::ParsedBuffer& what, const std::vector<GCodeProcessor::ExtrusionMass>& masses);
 
         // Write a string into a file.
         // Add a newline, if the string does not end with a newline already.
@@ -498,6 +506,8 @@ protected:
         void write_format(const char* format, ...);
 
     private:
+        void write_to_file(const char* what);
+
         FILE *f = nullptr;
         GCodeProcessor &m_processor;
         std::unique_ptr<DepositionProvenanceCapture> m_provenance_capture;

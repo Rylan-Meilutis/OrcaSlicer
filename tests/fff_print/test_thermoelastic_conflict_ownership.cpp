@@ -660,7 +660,6 @@ TEST_CASE("Streamed deposited ownership bounds live geometry while authenticatin
     const auto travel=result.moves[0],extrusion=result.moves[1];
     constexpr std::size_t repeats=1100;
     result.moves.clear();
-    result.moves.reserve(2*repeats);
     for (std::size_t i=0;i<repeats;++i) {
         result.moves.push_back(travel);
         result.moves.push_back(extrusion);

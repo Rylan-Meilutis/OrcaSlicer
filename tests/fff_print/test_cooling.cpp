@@ -1349,14 +1349,14 @@ TEST_CASE("Layer cooling slowdown keeps outer walls out of the resonance avoidan
 
 TEST_CASE("Hull-line smoothing preserves outer-wall resonance avoidance", "[Cooling][HullLine][Regression]")
 {
-    const auto run = [](bool hull_smoothing, bool resonance_avoidance) {
+    const bool switch_filament = GENERATE(false, true);
+    const auto run = [switch_filament](bool hull_smoothing, bool resonance_avoidance) {
         DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
         config.set_deserialize_strict({
             { "use_relative_e_distances", true },
             { "slow_down_for_layer_cooling", false },
             { "slow_down_min_speed", 10 },
             { "dont_slow_down_outer_wall", false },
-            { "hull_line_mitigation", hull_smoothing },
             { "hull_line_max_layer_time_variation", 25 },
             { "resonance_avoidance", resonance_avoidance },
             { "min_resonance_avoidance_speed", 40 },
@@ -1364,16 +1364,23 @@ TEST_CASE("Hull-line smoothing preserves outer-wall resonance avoidance", "[Cool
         });
         PrintConfig print_config;
         print_config.apply(config, true);
+        // An unused filament must not serialize cooling. An active second filament
+        // must be able to smooth against a layer printed by the first one.
+        if (switch_filament)
+            print_config.hull_line_mitigation.values = {false, hull_smoothing};
+        else
+            print_config.hull_line_mitigation.values = {hull_smoothing, true};
         GCode generator;
         generator.apply_print_config(print_config);
-        generator.writer().set_extruders({0});
+        generator.writer().set_extruders(switch_filament ? std::vector<unsigned>{0, 1} : std::vector<unsigned>{0});
         CoolingBuffer cooling(generator);
+        CHECK(cooling.requires_ordered_slowdown() == hull_smoothing);
         // 150 mm at 100 mm/s seeds a 1.5 s layer. The next 60 mm
         // layer must take at least 1.2 s with 25% hull smoothing: 50 mm/s.
         cooling.process_layer(";TYPE:Outer wall\nG1 F6000 ;_EXTRUDE_SET_SPEED ;_EXTERNAL_PERIMETER\n"
                               "G1 X150 E1\n;_EXTRUDE_END\n", 1, true);
         const std::string output = cooling.process_layer(
-            ";TYPE:Outer wall\nG1 F12000 ;_EXTRUDE_SET_SPEED ;_EXTERNAL_PERIMETER\n"
+            std::string(switch_filament ? "T1\n" : "") + ";TYPE:Outer wall\nG1 F12000 ;_EXTRUDE_SET_SPEED ;_EXTERNAL_PERIMETER\n"
             "G1 X210 E1\n;_EXTRUDE_END\n", 2, true);
         return outer_wall_speeds(output, config);
     };
